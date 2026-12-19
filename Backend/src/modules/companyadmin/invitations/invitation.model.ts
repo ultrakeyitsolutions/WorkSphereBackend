@@ -2,7 +2,12 @@ import { Schema, model, Document, Types } from 'mongoose';
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────
 
-export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'EXPIRED' | 'CANCELLED';
+/**
+ * REVOKED = the member this invitation belonged to was removed/deleted from the
+ * company. Revoked invitations are hidden from the invitation list and can never
+ * be accepted, so a removed member cannot rejoin with an old link.
+ */
+export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'EXPIRED' | 'CANCELLED' | 'REVOKED';
 
 export interface IInvitation {
     companyId: Types.ObjectId;
@@ -20,6 +25,8 @@ export interface IInvitation {
     acceptedUserId?: Types.ObjectId | null;
     acceptedAt?: Date | null;
     cancelledAt?: Date | null;
+    revokedAt?: Date | null;
+    revokedReason?: string | null;
 }
 
 export interface IInvitationDocument extends IInvitation, Document { }
@@ -76,7 +83,7 @@ const invitationSchema = new Schema<IInvitationDocument>(
         },
         status: {
             type: String,
-            enum: ['PENDING', 'ACCEPTED', 'EXPIRED', 'CANCELLED'] satisfies InvitationStatus[],
+            enum: ['PENDING', 'ACCEPTED', 'EXPIRED', 'CANCELLED', 'REVOKED'] satisfies InvitationStatus[],
             default: 'PENDING',
             required: true,
         },
@@ -98,6 +105,14 @@ const invitationSchema = new Schema<IInvitationDocument>(
             type: Date,
             default: null,
         },
+        revokedAt: {
+            type: Date,
+            default: null,
+        },
+        revokedReason: {
+            type: String,
+            default: null,
+        },
     },
     { timestamps: true }
 );
@@ -106,6 +121,19 @@ const invitationSchema = new Schema<IInvitationDocument>(
 invitationSchema.index({ companyId: 1, email: 1, status: 1 });
 invitationSchema.index({ companyId: 1, phoneNumber: 1, status: 1 });
 invitationSchema.index({ companyId: 1, status: 1, expiresAt: 1 });
+
+// Hard guarantee against duplicate invitations: at most ONE pending invitation per
+// email (and per phone) inside a company, even under concurrent requests.
+// NOTE: if production already holds duplicate PENDING rows, this index build fails
+// (logged by mongoose) — run scripts/dedupe-pending-invitations.ts first.
+invitationSchema.index(
+    { companyId: 1, email: 1 },
+    { unique: true, name: 'uniq_pending_invite_email', partialFilterExpression: { status: 'PENDING', email: { $type: 'string' } } }
+);
+invitationSchema.index(
+    { companyId: 1, phoneNumber: 1 },
+    { unique: true, name: 'uniq_pending_invite_phone', partialFilterExpression: { status: 'PENDING', phoneNumber: { $type: 'string' } } }
+);
 
 export const Invitation = model<IInvitationDocument>('Invitation', invitationSchema);
 export default Invitation;

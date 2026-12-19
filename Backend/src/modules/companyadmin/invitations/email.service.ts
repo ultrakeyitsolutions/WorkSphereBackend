@@ -1,6 +1,6 @@
 import { env } from '../../../config/env';
-import { getMailTransporter } from '../../../config/mail';
-import { CompanyEmailService } from '../settings/company-email.service';
+import { buildTenantBaseUrl, tenantSubdomainsEnabled } from '../../../utils/tenant-url.util';
+import { deliverMail } from '../settings/company-mail-delivery.service';
 
 export interface SendInvitationEmailOptions {
   to: string;
@@ -22,35 +22,23 @@ export interface SendInvitationEmailResult {
 
 /**
  * Resolves the public frontend base URL for invitations.
- * Returns environment-specific URL: localhost in development, production domain in production.
+ *
+ *  - TENANT_SUBDOMAINS_ENABLED=true  → https://{slug}.{platform-host}  (e.g. ultrakey.uworksphere.com)
+ *  - otherwise                       → APP_URL (central domain)
+ *
+ * Either way the invite token is bound to the inviting company, so the accepted
+ * account can only join that company.
  */
 export async function resolveInvitationBaseUrl(companyId?: string): Promise<string> {
-  // 1. If company has a verified custom domain, prefer that
-  if (companyId) {
+  let slug: string | null = null;
+  if (companyId && tenantSubdomainsEnabled()) {
     try {
-      const { WhiteLabelSettings } = await import('../../super-admin/white-label/white-label.model.js');
-      const wl = await WhiteLabelSettings.findOne({ companyId }).lean();
-      if (wl?.customDomain && wl?.domainVerificationStatus === 'VERIFIED') {
-        const domain = wl.customDomain.trim().replace(/\/+$/, '');
-        return domain.startsWith('http://') || domain.startsWith('https://')
-          ? domain
-          : `https://${domain}`;
-      }
+      const { Company } = await import('../../super-admin/companies/company.model.js');
+      const company = await Company.findById(companyId).select('slug').lean();
+      slug = company?.slug || null;
     } catch {}
   }
-
-  // 2. Check APP_URL from env (strip trailing slash)
-  const envUrl = (env.APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl) {
-    // Development: use APP_URL even if it contains localhost
-    // Production: skip localhost, fall through to default
-    if (env.NODE_ENV !== 'production' || !envUrl.includes('localhost') && !envUrl.includes('127.0.0.1')) {
-      return envUrl;
-    }
-  }
-
-  // 3. Fallback to original platform domain
-  return 'https://uworksphere.com';
+  return buildTenantBaseUrl(slug);
 }
 
 export class EmailService {
@@ -82,9 +70,6 @@ export class EmailService {
 
     const baseUrl = await resolveInvitationBaseUrl(companyId);
     const acceptUrl = `${baseUrl}/invite/${encodeURIComponent(rawToken)}`;
-
-    // Centralized sender resolution
-    const resolvedSender = await CompanyEmailService.resolveSender(companyId);
 
     const htmlBody = `
 <!DOCTYPE html>
@@ -137,48 +122,22 @@ export class EmailService {
 </body>
 </html>`;
 
-    const transporter = resolvedSender.transporter;
-    const mailOptions = {
-      from: resolvedSender.from,
+    // Company delivery settings with automatic platform fallback (see CompanyMailDeliveryService).
+    const result = await deliverMail({
+      companyId,
       to,
-      replyTo: resolvedSender.replyTo || undefined,
       subject: `You're invited to join ${companyName} on WorkSphere`,
       html: htmlBody,
-      text: `You have been invited to join ${companyName}.\nRole: ${roleName}\nDesignation: ${designationName}\n\nAccept your invitation: ${acceptUrl}`,
-    };
+      text: `You have been invited to join ${companyName}.
+Role: ${roleName}
+Designation: ${designationName}
 
-    let info: any;
-    let effectiveSenderEmail = resolvedSender.senderEmail;
-    let effectiveSenderMode: 'PLATFORM' | 'COMPANY' = resolvedSender.mode === 'COMPANY' ? 'COMPANY' : 'PLATFORM';
-
-    try {
-      info = await transporter.sendMail(mailOptions);
-    } catch (sendErr: any) {
-      // Auto-fallback: If SMTP provider rejected custom From address (553 5.7.1 Sender address rejected / anti-spoofing),
-      // gracefully retry using the platform's authenticated sender while preserving the company Reply-To.
-      const isSenderRejected =
-        sendErr?.responseCode === 553 ||
-        (typeof sendErr?.message === 'string' &&
-          (sendErr.message.includes('553') ||
-            sendErr.message.includes('Sender address rejected') ||
-            sendErr.message.includes('not owned by user')));
-
-      if (resolvedSender.mode !== 'PLATFORM' && isSenderRejected) {
-        console.warn(
-          `[EmailService] Mail provider rejected custom From address (${resolvedSender.from}). Retrying with platform authorized sender.`
-        );
-        const fallbackTransporter = getMailTransporter();
-        info = await fallbackTransporter.sendMail({
-          ...mailOptions,
-          from: `"${resolvedSender.senderName}" <${env.MAIL_FROM_ADDRESS}>`,
-          replyTo: resolvedSender.replyTo || resolvedSender.senderEmail,
-        });
-        effectiveSenderEmail = env.MAIL_FROM_ADDRESS;
-        effectiveSenderMode = 'PLATFORM';
-      } else {
-        throw sendErr;
-      }
-    }
+Accept your invitation: ${acceptUrl}`,
+      category: 'invitation',
+    });
+    const effectiveSenderEmail = result.senderEmail;
+    const effectiveSenderMode: 'PLATFORM' | 'COMPANY' = result.senderMode === 'COMPANY' ? 'COMPANY' : 'PLATFORM';
+    const info: any = { messageId: result.messageId };
 
     // nodemailer returns messageId for smtp, envelope for jsonTransport
     const messageId = info?.messageId ?? info?.envelope?.to?.[0];

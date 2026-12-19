@@ -390,8 +390,13 @@ export interface DeliveryTrendBucket {
     label: string;
     periodStart: string;
     periodEnd: string;
+    /** Tasks whose due date falls in this bucket */
     plannedTasks: number;
+    /** Of plannedTasks, how many are completed (at any time) */
+    plannedCompleted?: number;
+    /** Tasks actually completed during this bucket (throughput) */
     completedTasks: number;
+    /** plannedCompleted / plannedTasks * 100 (0-100); null when nothing was due */
     completionRate: number | null;
     trackedHours?: number;
     projectsPlanned?: number;
@@ -402,6 +407,7 @@ export interface CompanyDeliveryTrendsData {
     meta: DashboardMeta & { interval: 'day' | 'week' | 'month' };
     summary: {
         totalPlanned: number;
+        totalPlannedCompleted?: number;
         totalCompleted: number;
         overallCompletionRate: number | null;
     };
@@ -420,9 +426,10 @@ export interface ProjectHealthCardItem {
     totalTasks: number;
     completedTasks: number;
     overdueTasks: number;
-    startDate: string;
-    endDate: string;
+    startDate: string | null;
+    endDate: string | null;
     reasons: string[];
+    lastActivityAt?: string | null;
 }
 
 export interface ProjectCategoryHealthSummary {
@@ -470,6 +477,7 @@ export interface CompanyProjectHealthData {
         onTrack: { count: number; percentage: number };
         atRisk: { count: number; percentage: number };
         delayed: { count: number; percentage: number };
+        completed?: { count: number; percentage: number };
     };
     pipeline?: {
         totalProjects: number;
@@ -531,9 +539,10 @@ export interface AttentionTaskItem {
     projectId: string;
     projectName: string;
     assignedTo: { id: string; name: string } | null;
-    dueDate: string;
+    dueDate: string | null;
     daysOverdue?: number;
     priority: string;
+    status?: string;
 }
 
 export interface AttentionProjectItem {
@@ -541,7 +550,7 @@ export interface AttentionProjectItem {
     name: string;
     healthStatus: 'delayed' | 'at_risk';
     progressPercentage: number;
-    endDate: string;
+    endDate: string | null;
     reasons: string[];
 }
 
@@ -674,11 +683,14 @@ export interface MemberDashboardOverviewData {
         completed: number;
         open: number;
         overdue: number;
+        inProgress?: number;
+        cancelled?: number;
         completionRate: number;
     };
     periodMetrics: {
         tasksCompleted: number;
         tasksCreatedOrAssigned: number;
+        tasksDue?: number;
         trackedHours: number;
         attendanceDays: number;
     };
@@ -720,7 +732,10 @@ export interface MemberTaskItem {
     projectName: string;
     priority: string;
     status?: string;
+    statusName?: string;
     dueDate?: string | null;
+    isOverdue?: boolean;
+    daysOverdue?: number;
     progress?: number;
 }
 
@@ -733,7 +748,11 @@ export interface MemberProjectSummary {
     completedTasks: number;
     myTasks: number;
     myCompletedTasks: number;
+    myOpenTasks?: number;
+    myOverdueTasks?: number;
     progressPercentage: number;
+    endDate?: string | null;
+    lastActivityAt?: string | null;
 }
 
 export interface MemberMyWorkData {

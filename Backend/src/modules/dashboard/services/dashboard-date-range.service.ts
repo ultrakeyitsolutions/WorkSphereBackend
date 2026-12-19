@@ -118,7 +118,55 @@ export class DashboardDateRangeService {
         let prevStartDate: Date;
         let prevEndDate: Date;
 
-        switch (period) {
+        // Trailing N calendar days ending today (inclusive), previous = the N days before.
+        const trailingDays = (n: number) => {
+            const end = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 23, 59, 59, 999, timezone);
+            const start = this.startOfDayOffset(end, -(n - 1), timezone);
+            const prevEnd = new Date(start.getTime() - 1);
+            const prevStart = this.startOfDayOffset(start, -n, timezone);
+            return { start, end, prevStart, prevEnd };
+        };
+
+        switch (period as string) {
+            case 'week':
+            case 'this_week': {
+                // Monday of the current week → today; previous = the same span last week.
+                const todayStart = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 0, 0, 0, 0, timezone);
+                const weekday = new Date(Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day)).getUTCDay(); // 0=Sun
+                const sinceMonday = (weekday + 6) % 7;
+                startDate = this.startOfDayOffset(todayStart, -sinceMonday, timezone);
+                endDate = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 23, 59, 59, 999, timezone);
+                prevStartDate = this.startOfDayOffset(startDate, -7, timezone);
+                // End of the same weekday last week = (start of today-6) - 1ms
+                prevEndDate = new Date(this.startOfDayOffset(endDate, -6, timezone).getTime() - 1);
+                break;
+            }
+            case 'last_90_days':
+            case 'last_3_months': {
+                const r = trailingDays(90);
+                ({ start: startDate, end: endDate, prevStart: prevStartDate, prevEnd: prevEndDate } = r);
+                break;
+            }
+            case 'last_6_months': {
+                const r = trailingDays(182);
+                ({ start: startDate, end: endDate, prevStart: prevStartDate, prevEnd: prevEndDate } = r);
+                break;
+            }
+            case 'this_year': {
+                startDate = this.getUtcDateForTimezone(todayParts.year, 1, 1, 0, 0, 0, 0, timezone);
+                endDate = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 23, 59, 59, 999, timezone);
+                prevStartDate = this.getUtcDateForTimezone(todayParts.year - 1, 1, 1, 0, 0, 0, 0, timezone);
+                const lastYearSameDay = Math.min(todayParts.day, new Date(Date.UTC(todayParts.year - 1, todayParts.month, 0)).getUTCDate());
+                prevEndDate = this.getUtcDateForTimezone(todayParts.year - 1, todayParts.month, lastYearSameDay, 23, 59, 59, 999, timezone);
+                break;
+            }
+            case 'last_year': {
+                startDate = this.getUtcDateForTimezone(todayParts.year - 1, 1, 1, 0, 0, 0, 0, timezone);
+                endDate = this.getUtcDateForTimezone(todayParts.year - 1, 12, 31, 23, 59, 59, 999, timezone);
+                prevStartDate = this.getUtcDateForTimezone(todayParts.year - 2, 1, 1, 0, 0, 0, 0, timezone);
+                prevEndDate = this.getUtcDateForTimezone(todayParts.year - 2, 12, 31, 23, 59, 59, 999, timezone);
+                break;
+            }
             case 'today': {
                 startDate = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 0, 0, 0, 0, timezone);
                 endDate = this.getUtcDateForTimezone(todayParts.year, todayParts.month, todayParts.day, 23, 59, 59, 999, timezone);
@@ -252,6 +300,19 @@ export class DashboardDateRangeService {
             previousStartDateStr,
             previousEndDateStr,
         };
+    }
+
+    /** Start of the calendar day `offsetDays` away from the day containing `d`, in `tz` (DST-safe). */
+    public static startOfDayOffset(d: Date, offsetDays: number, tz: string): Date {
+        const p = this.getDatePartsInTimezone(d, tz);
+        const shifted = new Date(Date.UTC(p.year, p.month - 1, p.day + offsetDays));
+        return this.getUtcDateForTimezone(
+            shifted.getUTCFullYear(),
+            shifted.getUTCMonth() + 1,
+            shifted.getUTCDate(),
+            0, 0, 0, 0,
+            tz
+        );
     }
 
     public static calculatePercentageChange(

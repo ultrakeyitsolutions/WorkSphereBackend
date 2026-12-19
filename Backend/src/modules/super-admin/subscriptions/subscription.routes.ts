@@ -68,4 +68,31 @@ router.post(
     SubscriptionController.cancelSubscription
 );
 
+// Renew after a stop: resume until the original due date, or 402 if a payment is needed
+router.post(
+    '/renew',
+    authorizePermissions('SUBSCRIPTION_UPDATE'),
+    SubscriptionController.renewSubscription
+);
+
+// Plan change requests from the company (e.g. "downgrade now", with a reason)
+router.get('/plan-requests', authorizePermissions('SUBSCRIPTION_READ'), SubscriptionController.listPlanRequests);
+router.post(
+    '/plan-requests/:requestId/approve',
+    authorizePermissions('SUBSCRIPTION_UPDATE'),
+    SubscriptionController.approvePlanRequest
+);
+router.post(
+    '/plan-requests/:requestId/reject',
+    authorizePermissions('SUBSCRIPTION_UPDATE'),
+    SubscriptionController.rejectPlanRequest
+);
+
+// Remove a scheduled stop (or a pending cancel-at-period-end)
+router.post(
+    '/cancel/undo',
+    authorizePermissions('SUBSCRIPTION_DELETE'),
+    SubscriptionController.removeScheduledStop
+);
+
 export default router;

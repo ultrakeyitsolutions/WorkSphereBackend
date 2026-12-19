@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { Attendance, IAttendance } from '../attendance/attendance.model';
+import { Attendance } from '../attendance/attendance.model';
 import { TimeTracking, ITimeTracking, TrackingState } from '../task-tracking/time-tracking.model';
 import { TaskActivity, ActivityType, ITaskActivity } from '../task-activities/task-activity.model';
 import { Task } from '../tasks/task.model';
@@ -7,17 +7,20 @@ import { Project } from '../companyadmin/projects/project.model';
 import { User } from '../users/user.model';
 import { ProjectService } from '../companyadmin/projects/project.service';
 import { CompanyMember } from '../companyadmin/invitations/company-member.model';
+import { Company } from '../super-admin/companies/company.model';
 import { TimesheetApproval, ITimesheetApproval } from './timesheet-approval.model';
 import { TimesheetCorrection } from './timesheet-correction.model';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { AppError } from '../../utils/AppError';
-import { TimesheetCalculatorService } from './timesheet-calculator.service';
+import { DashboardDateRangeService } from '../dashboard/services/dashboard-date-range.service';
+import { TimesheetCalculatorService, DayAttendance, DayWindow } from './timesheet-calculator.service';
 import {
     TimesheetFilter,
     TimesheetResponse,
     TimesheetUserSummary,
     TimesheetDayData,
+    TimesheetHealthSummary,
     AnomalyRecord,
     TimelineEntry,
     ProjectDistribution,
@@ -27,50 +30,46 @@ import {
     ProductivityMetrics
 } from './timesheet.types';
 import { Request } from 'express';
+import { AttendanceAdjustment } from '../attendance/attendance-adjustment.model';
+import { AttendanceAdjustmentService } from '../attendance/attendance-adjustment.service';
+import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
+import { AdjustmentStatus, AttendanceStatus } from '../attendance/attendance.types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Parse a YYYY-MM-DD string to the UTC start-of-day Date */
+/** Parse a YYYY-MM-DD string to the UTC start-of-day Date (approval period keys) */
 function toStartOfDay(dateStr: string): Date {
     return new Date(`${dateStr}T00:00:00.000Z`);
 }
 
-/** Parse a YYYY-MM-DD string to the UTC end-of-day Date */
+/** Parse a YYYY-MM-DD string to the UTC end-of-day Date (approval period keys) */
 function toEndOfDay(dateStr: string): Date {
     return new Date(`${dateStr}T23:59:59.999Z`);
 }
 
-/** Convert a Date to a YYYY-MM-DD string in UTC */
-function toDateKey(date: Date): string {
-    return date.toISOString().slice(0, 10);
+const ACTIVE_TRACKING_STATES = [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD];
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+type EnrichedActivity = ITaskActivity & { taskTitle?: string; projectName?: string };
+
+/**
+ * The requested date range expressed as calendar days in the company's timezone.
+ * The controller sends `YYYY-MM-DDT00:00Z` / `YYYY-MM-DDT23:59Z`; we read the calendar
+ * dates back out and rebuild each day at local midnight.
+ */
+interface RangeContext {
+    timezone: string;
+    startStr: string;
+    endStr: string;
+    days: DayWindow[];
+    start: Date;
+    end: Date;
 }
 
-/** Enumerate all calendar days between two UTC Date objects (inclusive) */
-function enumerateDays(startDate: Date, endDate: Date): string[] {
-    const days: string[] = [];
-    const cursor = new Date(startDate);
-    cursor.setUTCHours(0, 0, 0, 0);
-    const end = new Date(endDate);
-    end.setUTCHours(0, 0, 0, 0);
-    while (cursor <= end) {
-        days.push(cursor.toISOString().slice(0, 10));
-        cursor.setUTCDate(cursor.getUTCDate() + 1);
-    }
-    return days;
-}
-
-/** Resolve a User document for display (name, email, avatar) */
-async function resolveUserProfile(userId: string): Promise<{
-    fullName: string;
-    email: string;
-    avatar: string | null;
-}> {
-    const user = await User.findById(userId).select('name email').lean();
-    return {
-        fullName: user ? (user as any).name ?? 'Unknown' : 'Unknown',
-        email:    user ? (user as any).email ?? '' : '',
-        avatar:   null // avatar not stored on User model; extend when needed
-    };
+/** Per user, per day computed data */
+interface UserDayResult {
+    day: TimesheetDayData;
+    hasData: boolean;
 }
 
 // ─── TimesheetService ─────────────────────────────────────────────────────────
@@ -81,48 +80,23 @@ export class TimesheetService {
     // AUTHORIZATION HELPERS
     // ──────────────────────────────────────────────────────────────────────────
 
-    /**
-     * Validate that an employeeId belongs to this company.
-     * Returns the validated userId string.
-     * Throws 403 if it does not belong.
-     */
-    private static async enforceEmployeeBelongsToCompany(
-        companyId: string,
-        employeeId: string
-    ): Promise<string> {
+    private static async enforceEmployeeBelongsToCompany(companyId: string, employeeId: string): Promise<string> {
         const member = await CompanyMember.findOne({
             companyId: new Types.ObjectId(companyId),
             userId: new Types.ObjectId(employeeId)
         }).lean();
-
-        if (!member) {
-            throw AppError.forbidden('EMPLOYEE_NOT_IN_COMPANY');
-        }
+        if (!member) throw AppError.forbidden('EMPLOYEE_NOT_IN_COMPANY');
         return employeeId;
     }
 
-    /**
-     * Check if a role is an admin role (Company Admin, Super Admin, etc.)
-     */
     public static isAdminRole(role?: string): boolean {
         if (!role) return false;
         const r = role.toUpperCase();
         return r === 'COMPANY_ADMIN' || r === 'SUPER_ADMIN' || r === 'ADMIN';
     }
 
-    /**
-     * For Members: verify they have access to the requested projectId.
-     * For Admins: projectId is not access-checked beyond belonging to the company.
-     */
-    private static async enforceProjectAccess(
-        companyId: string,
-        userId: string,
-        role: string,
-        projectId: string
-    ): Promise<void> {
-        const isAdmin = TimesheetService.isAdminRole(role);
-        if (isAdmin) {
-            // Admin: just verify the project belongs to the company
+    private static async enforceProjectAccess(companyId: string, userId: string, role: string, projectId: string): Promise<void> {
+        if (TimesheetService.isAdminRole(role)) {
             const project = await Project.findOne({
                 _id: new Types.ObjectId(projectId),
                 companyId: new Types.ObjectId(companyId)
@@ -130,98 +104,116 @@ export class TimesheetService {
             if (!project) throw AppError.notFound('PROJECT_NOT_FOUND');
             return;
         }
-
-        // Member: must have been granted project access
         const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
-        if (!canAccess) {
-            throw AppError.forbidden('UNAUTHORIZED_PROJECT_ACCESS');
-        }
+        if (!canAccess) throw AppError.forbidden('UNAUTHORIZED_PROJECT_ACCESS');
     }
 
-    /**
-     * Determine the effective target userId for a request.
-     * - Member:        always returns their own JWT userId (ignores employeeId)
-     * - Company Admin: returns the requested employeeId (validated), or null for "all employees"
-     */
+    /** Members always get their own id; admins get the requested employee or null (= everyone). */
     private static async resolveTargetUserId(
         companyId: string,
         requestingUserId: string,
         role: string,
         requestedEmployeeId?: string
     ): Promise<string | null> {
-        const isAdmin = TimesheetService.isAdminRole(role);
-
-        if (!isAdmin) {
-            // Member: always own data — ignore any supplied employeeId
-            return requestingUserId;
-        }
-
-        if (requestedEmployeeId) {
-            return TimesheetService.enforceEmployeeBelongsToCompany(companyId, requestedEmployeeId);
-        }
-
-        return null; // Admin with no filter = all company employees
+        if (!TimesheetService.isAdminRole(role)) return requestingUserId;
+        if (requestedEmployeeId) return TimesheetService.enforceEmployeeBelongsToCompany(companyId, requestedEmployeeId);
+        return null;
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // DATA FETCHING HELPERS
+    // RANGE / DATA HELPERS
     // ──────────────────────────────────────────────────────────────────────────
 
-    /** Get all active company employee user IDs (paginated) */
-    private static async getCompanyEmployeeIds(
-        companyId: string,
-        page: number,
-        pageSize: number
-    ): Promise<{ userIds: string[]; total: number }> {
-        const [members, total] = await Promise.all([
-            CompanyMember.find({
-                companyId: new Types.ObjectId(companyId),
-                status: 'ACTIVE'
-            })
-                .select('userId')
-                .skip((page - 1) * pageSize)
-                .limit(pageSize)
-                .lean(),
-            CompanyMember.countDocuments({
-                companyId: new Types.ObjectId(companyId),
-                status: 'ACTIVE'
-            })
-        ]);
+    private static async resolveRange(companyId: string, startDate: Date, endDate: Date): Promise<RangeContext> {
+        const company = await Company.findById(companyId).select('timezone').lean();
+        const timezone = DashboardDateRangeService.resolveTimezone(undefined, (company as { timezone?: string } | null)?.timezone);
+        const startStr = startDate.toISOString().slice(0, 10);
+        const endStr = endDate.toISOString().slice(0, 10);
+
+        const days: DayWindow[] = [];
+        const [sy, sm, sd] = startStr.split('-').map(Number);
+        const cursor = new Date(Date.UTC(sy, sm - 1, sd));
+        const last = new Date(`${endStr}T00:00:00.000Z`).getTime();
+        while (cursor.getTime() <= last && days.length < 400) {
+            const y = cursor.getUTCFullYear();
+            const m = cursor.getUTCMonth() + 1;
+            const d = cursor.getUTCDate();
+            days.push({
+                date: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+                start: DashboardDateRangeService.getUtcDateForTimezone(y, m, d, 0, 0, 0, 0, timezone),
+                end: DashboardDateRangeService.getUtcDateForTimezone(y, m, d, 23, 59, 59, 999, timezone),
+            });
+            cursor.setUTCDate(cursor.getUTCDate() + 1);
+        }
+
         return {
-            userIds: members.map(m => m.userId.toString()),
-            total
+            timezone,
+            startStr,
+            endStr,
+            days,
+            start: days[0]?.start ?? startDate,
+            end: days[days.length - 1]?.end ?? endDate,
+        };
+    }
+
+    /** Active company members (stable order so pagination is consistent). */
+    private static async getCompanyEmployeeIds(companyId: string, page: number, pageSize: number) {
+        const match: Record<string, unknown> = { companyId: new Types.ObjectId(companyId), status: 'ACTIVE' };
+        const [members, total] = await Promise.all([
+            CompanyMember.find(match).select('userId').sort({ _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean(),
+            CompanyMember.countDocuments(match)
+        ]);
+        const ids = [...new Set(members.filter(m => m.userId).map(m => m.userId.toString()))];
+        return { userIds: ids, total };
+    }
+
+    /** Users with tracked time or task activity on a project inside the range. */
+    private static async getProjectUserIds(companyId: string, projectId: string, ctx: RangeContext): Promise<string[]> {
+        const companyObjId = new Types.ObjectId(companyId);
+        const projectObjId = new Types.ObjectId(projectId);
+        const [trackingUserIds, activityUserIds] = await Promise.all([
+            TimeTracking.find({
+                companyId: companyObjId,
+                projectId: projectObjId,
+                ...TimesheetService.sessionOverlapFilter(ctx)
+            }).distinct('userId'),
+            TaskActivity.find({
+                companyId: companyObjId,
+                projectId: projectObjId,
+                createdAt: { $gte: ctx.start, $lte: ctx.end }
+            }).distinct('userId')
+        ]);
+        return Array.from(new Set([...trackingUserIds, ...activityUserIds].map(id => id.toString())));
+    }
+
+    /** Sessions that overlap the range at all (they are clipped per day later). */
+    private static sessionOverlapFilter(ctx: RangeContext) {
+        return {
+            startedAt: { $lte: ctx.end },
+            $or: [
+                { endedAt: { $gte: ctx.start } },
+                { endedAt: null },
+                { state: { $in: ACTIVE_TRACKING_STATES } }
+            ]
         };
     }
 
     /**
-     * Core data loader: fetch attendance, tracking sessions, and activities
-     * for a set of userIds within a date range.
+     * Load attendance (by its real stored fields), tracking sessions overlapping the range,
+     * and task activities for a set of users.
      */
-    private static async loadRawData(
-        companyId: string,
-        userIds: string[],
-        startDate: Date,
-        endDate: Date,
-        projectId?: string
-    ) {
+    private static async loadRawData(companyId: string, userIds: string[], ctx: RangeContext, projectId?: string) {
         const companyObjId = new Types.ObjectId(companyId);
-        const userObjIds   = userIds.map(id => new Types.ObjectId(id));
+        const userObjIds = userIds.map(id => new Types.ObjectId(id));
 
-        const trackingQuery: any = {
+        const trackingQuery: Record<string, unknown> = {
             companyId: companyObjId,
             userId: { $in: userObjIds },
-            $or: [
-                { startedAt: { $gte: startDate, $lte: endDate } },
-                { endedAt: { $gte: startDate, $lte: endDate } },
-                { startedAt: { $lte: endDate }, endedAt: { $gte: startDate } },
-                { startedAt: { $lte: endDate }, state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } }
-            ]
+            ...TimesheetService.sessionOverlapFilter(ctx)
         };
-        if (projectId) {
-            trackingQuery.projectId = new Types.ObjectId(projectId);
-        }
+        if (projectId) trackingQuery.projectId = new Types.ObjectId(projectId);
 
-        const activityQuery: any = {
+        const activityQuery: Record<string, unknown> = {
             companyId: companyObjId,
             userId: { $in: userObjIds },
             type: {
@@ -234,378 +226,285 @@ export class TimesheetService {
                     ActivityType.TASK_CANCELLED
                 ]
             },
-            createdAt: { $gte: startDate, $lte: endDate }
+            createdAt: { $gte: ctx.start, $lte: ctx.end }
         };
-        if (projectId) {
-            activityQuery.projectId = new Types.ObjectId(projectId);
-        }
+        if (projectId) activityQuery.projectId = new Types.ObjectId(projectId);
 
-        const [attendanceRecords, trackingSessions, activities] = await Promise.all([
+        const [attendanceDocs, trackingSessions, activities] = await Promise.all([
+            // Attendance stores employeeId + a YYYY-MM-DD `date` (company local day).
             Attendance.find({
                 companyId: companyObjId,
-                userId: { $in: userObjIds },
-                checkInTime: { $gte: startDate, $lte: endDate }
+                employeeId: { $in: userObjIds },
+                date: { $gte: ctx.startStr, $lte: ctx.endStr }
             }).lean(),
-
-            TimeTracking.find(trackingQuery).lean(),
-            TaskActivity.find(activityQuery).lean()
+            TimeTracking.find(trackingQuery).lean() as Promise<ITimeTracking[]>,
+            TaskActivity.find(activityQuery).lean() as Promise<ITaskActivity[]>
         ]);
 
-        return { attendanceRecords, trackingSessions, activities };
+        const attendance = new Map<string, DayAttendance>();
+        for (const a of attendanceDocs as any[]) {
+            attendance.set(`${a.employeeId.toString()}|${a.date}`, {
+                attendanceId: a._id.toString(),
+                checkIn: a.actual?.firstCheckIn ? new Date(a.actual.firstCheckIn) : null,
+                checkOut: a.actual?.lastCheckOut ? new Date(a.actual.lastCheckOut) : null,
+                workedMinutes: a.actual?.workedMinutes || 0,
+                scheduledMinutes: a.scheduled?.workingMinutes ?? null,
+                isEdited: a.source === 'ADJUSTMENT',
+            });
+        }
+
+        return { attendance, trackingSessions, activities };
     }
 
-    /**
-     * Enrich activities with task titles and project names.
-     * Activities come from .lean() so they are plain objects, not Mongoose Documents.
-     */
-    private static async enrichActivities(
-        activities: any[]
-    ): Promise<(any & { taskTitle?: string; projectName?: string })[]> {
+    private static async enrichActivities(activities: ITaskActivity[]): Promise<EnrichedActivity[]> {
         if (!activities.length) return [];
-
-        const taskIds    = [...new Set(activities.map((a: any) => a.taskId?.toString()).filter(Boolean))];
-        const projectIds = [...new Set(activities.map((a: any) => a.projectId?.toString()).filter(Boolean))];
-
+        const taskIds = [...new Set(activities.map(a => a.taskId?.toString()).filter(Boolean))];
+        const projectIds = [...new Set(activities.map(a => a.projectId?.toString()).filter(Boolean))];
         const [tasks, projects] = await Promise.all([
-            taskIds.length    ? Task.find({ _id: { $in: taskIds } }).select('title').lean()    : [],
+            taskIds.length ? Task.find({ _id: { $in: taskIds } }).select('title').lean() : [],
             projectIds.length ? Project.find({ _id: { $in: projectIds } }).select('name').lean() : []
         ]);
-
-        const taskMap    = new Map(tasks.map((t: any)    => [t._id.toString(), t.title]));
-        const projectMap = new Map(projects.map((p: any) => [p._id.toString(), p.name]));
-
-        return activities.map((a: any) => ({
+        const taskMap = new Map((tasks as any[]).map(t => [t._id.toString(), t.title]));
+        const projectMap = new Map((projects as any[]).map(p => [p._id.toString(), p.name]));
+        return activities.map(a => ({
             ...a,
-            taskTitle:   taskMap.get(a.taskId?.toString() ?? '') ?? undefined,
+            taskTitle: taskMap.get(a.taskId?.toString() ?? '') ?? undefined,
             projectName: projectMap.get(a.projectId?.toString() ?? '') ?? undefined
-        }));
+        })) as EnrichedActivity[];
     }
 
-    /**
-     * Build the complete TimesheetDayData for a single user on a single calendar day.
-     */
-    private static buildDayData(
-        dateKey: string,
-        attendance: IAttendance | null,
-        sessions: ITimeTracking[],
-        activities: (ITaskActivity & { taskTitle?: string; projectName?: string })[],
-        projectIdFilter?: string
-    ): TimesheetDayData {
-        const isProjectFiltered = !!projectIdFilter;
+    /** Compute every day for every user. The single source for all timesheet numbers. */
+    private static async computeUserDays(
+        companyId: string,
+        userIds: string[],
+        ctx: RangeContext,
+        projectId: string | undefined,
+        options: { withTimeline: boolean },
+        now = new Date()
+    ): Promise<Map<string, UserDayResult[]>> {
+        const isProjectFiltered = !!projectId;
+        const { attendance, trackingSessions, activities } = await TimesheetService.loadRawData(companyId, userIds, ctx, projectId);
+        const enriched = options.withTimeline
+            ? await TimesheetService.enrichActivities(activities)
+            : (activities as EnrichedActivity[]);
 
-        // Filter sessions and activities to a specific project if requested
-        const filteredSessions = isProjectFiltered
-            ? sessions.filter(s => s.projectId?.toString() === projectIdFilter)
-            : sessions;
+        const sessionsByUser = new Map<string, ITimeTracking[]>();
+        for (const s of trackingSessions) {
+            const k = s.userId.toString();
+            if (!sessionsByUser.has(k)) sessionsByUser.set(k, []);
+            sessionsByUser.get(k)!.push(s);
+        }
+        const activitiesByUserDay = new Map<string, EnrichedActivity[]>();
+        for (const a of enriched) {
+            const k = `${a.userId.toString()}|${DashboardDateRangeService.formatDateInTimezone(new Date(a.createdAt), ctx.timezone)}`;
+            if (!activitiesByUserDay.has(k)) activitiesByUserDay.set(k, []);
+            activitiesByUserDay.get(k)!.push(a);
+        }
 
-        const filteredActivities = isProjectFiltered
-            ? activities.filter(a => a.projectId?.toString() === projectIdFilter)
-            : activities;
+        const result = new Map<string, UserDayResult[]>();
+        for (const userId of userIds) {
+            const sessions = sessionsByUser.get(userId) ?? [];
+            const rows: UserDayResult[] = ctx.days.map(day => {
+                const att = attendance.get(`${userId}|${day.date}`) ?? null;
+                const dayActivities = activitiesByUserDay.get(`${userId}|${day.date}`) ?? [];
+                const metrics = TimesheetCalculatorService.calculateDayMetrics(att, sessions, day, now, isProjectFiltered);
+                const anomalies = TimesheetCalculatorService.detectAnomalies(
+                    metrics, att, sessions, dayActivities, day, now, isProjectFiltered
+                );
+                const health = TimesheetCalculatorService.calculateHealthSummary(anomalies);
+                const timeline = options.withTimeline
+                    ? TimesheetCalculatorService.buildTimeline(isProjectFiltered ? null : att, dayActivities)
+                    : [];
+                const hasData = metrics.totalWorkHours > 0 || anomalies.length > 0 || dayActivities.length > 0 || !!att?.checkIn;
+                return {
+                    hasData,
+                    day: {
+                        date: day.date,
+                        checkInTime: att?.checkIn ? att.checkIn.toISOString() : null,
+                        checkOutTime: att?.checkOut ? att.checkOut.toISOString() : null,
+                        attendanceId: att?.attendanceId ?? null,
+                        isEdited: !!att?.isEdited,
+                        timesheetHealth: health,
+                        anomalies,
+                        activities: timeline,
+                        ...metrics
+                    }
+                };
+            });
+            result.set(userId, rows);
+        }
+        return result;
+    }
 
-        const metrics   = TimesheetCalculatorService.calculateDayMetrics(
-            attendance,
-            filteredSessions,
-            isProjectFiltered
-        );
-        const anomalies = TimesheetCalculatorService.detectAnomalies(
-            metrics,
-            attendance,
-            filteredSessions,
-            filteredActivities,
-            dateKey,
-            isProjectFiltered
-        );
-        const health    = TimesheetCalculatorService.calculateHealthSummary(anomalies);
-        const timeline  = TimesheetCalculatorService.buildTimeline(
-            isProjectFiltered && !filteredSessions.length ? null : attendance,
-            filteredActivities
-        );
+    private static async loadProfiles(userIds: string[]) {
+        if (!userIds.length) return () => ({ fullName: 'Unknown', email: '', avatar: null as string | null });
+        const users = await User.find({ _id: { $in: userIds.map(id => new Types.ObjectId(id)) } }).select('name email avatar').lean();
+        const map = new Map<string, { fullName: string; email: string; avatar: string | null }>();
+        for (const u of users as any[]) map.set(u._id.toString(), { fullName: u.name ?? 'Unknown', email: u.email ?? '', avatar: u.avatar ?? null });
+        return (id: string) => map.get(id) ?? { fullName: 'Unknown', email: '', avatar: null };
+    }
 
-        return {
-            date: dateKey,
-            checkInTime:  attendance?.checkInTime ? attendance.checkInTime.toISOString() : null,
-            checkOutTime: attendance?.checkOutTime ? attendance.checkOutTime.toISOString() : null,
-            timesheetHealth: health,
-            anomalies,
-            activities: timeline,
-            ...metrics
-        };
+    /** Latest approval record per user that overlaps the range. */
+    private static async loadApprovals(companyId: string, userIds: string[], ctx: RangeContext) {
+        const docs = await TimesheetApproval.find({
+            companyId: new Types.ObjectId(companyId),
+            userId: { $in: userIds.map(id => new Types.ObjectId(id)) },
+            periodStart: { $lte: toEndOfDay(ctx.endStr) },
+            periodEnd: { $gte: toStartOfDay(ctx.startStr) }
+        }).sort({ periodEnd: -1, updatedAt: -1 }).lean();
+        const map = new Map<string, TimesheetUserSummary['approval']>();
+        const exact = (d: any) =>
+            new Date(d.periodStart).toISOString().slice(0, 10) === ctx.startStr &&
+            new Date(d.periodEnd).toISOString().slice(0, 10) === ctx.endStr;
+        // An exact match for the selected dates wins over any other overlapping period
+        const ordered = [...(docs as any[])].sort((a, b) => Number(exact(b)) - Number(exact(a)));
+        for (const d of ordered) {
+            const k = d.userId.toString();
+            if (map.has(k)) continue;
+            map.set(k, {
+                id: d._id.toString(),
+                status: d.status,
+                periodStart: new Date(d.periodStart).toISOString().slice(0, 10),
+                periodEnd: new Date(d.periodEnd).toISOString().slice(0, 10),
+                submittedAt: d.submittedAt ? new Date(d.submittedAt).toISOString() : null,
+                rejectionReason: d.rejectionReason ?? null
+            });
+        }
+        return map;
+    }
+
+    /** Resolve which users a non-paginated endpoint covers. */
+    private static async resolveUserScope(
+        companyId: string,
+        requestingUserId: string,
+        role: string,
+        ctx: RangeContext,
+        employeeId?: string,
+        projectId?: string
+    ): Promise<string[]> {
+        const targetUserId = await TimesheetService.resolveTargetUserId(companyId, requestingUserId, role, employeeId);
+        if (projectId) await TimesheetService.enforceProjectAccess(companyId, targetUserId ?? requestingUserId, role, projectId);
+        if (targetUserId) return [targetUserId];
+        if (projectId) return TimesheetService.getProjectUserIds(companyId, projectId, ctx);
+        const { userIds } = await TimesheetService.getCompanyEmployeeIds(companyId, 1, 1000);
+        return userIds;
     }
 
     // ──────────────────────────────────────────────────────────────────────────
     // PUBLIC API
     // ──────────────────────────────────────────────────────────────────────────
 
-    /**
-     * Main timesheet endpoint handler.
-     * Enforces role-based access; Members always get their own data only.
-     */
+    /** Main timesheet table + summary cards. */
     static async getTimesheetData(
         companyId: string,
         requestingUserId: string,
         role: string,
         filter: TimesheetFilter
     ): Promise<TimesheetResponse> {
-        const { startDate, endDate, projectId, page, pageSize } = filter;
+        const { projectId, page, pageSize } = filter;
+        const ctx = await TimesheetService.resolveRange(companyId, filter.startDate, filter.endDate);
 
-        // 1. Resolve which employee(s) to fetch
-        const targetUserId = await TimesheetService.resolveTargetUserId(
-            companyId, requestingUserId, role, filter.employeeId
-        );
-
-        // 2. Enforce project access BEFORE any query
+        const targetUserId = await TimesheetService.resolveTargetUserId(companyId, requestingUserId, role, filter.employeeId);
         if (projectId) {
-            const checkUserId = targetUserId ?? requestingUserId;
-            await TimesheetService.enforceProjectAccess(companyId, checkUserId, role, projectId);
+            await TimesheetService.enforceProjectAccess(companyId, targetUserId ?? requestingUserId, role, projectId);
         }
 
-        // 3. Determine userIds to process
         let userIds: string[];
         let total: number;
-
         if (targetUserId) {
             userIds = [targetUserId];
-            total   = 1;
+            total = 1;
         } else if (projectId) {
-            // Admin requesting by project without a specific employee:
-            // Find ALL members who have timesheet data (time tracking or activity) for the selected project
-            const start = startDate;
-            const end   = endDate;
-            const companyObjId = new Types.ObjectId(companyId);
-            const projectObjId = new Types.ObjectId(projectId);
-
-            const [trackingUserIds, activityUserIds] = await Promise.all([
-                TimeTracking.find({
-                    companyId: companyObjId,
-                    projectId: projectObjId,
-                    $or: [
-                        { startedAt: { $gte: start, $lte: end } },
-                        { endedAt: { $gte: start, $lte: end } },
-                        { startedAt: { $lte: end }, endedAt: { $gte: start } },
-                        { startedAt: { $lte: end }, state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } }
-                    ]
-                }).distinct('userId'),
-
-                TaskActivity.find({
-                    companyId: companyObjId,
-                    projectId: projectObjId,
-                    createdAt: { $gte: start, $lte: end }
-                }).distinct('userId')
-            ]);
-
-            const uniqueUserIds = Array.from(new Set([
-                ...trackingUserIds.map(id => id.toString()),
-                ...activityUserIds.map(id => id.toString())
-            ]));
-
-            total = uniqueUserIds.length;
-            const skip = (page - 1) * pageSize;
-            userIds = uniqueUserIds.slice(skip, skip + pageSize);
+            const all = await TimesheetService.getProjectUserIds(companyId, projectId, ctx);
+            total = all.length;
+            userIds = all.slice((page - 1) * pageSize, (page - 1) * pageSize + pageSize);
         } else {
-            // Admin requesting all employees (paginated)
             const result = await TimesheetService.getCompanyEmployeeIds(companyId, page, pageSize);
             userIds = result.userIds;
-            total   = result.total;
+            total = result.total;
         }
 
-        if (!userIds.length) {
-            return TimesheetService.emptyResponse(startDate, endDate, page, pageSize);
-        }
+        if (!userIds.length) return TimesheetService.emptyResponse(ctx, page, pageSize);
 
-        // 4. Load raw data (filtered by projectId if supplied)
-        const { attendanceRecords, trackingSessions, activities } =
-            await TimesheetService.loadRawData(companyId, userIds, startDate, endDate, projectId);
+        const [perUser, profileOf, approvals] = await Promise.all([
+            TimesheetService.computeUserDays(companyId, userIds, ctx, projectId, { withTimeline: true }),
+            TimesheetService.loadProfiles(userIds),
+            TimesheetService.loadApprovals(companyId, userIds, ctx)
+        ]);
 
-        // 5. Enrich activities
-        const enrichedActivities = await TimesheetService.enrichActivities(activities);
-
-        // 6. Build per-user summaries
-        const days = enumerateDays(startDate, endDate);
-        const users: TimesheetUserSummary[] = [];
-
-        for (const userId of userIds) {
-            const profile = await resolveUserProfile(userId);
-
-            // Group data by day key for this user
-            const userAttendance = attendanceRecords.filter(a => a.userId.toString() === userId);
-            const userSessions   = trackingSessions.filter(s => s.userId.toString() === userId);
-            const userActivities = enrichedActivities.filter(a => a.userId.toString() === userId);
-
-            const attendanceByDay = new Map<string, IAttendance>();
-            for (const att of userAttendance) {
-                attendanceByDay.set(toDateKey(att.checkInTime), att);
-            }
-
-            const sessionsByDay = new Map<string, ITimeTracking[]>();
-            for (const session of userSessions) {
-                const dk = toDateKey(session.startedAt);
-                if (!sessionsByDay.has(dk)) sessionsByDay.set(dk, []);
-                sessionsByDay.get(dk)!.push(session);
-            }
-
-            const activitiesByDay = new Map<string, (ITaskActivity & { taskTitle?: string; projectName?: string })[]>();
-            for (const act of userActivities) {
-                const dk = toDateKey(act.createdAt);
-                if (!activitiesByDay.has(dk)) activitiesByDay.set(dk, []);
-                activitiesByDay.get(dk)!.push(act);
-            }
-
+        const users: TimesheetUserSummary[] = userIds.map(userId => {
+            const rows = perUser.get(userId) ?? [];
             const dailyHours: Record<string, TimesheetDayData> = {};
-            const allAnomalies: AnomalyRecord[] = [];
-            let totalProductionHours  = 0;
-            let totalBreakHours       = 0;
-            let totalIdleHours        = 0;
-            let totalOvertimeHours    = 0;
-            let totalWorkHours        = 0;
-
-            for (const dateKey of days) {
-                const dayData = TimesheetService.buildDayData(
-                    dateKey,
-                    attendanceByDay.get(dateKey) ?? null,
-                    sessionsByDay.get(dateKey) ?? [],
-                    activitiesByDay.get(dateKey) ?? [],
-                    projectId
-                );
-                dailyHours[dateKey] = dayData;
-                allAnomalies.push(...dayData.anomalies);
-                totalProductionHours += dayData.productionHours;
-                totalBreakHours      += dayData.breakHours;
-                totalIdleHours       += dayData.idleHours;
-                totalOvertimeHours   += dayData.overtimeHours;
-                totalWorkHours       += dayData.totalWorkHours;
+            const activeHealth: TimesheetHealthSummary[] = [];
+            let flags = 0;
+            for (const r of rows) {
+                dailyHours[r.day.date] = r.day;
+                flags += r.day.anomalies.length;
+                if (r.hasData) activeHealth.push(r.day.timesheetHealth);
             }
-
-            const overallHealth = TimesheetCalculatorService.calculateHealthSummary(allAnomalies);
-
-            // Round totals to 2dp
-            const r = (n: number) => Math.round(n * 100) / 100;
-
-            users.push({
+            const totals = TimesheetCalculatorService.sumMetrics(rows.map(r => r.day));
+            return {
                 userId,
-                ...profile,
-                timesheetHealth: overallHealth,
+                ...profileOf(userId),
+                timesheetHealth: TimesheetCalculatorService.calculatePeriodHealth(activeHealth, flags),
                 dailyHours,
-                totalProductionHours:  r(totalProductionHours),
-                totalBreakHours:       r(totalBreakHours),
-                totalIdleHours:        r(totalIdleHours),
-                totalMeetingHours:     0,
-                totalEfficientHours:   0,
+                totalProductionHours: totals.productionHours,
+                totalBreakHours: totals.breakHours,
+                totalIdleHours: totals.idleHours,
+                totalMeetingHours: 0,
+                totalEfficientHours: 0,
                 totalInefficientHours: 0,
-                totalOvertimeHours:    r(totalOvertimeHours),
-                totalWorkHours:        r(totalWorkHours)
-            });
-        }
+                totalOvertimeHours: totals.overtimeHours,
+                totalWorkHours: totals.totalWorkHours,
+                totalProductivityScore: totals.productivityScore,
+                daysWorked: rows.filter(r => r.day.totalWorkHours > 0).length,
+                approval: approvals.get(userId) ?? null
+            };
+        });
 
-        // 7. Compute grand totals
-        const r = (n: number) => Math.round(n * 100) / 100;
-        const grandProductionHours = r(users.reduce((s, u) => s + u.totalProductionHours, 0));
-        const grandBreakHours      = r(users.reduce((s, u) => s + u.totalBreakHours,      0));
-        const grandIdleHours       = r(users.reduce((s, u) => s + u.totalIdleHours,       0));
-        const grandOvertimeHours   = r(users.reduce((s, u) => s + u.totalOvertimeHours,   0));
-        const grandWorkHours       = r(users.reduce((s, u) => s + u.totalWorkHours,       0));
+        const grandProduction = r2(users.reduce((s, u) => s + u.totalProductionHours, 0));
+        const grandWork = r2(users.reduce((s, u) => s + u.totalWorkHours, 0));
 
         return {
-            startDate: startDate.toISOString().slice(0, 10),
-            endDate:   endDate.toISOString().slice(0, 10),
+            startDate: ctx.startStr,
+            endDate: ctx.endStr,
+            timezone: ctx.timezone,
             users,
-            grandTotalProductionHours: grandProductionHours,
-            grandTotalBreakHours:      grandBreakHours,
-            grandTotalIdleHours:       grandIdleHours,
-            grandTotalMeetingHours:    0,
-            grandTotalOvertimeHours:   grandOvertimeHours,
-            grandTotalWorkHours:       grandWorkHours,
-            pagination: {
-                page,
-                pageSize,
-                total,
-                totalPages: Math.ceil(total / pageSize)
-            }
+            grandTotalProductionHours: grandProduction,
+            grandTotalBreakHours: r2(users.reduce((s, u) => s + u.totalBreakHours, 0)),
+            grandTotalIdleHours: r2(users.reduce((s, u) => s + u.totalIdleHours, 0)),
+            grandTotalMeetingHours: 0,
+            grandTotalOvertimeHours: r2(users.reduce((s, u) => s + u.totalOvertimeHours, 0)),
+            grandTotalWorkHours: grandWork,
+            grandProductivityScore: TimesheetCalculatorService.safePercentage(grandProduction, grandWork),
+            pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) }
         };
     }
 
-    /**
-     * Productivity trend — daily metrics array for a user.
-     */
+    /** Daily trend: per day, the sum over the users in scope (productivity from summed hours). */
     static async getProductivityTrend(
         companyId: string,
         requestingUserId: string,
         role: string,
         filter: TimesheetFilter
     ): Promise<{ date: string; metrics: ProductivityMetrics }[]> {
-        const targetUserId = await TimesheetService.resolveTargetUserId(
-            companyId, requestingUserId, role, filter.employeeId
+        const ctx = await TimesheetService.resolveRange(companyId, filter.startDate, filter.endDate);
+        const userIds = await TimesheetService.resolveUserScope(
+            companyId, requestingUserId, role, ctx, filter.employeeId, filter.projectId
         );
+        if (!userIds.length) return ctx.days.map(d => ({ date: d.date, metrics: TimesheetCalculatorService.zeroMetrics() }));
 
-        if (filter.projectId && targetUserId) {
-            await TimesheetService.enforceProjectAccess(companyId, targetUserId, role, filter.projectId);
-        }
-
-        const days = enumerateDays(filter.startDate, filter.endDate);
-        const isProjectFiltered = !!filter.projectId;
-
-        let userIds: string[];
-        if (targetUserId) {
-            userIds = [targetUserId];
-        } else if (filter.projectId) {
-            const start = filter.startDate;
-            const end   = filter.endDate;
-            const pObjId = new Types.ObjectId(filter.projectId);
-            const foundIds = await TimeTracking.find({
-                companyId: new Types.ObjectId(companyId),
-                projectId: pObjId,
-                $or: [
-                    { startedAt: { $gte: start, $lte: end } },
-                    { endedAt: { $gte: start, $lte: end } },
-                    { startedAt: { $lte: end }, endedAt: { $gte: start } },
-                    { startedAt: { $lte: end }, state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } }
-                ]
-            }).distinct('userId');
-            userIds = foundIds.map(id => id.toString());
-        } else {
-            const result = await TimesheetService.getCompanyEmployeeIds(companyId, 1, 100);
-            userIds = result.userIds;
-        }
-
-        if (!userIds.length) {
-            return days.map(d => ({ date: d, metrics: TimesheetCalculatorService.zeroMetrics() }));
-        }
-
-        const { attendanceRecords, trackingSessions } = await TimesheetService.loadRawData(
-            companyId, userIds, filter.startDate, filter.endDate, filter.projectId
-        );
-
-        const attendanceByDay = new Map<string, IAttendance[]>();
-        for (const att of attendanceRecords) {
-            const dk = toDateKey(att.checkInTime);
-            if (!attendanceByDay.has(dk)) attendanceByDay.set(dk, []);
-            attendanceByDay.get(dk)!.push(att);
-        }
-
-        const sessionsByDay = new Map<string, ITimeTracking[]>();
-        for (const session of trackingSessions) {
-            const dk = toDateKey(session.startedAt);
-            if (!sessionsByDay.has(dk)) sessionsByDay.set(dk, []);
-            sessionsByDay.get(dk)!.push(session);
-        }
-
-        return days.map(dateKey => {
-            const filteredSessions = filter.projectId
-                ? (sessionsByDay.get(dateKey) ?? []).filter(s => s.projectId?.toString() === filter.projectId)
-                : sessionsByDay.get(dateKey) ?? [];
-
-            const dayAttendance = attendanceByDay.get(dateKey)?.[0] ?? null;
-
-            const metrics = TimesheetCalculatorService.calculateDayMetrics(
-                dayAttendance,
-                filteredSessions,
-                isProjectFiltered
-            );
-            return { date: dateKey, metrics };
-        });
+        const perUser = await TimesheetService.computeUserDays(companyId, userIds, ctx, filter.projectId, { withTimeline: false });
+        return ctx.days.map((d, i) => ({
+            date: d.date,
+            metrics: TimesheetCalculatorService.sumMetrics(userIds.map(u => perUser.get(u)![i].day))
+        }));
     }
 
     /**
-     * Compare two time periods for a user.
+     * Compare two periods (one employee, or everyone when no employee is chosen).
+     * percentageChange = (current − previous) / previous × 100, null when previous is 0.
+     * For productivityScore the change is in percentage points.
      */
     static async comparePeriods(
         companyId: string,
@@ -615,141 +514,86 @@ export class TimesheetService {
         previousPeriod: PeriodFilter,
         employeeId?: string
     ): Promise<ComparisonMetric[]> {
-        const targetUserId = await TimesheetService.resolveTargetUserId(
-            companyId, requestingUserId, role, employeeId
-        );
-        if (!targetUserId) {
-            throw AppError.badRequest('employeeId is required for period comparison');
-        }
-
-        const [currentData, previousData] = await Promise.all([
-            TimesheetService.loadRawData(companyId, [targetUserId], currentPeriod.startDate, currentPeriod.endDate),
-            TimesheetService.loadRawData(companyId, [targetUserId], previousPeriod.startDate, previousPeriod.endDate)
+        const [currentCtx, previousCtx] = await Promise.all([
+            TimesheetService.resolveRange(companyId, currentPeriod.startDate, currentPeriod.endDate),
+            TimesheetService.resolveRange(companyId, previousPeriod.startDate, previousPeriod.endDate)
         ]);
+        const userIds = await TimesheetService.resolveUserScope(companyId, requestingUserId, role, currentCtx, employeeId);
 
-        const calcAgg = (records: IAttendance[], sessions: ITimeTracking[]) => {
-            let productionHours = 0, breakHours = 0, totalWorkHours = 0;
-            const attByDay = new Map<string, IAttendance>();
-            for (const att of records) attByDay.set(toDateKey(att.checkInTime), att);
-            const sesByDay = new Map<string, ITimeTracking[]>();
-            for (const s of sessions) {
-                const dk = toDateKey(s.startedAt);
-                if (!sesByDay.has(dk)) sesByDay.set(dk, []);
-                sesByDay.get(dk)!.push(s);
-            }
-            for (const [dk, att] of attByDay) {
-                const m = TimesheetCalculatorService.calculateDayMetrics(att, sesByDay.get(dk) ?? []);
-                productionHours += m.productionHours;
-                breakHours      += m.breakHours;
-                totalWorkHours  += m.totalWorkHours;
-            }
-            return {
-                productionHours: Math.round(productionHours * 100) / 100,
-                breakHours:      Math.round(breakHours * 100) / 100,
-                totalWorkHours:  Math.round(totalWorkHours * 100) / 100,
-                productivityScore: TimesheetCalculatorService.safePercentage(productionHours, totalWorkHours)
-            };
+        const totalsFor = async (ctx: RangeContext) => {
+            if (!userIds.length) return TimesheetCalculatorService.zeroMetrics();
+            const perUser = await TimesheetService.computeUserDays(companyId, userIds, ctx, undefined, { withTimeline: false });
+            const rows: ProductivityMetrics[] = [];
+            perUser.forEach(list => list.forEach(r => rows.push(r.day)));
+            return TimesheetCalculatorService.sumMetrics(rows);
         };
+        const [current, previous] = await Promise.all([totalsFor(currentCtx), totalsFor(previousCtx)]);
 
-        const current  = calcAgg(currentData.attendanceRecords, currentData.trackingSessions);
-        const previous = calcAgg(previousData.attendanceRecords, previousData.trackingSessions);
-
-        const makeMetric = (key: string, curr: number, prev: number): ComparisonMetric => {
-            const diff = Math.round((curr - prev) * 100) / 100;
+        const makeMetric = (key: string, curr: number, prev: number, points = false): ComparisonMetric => {
+            const diff = r2(curr - prev);
+            let percentageChange: number | null;
+            if (points) percentageChange = Math.round(diff * 10) / 10;
+            else percentageChange = prev > 0 ? Math.round((diff / prev) * 1000) / 10 : null;
             return {
                 metric: key,
                 currentValue: curr,
                 previousValue: prev,
-                percentageChange: TimesheetCalculatorService.safePercentage(Math.abs(diff), prev || 1),
+                percentageChange,
                 trend: diff > 0 ? 'UP' : diff < 0 ? 'DOWN' : 'FLAT'
             };
         };
 
         return [
-            makeMetric('totalWorkHours',    current.totalWorkHours,    previous.totalWorkHours),
-            makeMetric('productionHours',   current.productionHours,   previous.productionHours),
-            makeMetric('breakHours',        current.breakHours,        previous.breakHours),
-            makeMetric('productivityScore', current.productivityScore, previous.productivityScore)
+            makeMetric('totalWorkHours', current.totalWorkHours, previous.totalWorkHours),
+            makeMetric('productionHours', current.productionHours, previous.productionHours),
+            makeMetric('breakHours', current.breakHours, previous.breakHours),
+            makeMetric('productivityScore', current.productivityScore, previous.productivityScore, true)
         ];
     }
 
-    /**
-     * Project-based time distribution for a user or company-wide in a date range.
-     */
+    /** Production (WORK) hours per project inside the range, clipped to the range. */
     static async getProjectDistribution(
         companyId: string,
         requestingUserId: string,
         role: string,
         filter: TimesheetFilter
     ): Promise<ProjectDistribution[]> {
-        const targetUserId = await TimesheetService.resolveTargetUserId(
-            companyId, requestingUserId, role, filter.employeeId
-        );
+        const ctx = await TimesheetService.resolveRange(companyId, filter.startDate, filter.endDate);
+        const targetUserId = await TimesheetService.resolveTargetUserId(companyId, requestingUserId, role, filter.employeeId);
 
-        let trackingSessions: ITimeTracking[];
+        const query: Record<string, unknown> = {
+            companyId: new Types.ObjectId(companyId),
+            ...TimesheetService.sessionOverlapFilter(ctx)
+        };
+        if (targetUserId) query.userId = new Types.ObjectId(targetUserId);
+        const sessions = (await TimeTracking.find(query).lean()) as ITimeTracking[];
 
-        if (targetUserId) {
-            const raw = await TimesheetService.loadRawData(
-                companyId, [targetUserId], filter.startDate, filter.endDate
-            );
-            trackingSessions = raw.trackingSessions;
-        } else {
-            // Company-wide project distribution across all tracking sessions
-            const start = filter.startDate;
-            const end   = filter.endDate;
-            trackingSessions = await TimeTracking.find({
-                companyId: new Types.ObjectId(companyId),
-                $or: [
-                    { startedAt: { $gte: start, $lte: end } },
-                    { endedAt: { $gte: start, $lte: end } },
-                    { startedAt: { $lte: end }, endedAt: { $gte: start } },
-                    { startedAt: { $lte: end }, state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } }
-                ]
-            }).lean();
-        }
-
-        // Accumulate production hours per project
-        const projectHours = new Map<string, number>();
-        for (const session of trackingSessions) {
-            const pId = session.projectId?.toString();
+        const now = new Date();
+        const projectMs = new Map<string, number>();
+        for (const s of sessions) {
+            const pId = s.projectId?.toString();
             if (!pId) continue;
-            const workMs = session.intervals
-                .filter(i => i.type === 'WORK')
-                .reduce((sum, i) => {
-                    const end = i.endedAt ? i.endedAt.getTime() : Date.now();
-                    return sum + Math.max(0, end - i.startedAt.getTime());
-                }, 0);
-            projectHours.set(pId, (projectHours.get(pId) ?? 0) + workMs);
+            const { workMs } = TimesheetCalculatorService.clippedIntervalMs([s], ctx.start, ctx.end, now);
+            if (workMs > 0) projectMs.set(pId, (projectMs.get(pId) ?? 0) + workMs);
         }
+        if (!projectMs.size) return [];
 
-        if (!projectHours.size) return [];
-
-        const projectIds = Array.from(projectHours.keys());
-        const projects   = await Project.find({ _id: { $in: projectIds } }).select('name').lean();
-        const nameMap    = new Map(projects.map((p: any) => [p._id.toString(), p.name]));
-
-        const totalMs = Array.from(projectHours.values()).reduce((a, b) => a + b, 0);
+        const projectIds = Array.from(projectMs.keys());
+        const projects = await Project.find({ _id: { $in: projectIds } }).select('name').lean();
+        const nameMap = new Map((projects as any[]).map(p => [p._id.toString(), p.name]));
+        const totalMs = Array.from(projectMs.values()).reduce((a, b) => a + b, 0);
 
         return projectIds
-            .map(pId => {
-                const hours = TimesheetCalculatorService.msToHours(projectHours.get(pId)!);
-                return {
-                    projectId: pId,
-                    projectName: nameMap.get(pId) ?? 'Unknown Project',
-                    totalHours: hours,
-                    percentageOfTrackedTime: TimesheetCalculatorService.safePercentage(
-                        projectHours.get(pId)!, totalMs
-                    )
-                };
-            })
+            .map(pId => ({
+                projectId: pId,
+                projectName: nameMap.get(pId) ?? 'Unknown Project',
+                totalHours: TimesheetCalculatorService.msToHours(projectMs.get(pId)!),
+                percentageOfTrackedTime: TimesheetCalculatorService.safePercentage(projectMs.get(pId)!, totalMs)
+            }))
             .sort((a, b) => b.totalHours - a.totalHours);
     }
 
-    /**
-     * Chronological timeline for a single user on a single date.
-     * Members can only access their own timeline.
-     * Admins can access any employee in the same company.
-     */
+    /** Chronological timeline for one user on one (company-local) date. */
     static async getTimeline(
         companyId: string,
         requestingUserId: string,
@@ -758,108 +602,46 @@ export class TimesheetService {
         date: string
     ): Promise<TimelineEntry[]> {
         const isAdmin = TimesheetService.isAdminRole(role);
-
         if (!isAdmin && targetUserId !== requestingUserId) {
             throw AppError.forbidden('CANNOT_VIEW_ANOTHER_EMPLOYEES_TIMELINE');
         }
-
         if (isAdmin && targetUserId !== requestingUserId) {
             await TimesheetService.enforceEmployeeBelongsToCompany(companyId, targetUserId);
         }
 
-        const startDate = toStartOfDay(date);
-        const endDate   = toEndOfDay(date);
-
-        const { attendanceRecords, activities } = await TimesheetService.loadRawData(
-            companyId, [targetUserId], startDate, endDate
-        );
-
+        const ctx = await TimesheetService.resolveRange(companyId, toStartOfDay(date), toEndOfDay(date));
+        const { attendance, activities } = await TimesheetService.loadRawData(companyId, [targetUserId], ctx);
         const enriched = await TimesheetService.enrichActivities(activities);
-        const attendance = attendanceRecords[0] ?? null;
-
-        return TimesheetCalculatorService.buildTimeline(attendance, enriched);
+        return TimesheetCalculatorService.buildTimeline(attendance.get(`${targetUserId}|${date}`) ?? null, enriched);
     }
 
-    /**
-     * Get anomalies for a user in a date range.
-     */
+    /** Anomalies per day; on company-wide views each anomaly carries the employee's name. */
     static async getAnomalies(
         companyId: string,
         requestingUserId: string,
         role: string,
         filter: TimesheetFilter
     ): Promise<{ date: string; anomalies: AnomalyRecord[] }[]> {
-        const targetUserId = await TimesheetService.resolveTargetUserId(
-            companyId, requestingUserId, role, filter.employeeId
+        const ctx = await TimesheetService.resolveRange(companyId, filter.startDate, filter.endDate);
+        const userIds = await TimesheetService.resolveUserScope(
+            companyId, requestingUserId, role, ctx, filter.employeeId, filter.projectId
         );
-
-        let userIds: string[];
-        if (targetUserId) {
-            userIds = [targetUserId];
-        } else if (filter.projectId) {
-            const start = filter.startDate;
-            const end   = filter.endDate;
-            const pObjId = new Types.ObjectId(filter.projectId);
-            const foundIds = await TimeTracking.find({
-                companyId: new Types.ObjectId(companyId),
-                projectId: pObjId,
-                $or: [
-                    { startedAt: { $gte: start, $lte: end } },
-                    { endedAt: { $gte: start, $lte: end } },
-                    { startedAt: { $lte: end }, endedAt: { $gte: start } },
-                    { startedAt: { $lte: end }, state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } }
-                ]
-            }).distinct('userId');
-            userIds = foundIds.map(id => id.toString());
-        } else {
-            const result = await TimesheetService.getCompanyEmployeeIds(companyId, 1, 50);
-            userIds = result.userIds;
-        }
-
         if (!userIds.length) return [];
 
-        const isProjectFiltered = !!filter.projectId;
-        const { attendanceRecords, trackingSessions, activities } = await TimesheetService.loadRawData(
-            companyId, userIds, filter.startDate, filter.endDate, filter.projectId
-        );
+        const [perUser, profileOf] = await Promise.all([
+            TimesheetService.computeUserDays(companyId, userIds, ctx, filter.projectId, { withTimeline: false }),
+            TimesheetService.loadProfiles(userIds)
+        ]);
 
-        const days = enumerateDays(filter.startDate, filter.endDate);
-
-        const attByDay = new Map<string, IAttendance>();
-        for (const att of attendanceRecords) attByDay.set(toDateKey(att.checkInTime), att);
-
-        const sesByDay = new Map<string, ITimeTracking[]>();
-        for (const s of trackingSessions) {
-            const dk = toDateKey(s.startedAt);
-            if (!sesByDay.has(dk)) sesByDay.set(dk, []);
-            sesByDay.get(dk)!.push(s);
-        }
-
-        const actByDay = new Map<string, ITaskActivity[]>();
-        for (const a of activities) {
-            const dk = toDateKey(a.createdAt);
-            if (!actByDay.has(dk)) actByDay.set(dk, []);
-            actByDay.get(dk)!.push(a);
-        }
-
-        return days
-            .map(dateKey => {
-                const metrics = TimesheetCalculatorService.calculateDayMetrics(
-                    attByDay.get(dateKey) ?? null,
-                    sesByDay.get(dateKey) ?? [],
-                    isProjectFiltered
-                );
-                const anomalies = TimesheetCalculatorService.detectAnomalies(
-                    metrics,
-                    attByDay.get(dateKey) ?? null,
-                    sesByDay.get(dateKey) ?? [],
-                    actByDay.get(dateKey) ?? [],
-                    dateKey,
-                    isProjectFiltered
-                );
-                return { date: dateKey, anomalies };
-            })
-            .filter(d => d.anomalies.length > 0);
+        return ctx.days
+            .map((d, i) => ({
+                date: d.date,
+                anomalies: userIds.flatMap(u =>
+                    perUser.get(u)![i].day.anomalies.map(a => ({ ...a, userId: u, employeeName: profileOf(u).fullName }))
+                )
+            }))
+            .filter(d => d.anomalies.length > 0)
+            .reverse(); // most recent day first
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -879,41 +661,34 @@ export class TimesheetService {
     ): Promise<ITimesheetApproval> {
         const periodStart = toStartOfDay(periodStartStr);
         const periodEnd   = toEndOfDay(periodEndStr);
+        const companyObjId = new Types.ObjectId(companyId);
+        const userObjId = new Types.ObjectId(userId);
+        const fmt = (d: Date) => new Date(d).toISOString().slice(0, 10);
 
-        const existing = await TimesheetApproval.findOne({
-            companyId: new Types.ObjectId(companyId),
-            userId:    new Types.ObjectId(userId),
-            periodStart,
-            periodEnd
-        });
+        // Any other period that shares days with this one and is still in play blocks the submit
+        const clash = await TimesheetApproval.findOne({
+            companyId: companyObjId,
+            userId: userObjId,
+            status: { $in: [TimesheetApprovalStatus.SUBMITTED, TimesheetApprovalStatus.APPROVED, TimesheetApprovalStatus.LOCKED] },
+            periodStart: { $lte: periodEnd },
+            periodEnd: { $gte: periodStart },
+        }).lean();
 
-        if (existing) {
-            if (existing.status === TimesheetApprovalStatus.LOCKED) {
-                throw AppError.conflict('TIMESHEET_PERIOD_LOCKED');
-            }
-            if (existing.status === TimesheetApprovalStatus.SUBMITTED) {
-                throw AppError.conflict('TIMESHEET_ALREADY_SUBMITTED');
-            }
+        if (clash) {
+            const same = fmt(clash.periodStart) === periodStartStr && fmt(clash.periodEnd) === periodEndStr;
+            const label = same ? 'This period' : `Your timesheet for ${fmt(clash.periodStart)} to ${fmt(clash.periodEnd)}`;
+            if (clash.status === TimesheetApprovalStatus.LOCKED) throw AppError.conflict(`${label} is locked and can't be changed.`);
+            if (clash.status === TimesheetApprovalStatus.APPROVED) throw AppError.conflict(`${label} is already approved.`);
+            throw AppError.conflict(`${label} is already waiting for approval.`);
         }
 
         const approval = await TimesheetApproval.findOneAndUpdate(
+            { companyId: companyObjId, userId: userObjId, periodStart, periodEnd },
             {
-                companyId: new Types.ObjectId(companyId),
-                userId:    new Types.ObjectId(userId),
-                periodStart,
-                periodEnd
-            },
-            {
-                $set: {
-                    status:      TimesheetApprovalStatus.SUBMITTED,
-                    submittedAt: new Date()
-                },
-                $setOnInsert: {
-                    companyId: new Types.ObjectId(companyId),
-                    userId:    new Types.ObjectId(userId),
-                    periodStart,
-                    periodEnd
-                }
+                $set: { status: TimesheetApprovalStatus.SUBMITTED, submittedAt: new Date() },
+                // A resubmit after a rejection starts a fresh review
+                $unset: { rejectionReason: 1, reviewedBy: 1, reviewedAt: 1 },
+                $setOnInsert: { companyId: companyObjId, userId: userObjId, periodStart, periodEnd },
             },
             { upsert: true, returnDocument: 'after' }
         );
@@ -938,15 +713,21 @@ export class TimesheetService {
         });
 
         if (!approval) {
-            throw AppError.notFound('TIMESHEET_APPROVAL_NOT_FOUND');
+            throw AppError.notFound('Timesheet not found.');
         }
 
         if (approval.status === TimesheetApprovalStatus.LOCKED) {
-            throw AppError.conflict('TIMESHEET_PERIOD_LOCKED');
+            throw AppError.conflict('This timesheet is locked and can no longer be changed.');
+        }
+        if ((action === 'APPROVE' || action === 'REJECT') && approval.status !== TimesheetApprovalStatus.SUBMITTED) {
+            throw AppError.conflict(`Only timesheets waiting for approval can be ${action === 'APPROVE' ? 'approved' : 'rejected'}.`);
+        }
+        if (action === 'LOCK' && approval.status !== TimesheetApprovalStatus.APPROVED) {
+            throw AppError.conflict('Approve the timesheet before locking it.');
         }
 
         if (action === 'REJECT' && (!reason || !reason.trim())) {
-            throw AppError.badRequest('REJECTION_REASON_REQUIRED');
+            throw AppError.badRequest('Please give a reason for rejecting.');
         }
 
         const now = new Date();
@@ -955,6 +736,7 @@ export class TimesheetService {
 
         if (action === 'APPROVE') {
             approval.status = TimesheetApprovalStatus.APPROVED;
+            approval.rejectionReason = undefined;
         } else if (action === 'REJECT') {
             approval.status          = TimesheetApprovalStatus.REJECTED;
             approval.rejectionReason = reason!.trim();
@@ -971,88 +753,194 @@ export class TimesheetService {
     // ──────────────────────────────────────────────────────────────────────────
 
     /**
-     * Admin creates a manual correction.
-     * One of attendanceId, trackingId, or activityId must be provided.
-     * Always writes an AuditLog entry — fire-and-forget.
+     * Admin fixes an employee's check-in / check-out for one day.
+     * The change goes through the attendance adjustment flow (recalculates worked time, late
+     * and overtime minutes, writes the audit log) and is approved straight away. A timesheet
+     * correction record keeps the before/after for the timesheet history.
      */
-    static async createCorrection(
+    static async correctDay(
         companyId: string,
         adminId: string,
-        data: {
-            userId: string;
-            attendanceId?: string;
-            trackingId?: string;
-            activityId?: string;
-            fieldChanged: string;
-            originalValue: any;
-            newValue: any;
-            reason: string;
-        },
+        data: { userId: string; date: string; checkIn?: string | null; checkOut?: string | null; reason: string },
         req?: Request
     ) {
-        if (!data.attendanceId && !data.trackingId && !data.activityId) {
-            throw AppError.badRequest('One of attendanceId, trackingId, or activityId is required');
+        await TimesheetService.enforceEmployeeBelongsToCompany(companyId, data.userId);
+        const companyObjId = new Types.ObjectId(companyId);
+        const userObjId = new Types.ObjectId(data.userId);
+
+        const locked = await TimesheetApproval.exists({
+            companyId: companyObjId,
+            userId: userObjId,
+            status: TimesheetApprovalStatus.LOCKED,
+            periodStart: { $lte: toEndOfDay(data.date) },
+            periodEnd: { $gte: toStartOfDay(data.date) },
+        });
+        if (locked) throw AppError.conflict('This day is in a locked timesheet and can no longer be changed.');
+
+        const ctx = await TimesheetService.resolveRange(companyId, toStartOfDay(data.date), toEndOfDay(data.date));
+        const [y, m, d] = data.date.split('-').map(Number);
+        const at = (hhmm: string) => {
+            const [h, min] = hhmm.split(':').map(Number);
+            return DashboardDateRangeService.getUtcDateForTimezone(y, m, d, h, min, 0, 0, ctx.timezone);
+        };
+
+        let attendance: any = await Attendance.findOne({ companyId: companyObjId, employeeId: userObjId, date: data.date });
+
+        const checkIn = data.checkIn ? at(data.checkIn) : attendance?.actual?.firstCheckIn ?? null;
+        let checkOut = data.checkOut ? at(data.checkOut) : attendance?.actual?.lastCheckOut ?? null;
+        if (!checkIn) throw AppError.badRequest('Add a check-in time — this day has none yet.');
+        // Check-out earlier than check-in means it was after midnight (night shift)
+        if (checkOut && checkOut.getTime() <= checkIn.getTime()) {
+            if (!data.checkOut) throw AppError.badRequest('Check-in must be before the existing check-out.');
+            checkOut = new Date(checkOut.getTime() + 24 * 3600_000);
+        }
+        if (checkOut && checkOut.getTime() - checkIn.getTime() > 24 * 3600_000) {
+            throw AppError.badRequest('A work day can be at most 24 hours long.');
+        }
+        if (checkIn.getTime() > Date.now() || (checkOut && checkOut.getTime() > Date.now())) {
+            throw AppError.badRequest("Times can't be in the future.");
         }
 
-        // Verify the target employee belongs to the same company
-        await TimesheetService.enforceEmployeeBelongsToCompany(companyId, data.userId);
+        if (!attendance) {
+            const shift = await AttendanceCalculationService.resolveShiftSchedule(companyId, data.userId, new Date(`${data.date}T12:00:00Z`));
+            attendance = await Attendance.create({
+                companyId: companyObjId,
+                employeeId: userObjId,
+                date: data.date,
+                status: AttendanceStatus.ABSENT,
+                shiftId: shift.shiftId || null,
+                scheduled: {
+                    startTime: shift.scheduledStartTime || null,
+                    endTime: shift.scheduledEndTime || null,
+                    workingMinutes: shift.scheduledWorkingMinutes || 480,
+                    shiftName: shift.shiftName || 'General Shift',
+                    shiftCode: shift.shiftCode || 'GEN',
+                    gracePeriodMinutes: shift.gracePeriodMinutes || 0,
+                    earlyCheckoutGraceMinutes: shift.earlyCheckoutGraceMinutes || 0,
+                },
+                actual: { firstCheckIn: null, lastCheckOut: null, workedMinutes: 0 },
+                metrics: { lateMinutes: 0, earlyLeaveMinutes: 0, overtimeMinutes: 0 },
+            });
+        }
+
+        const pending = await AttendanceAdjustment.exists({ attendanceId: attendance._id, status: AdjustmentStatus.PENDING });
+        if (pending) {
+            throw AppError.conflict('The employee already asked to correct this day. Review that request in Attendance first.');
+        }
+
+        const before = {
+            checkIn: attendance.actual?.firstCheckIn ? new Date(attendance.actual.firstCheckIn).toISOString() : null,
+            checkOut: attendance.actual?.lastCheckOut ? new Date(attendance.actual.lastCheckOut).toISOString() : null,
+        };
+        const after = { checkIn: checkIn.toISOString(), checkOut: checkOut ? checkOut.toISOString() : null };
+
+        const adjustment = await AttendanceAdjustment.create({
+            companyId: companyObjId,
+            employeeId: userObjId,
+            attendanceId: attendance._id,
+            date: data.date,
+            oldValues: {
+                status: attendance.status,
+                firstCheckIn: attendance.actual?.firstCheckIn || null,
+                lastCheckOut: attendance.actual?.lastCheckOut || null,
+                workedMinutes: attendance.actual?.workedMinutes || 0,
+            },
+            requestedValues: {
+                status: attendance.status === AttendanceStatus.ABSENT ? AttendanceStatus.PRESENT : attendance.status,
+                firstCheckIn: checkIn,
+                lastCheckOut: checkOut,
+                workedMinutes: checkOut ? AttendanceCalculationService.calculateWorkedMinutes(checkIn, checkOut, 0) : 0,
+            },
+            reason: data.reason.trim(),
+            requestedBy: new Types.ObjectId(adminId),
+            status: AdjustmentStatus.PENDING,
+        });
+        await AttendanceAdjustmentService.approveAdjustment(companyId, adjustment._id.toString(), adminId);
 
         const correction = await TimesheetCorrection.create({
-            companyId:     new Types.ObjectId(companyId),
-            userId:        new Types.ObjectId(data.userId),
-            attendanceId:  data.attendanceId ? new Types.ObjectId(data.attendanceId) : undefined,
-            trackingId:    data.trackingId   ? new Types.ObjectId(data.trackingId)   : undefined,
-            activityId:    data.activityId   ? new Types.ObjectId(data.activityId)   : undefined,
-            fieldChanged:  data.fieldChanged,
-            originalValue: data.originalValue,
-            newValue:      data.newValue,
-            changedBy:     new Types.ObjectId(adminId),
-            reason:        data.reason.trim()
+            companyId: companyObjId,
+            userId: userObjId,
+            attendanceId: attendance._id,
+            fieldChanged: 'checkInOut',
+            originalValue: before,
+            newValue: after,
+            changedBy: new Types.ObjectId(adminId),
+            reason: data.reason.trim(),
         });
 
-        // Audit log — fire-and-forget; never blocks the response
         AuditLogService.log({
-            action:       AuditAction.OTHER,
-            actorId:      adminId,
+            action: AuditAction.OTHER,
+            actorId: adminId,
             targetUserId: data.userId,
             companyId,
-            description:  `Timesheet correction: field "${data.fieldChanged}" changed for user ${data.userId}. Reason: ${data.reason}`,
-            metadata: {
-                correctionId:  correction._id.toString(),
-                fieldChanged:  data.fieldChanged,
-                originalValue: data.originalValue,
-                newValue:      data.newValue,
-                attendanceId:  data.attendanceId,
-                trackingId:    data.trackingId,
-                activityId:    data.activityId
-            },
-            req
+            description: `Timesheet corrected for ${data.date}. Reason: ${data.reason.trim()}`,
+            metadata: { correctionId: correction._id.toString(), date: data.date, before, after },
+            req,
         });
 
-        return correction;
+        return { date: data.date, ...after };
+    }
+
+    /** Admin review queue: timesheets by status, newest first, with the employee's name. */
+    static async listApprovals(
+        companyId: string,
+        params: { status?: TimesheetApprovalStatus; page: number; pageSize: number }
+    ) {
+        const match: Record<string, unknown> = { companyId: new Types.ObjectId(companyId) };
+        if (params.status) match.status = params.status;
+        const [docs, total] = await Promise.all([
+            TimesheetApproval.find(match)
+                .sort({ submittedAt: -1, updatedAt: -1 })
+                .skip((params.page - 1) * params.pageSize)
+                .limit(params.pageSize)
+                .lean(),
+            TimesheetApproval.countDocuments(match),
+        ]);
+        const profileOf = await TimesheetService.loadProfiles([...new Set(docs.map((d) => d.userId.toString()))]);
+        const reviewerOf = await TimesheetService.loadProfiles(
+            [...new Set(docs.filter((d) => d.reviewedBy).map((d) => d.reviewedBy!.toString()))]
+        );
+        const counts = await TimesheetApproval.aggregate([
+            { $match: { companyId: new Types.ObjectId(companyId) } },
+            { $group: { _id: '$status', n: { $sum: 1 } } },
+        ]);
+
+        return {
+            approvals: docs.map((d) => ({
+                id: d._id.toString(),
+                userId: d.userId.toString(),
+                ...profileOf(d.userId.toString()),
+                status: d.status,
+                periodStart: new Date(d.periodStart).toISOString().slice(0, 10),
+                periodEnd: new Date(d.periodEnd).toISOString().slice(0, 10),
+                submittedAt: d.submittedAt ? new Date(d.submittedAt).toISOString() : null,
+                reviewedAt: d.reviewedAt ? new Date(d.reviewedAt).toISOString() : null,
+                reviewedBy: d.reviewedBy ? reviewerOf(d.reviewedBy.toString()).fullName : null,
+                rejectionReason: d.rejectionReason ?? null,
+            })),
+            counts: Object.fromEntries(counts.map((c: any) => [c._id, c.n])),
+            pagination: { page: params.page, pageSize: params.pageSize, total, totalPages: Math.max(1, Math.ceil(total / params.pageSize)) },
+        };
     }
 
     // ──────────────────────────────────────────────────────────────────────────
     // UTILITY
     // ──────────────────────────────────────────────────────────────────────────
 
-    private static emptyResponse(
-        startDate: Date,
-        endDate: Date,
-        page: number,
-        pageSize: number
-    ): TimesheetResponse {
+    private static emptyResponse(ctx: RangeContext, page: number, pageSize: number): TimesheetResponse {
         return {
-            startDate: startDate.toISOString().slice(0, 10),
-            endDate:   endDate.toISOString().slice(0, 10),
-            users:     [],
+            startDate: ctx.startStr,
+            endDate: ctx.endStr,
+            timezone: ctx.timezone,
+            users: [],
             grandTotalProductionHours: 0,
-            grandTotalBreakHours:      0,
-            grandTotalIdleHours:       0,
-            grandTotalMeetingHours:    0,
-            grandTotalOvertimeHours:   0,
-            grandTotalWorkHours:       0,
-            pagination: { page, pageSize, total: 0, totalPages: 0 }
+            grandTotalBreakHours: 0,
+            grandTotalIdleHours: 0,
+            grandTotalMeetingHours: 0,
+            grandTotalOvertimeHours: 0,
+            grandTotalWorkHours: 0,
+            grandProductivityScore: 0,
+            pagination: { page, pageSize, total: 0, totalPages: 1 }
         };
     }
 }

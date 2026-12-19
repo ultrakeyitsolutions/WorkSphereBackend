@@ -89,6 +89,8 @@ export interface IEmployeeExplanation {
 }
 
 export interface ISupportingEvidence {
+    /** Stored file (Files module); absent on entries recorded before files were actually stored. */
+    fileId?: string;
     fileUrl: string;
     fileName: string;
     fileType: string;

@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import { isWhiteLabelEntitled } from './white-label.entitlement';
+import { extractTenantSlugFromHost, buildTenantBaseUrl } from '../../../utils/tenant-url.util';
 import dns from 'dns/promises';
 import { Types } from 'mongoose';
 import { Company } from '../companies/company.model';
@@ -21,6 +23,7 @@ import { StorageConfigurationService } from '../storage/storage-config.service';
 import { StorageProviderFactory } from '../../../infrastructure/storage/storage-provider.factory';
 import { CloudinaryStorageProvider } from '../../../infrastructure/storage/providers/cloudinary-storage.provider';
 import { redisGet, redisSet, getRedisClient } from '../../../config/redis';
+import { assertWithinStorageLimit } from '../../files/upload-limits';
 
 // ─── Supported Assets & Limits ────────────────────────────────────────────────
 export const ALLOWED_BRANDING_MIME_TYPES = new Set([
@@ -152,7 +155,8 @@ export class WhiteLabelService {
 
         let settings = await WhiteLabelSettings.findOne({ companyId: company._id });
         if (!settings) {
-            // Self-healing: create default settings if record does not yet exist
+            // Self-healing: auto-provision white-label settings for companies that
+            // existed before this logic ran. Subdomain is slug-based (no DNS needed).
             settings = await WhiteLabelSettings.create({
                 tenantId: company.tenantId || `ws_comp_${company._id}`,
                 companyId: company._id,
@@ -166,8 +170,10 @@ export class WhiteLabelService {
                     ...DEFAULT_WHITE_LABEL_LOGIN,
                     heading: `Welcome to ${company.name}`,
                 },
-                customDomain: company.domain || null,
-                domainVerificationStatus: company.domain ? 'VERIFIED' : 'NONE',
+                // Subdomain is auto-verified — it's platform-managed (slug.uworksphere.com),
+                // not an external DNS-based custom domain. No manual verification needed.
+                customDomain: null,
+                domainVerificationStatus: 'NONE',
             });
         }
 
@@ -232,10 +238,11 @@ export class WhiteLabelService {
             }
 
             // If subdomain matching (e.g. acme.worksphere.io or acme.uworksphere.com or acme.localhost)
+            // Company subdomain ({slug}.<platform-host>) — strict match only; the old
+            // "first label of any host" rule resolved e.g. uworksphere.com → slug "uworksphere".
             if (!company) {
-                const parts = cleanHost.split('.');
-                if (parts.length >= 2) {
-                    const potentialSlug = parts[0];
+                const potentialSlug = extractTenantSlugFromHost(cleanHost);
+                if (potentialSlug) {
                     company = await Company.findOne({
                         slug: potentialSlug,
                         status: { $ne: 'DELETED' },
@@ -286,9 +293,18 @@ export class WhiteLabelService {
 
         const settings = await WhiteLabelSettings.findOne({ companyId: company._id });
 
+        // Build the platform-managed subdomain URL for this company.
+        // White-labeling uses slug-based subdomains (slug.uworksphere.com) —
+        // no external DNS verification required. This is auto-computed at runtime.
+        // {slug}.uworksphere.com once TENANT_SUBDOMAINS_ENABLED=true, else the central domain
+        const subdomainUrl = buildTenantBaseUrl(company.slug);
+
         let response: PublicBrandingResponse;
 
-        if (settings && settings.enabled) {
+        // Branding applies only while it is switched on AND the company's plan includes white-labeling.
+        const entitled = settings?.enabled ? await isWhiteLabelEntitled(String(company._id)) : false;
+
+        if (settings && settings.enabled && entitled) {
             response = {
                 tenantId: company.tenantId || settings.tenantId,
                 companyId: String(company._id),
@@ -298,15 +314,8 @@ export class WhiteLabelService {
                 faviconUrl: settings.faviconUrl || null,
                 appTitle: settings.appTitle || company.name,
                 whiteLabelEnabled: true,
-                theme: {
-                    primaryColor: settings.theme?.primaryColor || DEFAULT_WHITE_LABEL_THEME.primaryColor,
-                    secondaryColor: settings.theme?.secondaryColor || DEFAULT_WHITE_LABEL_THEME.secondaryColor,
-                    backgroundColor: settings.theme?.backgroundColor || DEFAULT_WHITE_LABEL_THEME.backgroundColor,
-                    textColor: settings.theme?.textColor || DEFAULT_WHITE_LABEL_THEME.textColor,
-                    accentColor: settings.theme?.accentColor || DEFAULT_WHITE_LABEL_THEME.accentColor,
-                    sidebarBackground: settings.theme?.sidebarBackground || DEFAULT_WHITE_LABEL_THEME.sidebarBackground,
-                    sidebarText: settings.theme?.sidebarText || DEFAULT_WHITE_LABEL_THEME.sidebarText,
-                },
+                // White-labeling covers assets + login page only; colours come from the separate Theme feature.
+                theme: { ...DEFAULT_WHITE_LABEL_THEME },
                 loginPage: {
                     heading: settings.loginPage?.heading || `Welcome to ${company.name}`,
                     subtitle: settings.loginPage?.subtitle || DEFAULT_WHITE_LABEL_LOGIN.subtitle,
@@ -314,8 +323,9 @@ export class WhiteLabelService {
                     backgroundImageUrl: settings.loginPage?.backgroundImageUrl || null,
                     hideWorkSphereBranding: Boolean(settings.loginPage?.hideWorkSphereBranding),
                 },
-                customDomain: settings.customDomain || null,
-                domainVerified: settings.domainVerificationStatus === 'VERIFIED',
+                // Subdomain is platform-managed and auto-verified — always expose it.
+                customDomain: subdomainUrl,
+                domainVerified: true,
             };
         } else {
             // Default branding with company name fallback
@@ -333,8 +343,9 @@ export class WhiteLabelService {
                     ...DEFAULT_WHITE_LABEL_LOGIN,
                     heading: `Welcome to ${company.name}`,
                 },
-                customDomain: company.domain || null,
-                domainVerified: Boolean(company.domain),
+                // Even without white-label enabled, still expose the subdomain URL
+                customDomain: subdomainUrl,
+                domainVerified: true,
             };
         }
 
@@ -377,17 +388,8 @@ export class WhiteLabelService {
         }
         if (dto.appTitle !== undefined) settings.appTitle = dto.appTitle;
 
-        if (dto.theme) {
-            settings.theme = {
-                primaryColor: dto.theme.primaryColor ?? settings.theme.primaryColor,
-                secondaryColor: dto.theme.secondaryColor ?? settings.theme.secondaryColor,
-                backgroundColor: dto.theme.backgroundColor ?? settings.theme.backgroundColor,
-                textColor: dto.theme.textColor ?? settings.theme.textColor,
-                accentColor: dto.theme.accentColor ?? settings.theme.accentColor,
-                sidebarBackground: dto.theme.sidebarBackground ?? settings.theme.sidebarBackground,
-                sidebarText: dto.theme.sidebarText ?? settings.theme.sidebarText,
-            };
-        }
+        // Theme palette and custom domain are not part of white-labeling (the workspace subdomain is
+        // assigned at registration; colours live in the separate Theme feature) — those fields are ignored.
 
         if (dto.loginPage) {
             settings.loginPage = {
@@ -401,30 +403,6 @@ export class WhiteLabelService {
         }
 
         // emailBranding intentionally omitted — feature not supported.
-
-        if (dto.customDomain !== undefined) {
-            const cleanDomain = dto.customDomain ? dto.customDomain.toLowerCase().trim() : null;
-            if (cleanDomain && cleanDomain !== settings.customDomain) {
-                // Check uniqueness across other companies
-                const existing = await WhiteLabelSettings.findOne({
-                    customDomain: cleanDomain,
-                    companyId: { $ne: company._id },
-                });
-                if (existing) {
-                    throw new AppError(`Domain "${cleanDomain}" is already claimed by another company`, 409);
-                }
-
-                settings.customDomain = cleanDomain;
-                settings.domainVerificationStatus = 'PENDING';
-                settings.domainVerificationToken = `ws-verify-${crypto.randomBytes(12).toString('hex')}`;
-                settings.verifiedAt = null;
-            } else if (!cleanDomain) {
-                settings.customDomain = null;
-                settings.domainVerificationStatus = 'NONE';
-                settings.domainVerificationToken = null;
-                settings.verifiedAt = null;
-            }
-        }
 
         settings.updatedBy = actorUserId && Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : null;
         await settings.save();
@@ -470,142 +448,6 @@ export class WhiteLabelService {
         });
 
         return settings;
-    }
-
-    // ── 5. Configure Custom Domain ────────────────────────────────────────────
-    static async configureCustomDomain(companyIdOrTenantId: string, domain: string, actorUserId?: string) {
-        const company = await this.resolveCompany(companyIdOrTenantId);
-        if (!company) {
-            throw new AppError('Company not found', 404);
-        }
-
-        const cleanDomain = domain.toLowerCase().trim();
-
-        // Check uniqueness
-        const existing = await WhiteLabelSettings.findOne({
-            customDomain: cleanDomain,
-            companyId: { $ne: company._id },
-        });
-        if (existing) {
-            throw new AppError(`Domain "${cleanDomain}" is already claimed by another organization`, 409);
-        }
-
-        const settings = await this.getBranding(String(company._id));
-        const verificationToken = `ws-verify-${crypto.randomBytes(16).toString('hex')}`;
-
-        settings.customDomain = cleanDomain;
-        settings.domainVerificationStatus = 'PENDING';
-        settings.domainVerificationToken = verificationToken;
-        settings.verifiedAt = null;
-        settings.updatedBy = actorUserId && Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : null;
-        await settings.save();
-
-        await this.invalidateCache(company.tenantId, company.slug, cleanDomain);
-
-        return {
-            customDomain: cleanDomain,
-            domainVerificationStatus: settings.domainVerificationStatus,
-            verificationToken,
-            instructions: {
-                recordType: 'TXT',
-                host: '_worksphere-challenge',
-                value: verificationToken,
-                ttl: 300,
-            },
-        };
-    }
-
-    // ── 6. Verify Custom Domain Ownership ─────────────────────────────────────
-    static async verifyCustomDomain(
-        companyIdOrTenantId: string,
-        actorUserId?: string,
-        mockSuccess = false,
-        verificationType: 'DNS_TXT' | 'CNAME' | 'TOKEN' = 'DNS_TXT',
-    ) {
-        const company = await this.resolveCompany(companyIdOrTenantId);
-        if (!company) {
-            throw new AppError('Company not found', 404);
-        }
-
-        const settings = await this.getBranding(String(company._id));
-        if (!settings.customDomain || !settings.domainVerificationToken) {
-            throw new AppError('No custom domain configured to verify', 400);
-        }
-
-        const domain = settings.customDomain;
-        const expectedToken = settings.domainVerificationToken;
-        let verified = false;
-        let dnsFailureReason: string | null = null;
-
-        if (mockSuccess || process.env.NODE_ENV === 'test') {
-            verified = true;
-        } else {
-            // Primary: Check TXT record on _worksphere-challenge.<domain>
-            const challengeHost = `_worksphere-challenge.${domain}`;
-            try {
-                const txtRecords = await dns.resolveTxt(challengeHost);
-                const flatTxt = txtRecords.flat().join(' ');
-                if (flatTxt.includes(expectedToken)) {
-                    verified = true;
-                } else {
-                    dnsFailureReason = `TXT record found at "${challengeHost}" but token did not match. Found: "${flatTxt}"`;
-                }
-            } catch (primaryErr: any) {
-                dnsFailureReason = `No TXT record at "${challengeHost}" (${primaryErr.code ?? primaryErr.message})`;
-
-                // Fallback: Check TXT record directly on the apex domain
-                try {
-                    const apexTxt = await dns.resolveTxt(domain);
-                    const flatApex = apexTxt.flat().join(' ');
-                    if (flatApex.includes(expectedToken)) {
-                        verified = true;
-                        dnsFailureReason = null;
-                    } else {
-                        dnsFailureReason = `TXT record found at apex "${domain}" but token did not match. Found: "${flatApex}"`;
-                    }
-                } catch (apexErr: any) {
-                    dnsFailureReason = `No TXT record at "${challengeHost}" (${primaryErr.code ?? primaryErr.message}) or apex "${domain}" (${apexErr.code ?? apexErr.message})`;
-                }
-            }
-        }
-
-        if (verified) {
-            settings.domainVerificationStatus = 'VERIFIED';
-            settings.verifiedAt = new Date();
-            await settings.save();
-
-            // Link to company domain field
-            company.domain = domain;
-            await company.save();
-
-            await this.invalidateCache(company.tenantId, company.slug, domain);
-
-            await AuditLogService.log({
-                action: AuditAction.COMPANY_UPDATED,
-                actorId: actorUserId || null,
-                companyId: String(company._id),
-                companyName: company.name,
-                success: true,
-                description: `Custom domain "${domain}" successfully verified for "${company.name}"`,
-                metadata: { customDomain: domain, status: 'VERIFIED' },
-            });
-
-            return {
-                verified: true,
-                domain,
-                status: 'VERIFIED',
-                verifiedAt: settings.verifiedAt,
-            };
-        } else {
-            settings.domainVerificationStatus = 'FAILED';
-            await settings.save();
-
-            const detail = dnsFailureReason ? ` Reason: ${dnsFailureReason}` : '';
-            throw new AppError(
-                `DNS verification failed for domain "${domain}". TXT record matching verification token was not found.${detail}`,
-                400
-            );
-        }
     }
 
     // ── 7. Restore Default Branding ───────────────────────────────────────────
@@ -669,10 +511,8 @@ export class WhiteLabelService {
             );
         }
 
-        if (file.size > MAX_BRANDING_FILE_SIZE_BYTES) {
-            const currentMB = (file.size / (1024 * 1024)).toFixed(2);
-            throw new AppError(`File size (${currentMB}MB) exceeds the maximum allowed limit of 5MB.`, 400);
-        }
+        // Size limit: Super Admin → Storage → Limits (image).
+        await assertWithinStorageLimit(file.size, 'image');
 
         const activeConfig = await StorageConfigurationService.getActiveConfiguration();
         const basePath = (activeConfig?.configuration?.basePath || 'worksphere').replace(/^\/+|\/+$/g, '');
@@ -735,13 +575,19 @@ export class WhiteLabelService {
 
         const branding = await this.getBranding(String(company._id));
 
+        // Auto-compute subdomain URL — platform-managed, always verified, no DNS setup needed.
+        // {slug}.uworksphere.com once TENANT_SUBDOMAINS_ENABLED=true, else the central domain
+        const subdomainUrl = buildTenantBaseUrl(company.slug);
+
         return {
             tenantId: company.tenantId || String(company._id),
             companyId: String(company._id),
             companyName: company.name,
             slug: company.slug,
             status: company.status,
-            domain: company.domain,
+            // The subdomain is auto-provisioned when company is created (slug-based).
+            // No manual DNS verification required.
+            subdomainUrl,
             whiteLabel: {
                 enabled: branding.enabled,
                 displayName: branding.displayName,
@@ -750,8 +596,9 @@ export class WhiteLabelService {
                 appTitle: branding.appTitle,
                 theme: branding.theme,
                 loginPage: branding.loginPage,
-                customDomain: branding.customDomain,
-                domainVerificationStatus: branding.domainVerificationStatus,
+                // subdomainUrl replaces the old customDomain + DNS flow
+                subdomainUrl,
+                domainVerified: true,
             },
         };
     }

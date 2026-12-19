@@ -4,6 +4,7 @@ import { ReleaseStatus } from '../../releases/release.types';
 import { Project } from '../../companyadmin/projects/project.model';
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
 import { Task } from '../../tasks/task.model';
+import { buildTaskContext, isTaskCompleted, pct0 } from '../utils/dashboard-metrics';
 import {
     CompanyMilestonesData,
     MilestoneCardItem,
@@ -21,10 +22,9 @@ export class MilestonesAnalytics {
         now = new Date(),
         dateRange?: ResolvedDateRange
     ): Promise<CompanyMilestonesData> {
-        const releaseMatch: any = { companyId };
-        if (filterProjectId) {
-            releaseMatch.projectId = filterProjectId;
-        }
+        const ctx = await buildTaskContext(companyId, filterProjectId);
+        const S = ctx.statuses;
+        const releaseMatch: any = { companyId, projectId: { $in: ctx.projectIds }, targetDate: { $ne: null } };
         if (statusFilter) {
             releaseMatch.status = statusFilter;
         } else {
@@ -58,13 +58,15 @@ export class MilestonesAnalytics {
 
         // 2. Transform releases into MilestoneCardItems
         for (const rel of validReleases) {
-            const targetDate = rel.targetDate ? new Date(rel.targetDate) : now;
+            const targetDate = new Date(rel.targetDate);
             const diffMs = targetDate.getTime() - now.getTime();
             const daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
             const isCompleted = rel.status === ReleaseStatus.RELEASED;
             const isOverdue = !isCompleted && targetDate < now;
 
             const snapshot = rel.taskSnapshot || { totalTasks: 0, completedTasks: 0, completionPercentage: 0 };
+            const snapPct = snapshot.completionPercentage
+                || pct0(snapshot.completedTasks || 0, snapshot.totalTasks || 0);
 
             milestoneItems.push({
                 id: String(rel._id),
@@ -75,7 +77,7 @@ export class MilestonesAnalytics {
                 projectName: rel.projectId.name,
                 targetDate: targetDate.toISOString(),
                 status: rel.status,
-                progressPercentage: snapshot.completionPercentage || 0,
+                progressPercentage: isCompleted ? 100 : Math.min(100, Math.max(0, snapPct)),
                 totalTasks: snapshot.totalTasks || 0,
                 completedTasks: snapshot.completedTasks || 0,
                 daysRemaining,
@@ -88,7 +90,9 @@ export class MilestonesAnalytics {
             const projectMatch: any = {
                 companyId,
                 deletedAt: null,
-                status: { $in: [ProjectStatus.ACTIVE, ProjectStatus.ON_HOLD] },
+                isArchived: { $ne: true },
+                status: { $in: [ProjectStatus.ACTIVE, ProjectStatus.ON_HOLD, ProjectStatus.COMPLETED] },
+                endDate: { $ne: null },
             };
             if (filterProjectId) {
                 projectMatch._id = filterProjectId;
@@ -102,7 +106,6 @@ export class MilestonesAnalytics {
                             { endDate: { $gte: dateRange.startDate } },
                         ],
                     },
-                    { endDate: null, createdAt: { $lte: dateRange.endDate } },
                 ];
             }
 
@@ -112,42 +115,36 @@ export class MilestonesAnalytics {
                 .lean();
 
             const pIds = activeProjects.map((p) => p._id);
-            const taskStats = await Task.aggregate([
-                {
-                    $match: {
-                        companyId,
-                        projectId: { $in: pIds },
-                        isArchived: { $ne: true },
-                        isDeleted: { $ne: true },
-                    },
-                },
-                {
-                    $group: {
-                        _id: '$projectId',
-                        total: { $sum: 1 },
-                        completed: {
-                            $sum: { $cond: [{ $gt: ['$completedDate', null] }, 1, 0] },
-                        },
-                    },
-                },
-            ]);
+            const taskDocs = await Task.find({
+                companyId,
+                projectId: { $in: pIds },
+                isArchived: { $ne: true },
+                statusId: { $nin: S.cancelledIds },
+            })
+                .select('projectId statusId completedDate')
+                .lean();
 
             const pStatsMap = new Map<string, { total: number; completed: number }>();
-            taskStats.forEach((s) => pStatsMap.set(String(s._id), { total: s.total, completed: s.completed }));
+            for (const t of taskDocs) {
+                const key = String(t.projectId);
+                const cur = pStatsMap.get(key) || { total: 0, completed: 0 };
+                cur.total += 1;
+                if (isTaskCompleted(t, S)) cur.completed += 1;
+                pStatsMap.set(key, cur);
+            }
 
             for (const proj of activeProjects) {
-                const targetDate = proj.endDate ? new Date(proj.endDate) : now;
+                const targetDate = new Date(proj.endDate as Date);
                 const diffMs = targetDate.getTime() - now.getTime();
                 const daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-                const isOverdue = targetDate < now;
+                const isDone = proj.status === ProjectStatus.COMPLETED;
+                const isOverdue = !isDone && targetDate < now;
 
                 const stats = pStatsMap.get(String(proj._id)) || { total: 0, completed: 0 };
-                const progressPercentage = stats.total > 0
-                    ? Math.round((stats.completed / stats.total) * 10000) / 100
-                    : 0;
+                const progressPercentage = isDone ? 100 : pct0(stats.completed, stats.total);
 
                 let milestoneStatus: string = 'PLANNED';
-                if (proj.status === ProjectStatus.COMPLETED || progressPercentage >= 100) {
+                if (isDone) {
                     milestoneStatus = 'RELEASED';
                 } else if (progressPercentage >= 80) {
                     milestoneStatus = 'READY_TO_SHIP';
@@ -236,7 +233,7 @@ export class MilestonesAnalytics {
         const startIndex = (page - 1) * limit;
         const paginatedMilestones = milestoneItems.slice(startIndex, startIndex + limit);
 
-        const completionPercentage = total > 0 ? Math.round((releasedCount / total) * 1000) / 10 : 0;
+        const completionPercentage = pct0(releasedCount, total);
 
         return {
             meta: {

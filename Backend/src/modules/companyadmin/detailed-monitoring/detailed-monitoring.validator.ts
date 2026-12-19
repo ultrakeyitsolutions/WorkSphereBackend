@@ -1,182 +1,160 @@
 import { z } from 'zod';
 
-const idSchema = z.string().min(1, 'Invalid ID format');
+const objectId = z.string().regex(/^[a-f0-9]{24}$/i, 'Invalid ID');
+const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD');
+const page = z.string().optional().transform((v) => Math.max(parseInt(v || '1', 10) || 1, 1));
+const limit = (def: number, max = 100) =>
+    z.string().optional().transform((v) => Math.min(Math.max(parseInt(v || String(def), 10) || def, 1), max));
+const preset = z.enum(['TODAY', 'YESTERDAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_MONTH', 'LAST_3_MONTHS', 'EMPLOYMENT', 'CUSTOM']);
+const employeeParams = z.object({ employeeId: objectId });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees ──────────────────────
+const rangeQuery = {
+    dateRange: preset.optional(),
+    startDate: ymd.optional(),
+    endDate: ymd.optional(),
+};
+
+// GET /employees
 export const getDetailedEmployeesSchema = z.object({
-    query: z.object({
-        search: z.string().optional(),
-        departmentId: idSchema.optional(),
-        roleId: idSchema.optional(),
-        projectId: idSchema.optional(),
-        presence: z.enum(['ONLINE', 'OFFLINE']).optional(),
-        attendanceStatus: z.string().optional(),
-        workStatus: z.enum(['WORKING', 'ON_BREAK', 'IN_MEETING', 'ON_LEAVE', 'IDLE', 'OFFLINE', 'NOT_RECORDED']).optional(),
-        taskStatus: z.string().optional(),
-        sortBy: z.enum(['lastActivity', 'name', 'status', 'joinedAt', 'alerts']).default('lastActivity'),
-        sortOrder: z.enum(['asc', 'desc']).default('desc'),
-        cursor: z.string().optional(),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        pageSize: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-    }).optional(),
+    query: z
+        .object({
+            search: z.string().max(100).optional(),
+            designationId: objectId.optional(),
+            departmentId: objectId.optional(),
+            projectId: objectId.optional(),
+            presence: z.enum(['ONLINE', 'OFFLINE']).optional(),
+            attendanceStatus: z.string().max(30).optional(),
+            workStatus: z
+                .enum(['WORKING', 'ON_BREAK', 'IN_MEETING', 'ON_LEAVE', 'IDLE', 'OFFLINE', 'CHECKED_OUT', 'CHECKED_IN', 'NOT_RECORDED'])
+                .optional(),
+            onlyWithAlerts: z.enum(['true', 'false']).optional(),
+            sortBy: z.enum(['lastActivity', 'name', 'status', 'alerts', 'worked', 'checkIn']).optional(),
+            sortOrder: z.enum(['asc', 'desc']).optional(),
+            limit: limit(24),
+            pageSize: z.string().optional(),
+            page,
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/profile ──
-export const getEmployeeProfileSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-});
+export const getEmployeeProfileSchema = z.object({ params: employeeParams });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/overview ─
 export const getEmployeeOverviewSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        dateRange: z.enum(['TODAY', 'YESTERDAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_3_MONTHS', 'CUSTOM']).optional().default('TODAY'),
-        startDate: z.string().optional(),
-        endDate: z.string().optional(),
-    }).optional(),
+    params: employeeParams,
+    query: z.object(rangeQuery).optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/attendance
+export const getEmployeeAnalyticsSchema = getEmployeeOverviewSchema;
+
 export const getEmployeeAttendanceSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        startDate: z.string().optional(),
-        endDate: z.string().optional(),
-        month: z.string().optional(),
-        year: z.string().optional(),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '31', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            ...rangeQuery,
+            month: z.string().regex(/^\d{1,2}$/).optional(),
+            year: z.string().regex(/^\d{4}$/).optional(),
+            page,
+            limit: limit(31, 400),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/projects ─
 export const getEmployeeProjectsSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        status: z.enum(['ACTIVE', 'COMPLETED', 'ARCHIVED', 'ON_HOLD', 'ALL']).optional().default('ALL'),
-        search: z.string().optional(),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            status: z.string().max(20).optional(),
+            search: z.string().max(100).optional(),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/tasks ────
 export const getEmployeeTasksSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        status: z.string().optional(),
-        priority: z.string().optional(),
-        projectId: idSchema.optional(),
-        sprintId: idSchema.optional(),
-        isBlocked: z.string().optional().transform(v => v === 'true'),
-        isOverdue: z.string().optional().transform(v => v === 'true'),
-        startDate: z.string().optional(),
-        endDate: z.string().optional(),
-        search: z.string().optional(),
-        sortBy: z.enum(['updatedAt', 'createdAt', 'deliveryDate', 'priority', 'status', 'progress']).default('updatedAt'),
-        sortOrder: z.enum(['asc', 'desc']).default('desc'),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            group: z.enum(['open', 'in_progress', 'review', 'blocked', 'overdue', 'done', 'all']).optional(),
+            status: z.string().max(40).optional(),
+            priority: z.string().max(20).optional(),
+            projectId: objectId.optional(),
+            isBlocked: z.enum(['true', 'false']).optional(),
+            isOverdue: z.enum(['true', 'false']).optional(),
+            startDate: ymd.optional(),
+            endDate: ymd.optional(),
+            search: z.string().max(100).optional(),
+            sortBy: z.enum(['updated', 'due', 'created', 'completed', 'updatedAt', 'createdAt', 'deliveryDate']).optional(),
+            sortOrder: z.enum(['asc', 'desc']).optional(),
+            page,
+            limit: limit(20),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/meetings ─
 export const getEmployeeMeetingsSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        status: z.string().optional(),
-        from: z.string().optional(),
-        to: z.string().optional(),
-        search: z.string().optional(),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            filter: z.enum(['all', 'upcoming', 'attended', 'missed', 'declined']).optional(),
+            status: z.string().max(30).optional(),
+            from: z.string().max(40).optional(),
+            to: z.string().max(40).optional(),
+            search: z.string().max(100).optional(),
+            page,
+            limit: limit(20),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/timeline ─
 export const getEmployeeTimelineSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        eventType: z.string().optional(),
-        projectId: idSchema.optional(),
-        taskId: idSchema.optional(),
-        from: z.string().optional(),
-        to: z.string().optional(),
-        cursor: z.string().optional(),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '30', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            category: z.enum(['task', 'attendance', 'meeting', 'project', 'presence', 'alert']).optional(),
+            eventType: z.string().max(60).optional(),
+            projectId: objectId.optional(),
+            taskId: objectId.optional(),
+            from: z.string().max(40).optional(),
+            to: z.string().max(40).optional(),
+            cursor: z.string().max(60).optional(),
+            limit: limit(30),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/analytics 
-export const getEmployeeAnalyticsSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        dateRange: z.enum(['TODAY', 'YESTERDAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_3_MONTHS', 'CUSTOM']).optional().default('LAST_30_DAYS'),
-        startDate: z.string().optional(),
-        endDate: z.string().optional(),
-    }).optional(),
-});
-
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/alerts ───
 export const getEmployeeAlertsSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        status: z.enum(['ACTIVE', 'ACKNOWLEDGED', 'RESOLVED', 'DISMISSED', 'ALL']).optional().default('ALL'),
-        severity: z.string().optional(),
-        page: z.string().optional().transform(v => Math.max(parseInt(v || '1', 10), 1)),
-        limit: z.string().optional().transform(v => Math.min(Math.max(parseInt(v || '20', 10), 1), 100)),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            status: z.enum(['OPEN', 'ACTIVE', 'ACKNOWLEDGED', 'RESOLVED', 'DISMISSED', 'ALL']).optional(),
+            severity: z.string().max(20).optional(),
+            page,
+            limit: limit(20),
+        })
+        .optional(),
 });
 
-// ─── PATCH /api/v1/company/detailed-monitoring/alerts/:alertId/acknowledge ───
 export const acknowledgeEmployeeAlertSchema = z.object({
-    params: z.object({
-        alertId: idSchema,
-    }),
-    body: z.object({
-        note: z.string().optional(),
-    }).optional(),
+    params: z.object({ alertId: objectId }),
+    body: z.object({ note: z.string().max(500).optional() }).optional(),
 });
 
-// ─── PATCH /api/v1/company/detailed-monitoring/alerts/:alertId/resolve ───────
 export const resolveEmployeeAlertSchema = z.object({
-    params: z.object({
-        alertId: idSchema,
-    }),
-    body: z.object({
-        note: z.string().optional(),
-        resolutionReason: z.string().optional(),
-    }).optional(),
+    params: z.object({ alertId: objectId }),
+    body: z
+        .object({
+            note: z.string().max(500).optional(),
+            resolutionReason: z.string().max(200).optional(),
+        })
+        .optional(),
 });
 
-// ─── GET /api/v1/company/detailed-monitoring/employees/:employeeId/export ───
 export const exportEmployeeReportSchema = z.object({
-    params: z.object({
-        employeeId: idSchema,
-    }),
-    query: z.object({
-        type: z.enum(['ATTENDANCE', 'TIME_TRACKING', 'PROJECTS', 'TASKS', 'MEETINGS', 'ACTIVITY', 'WORKLOAD_SUMMARY']).default('WORKLOAD_SUMMARY'),
-        format: z.enum(['csv', 'json']).default('csv'),
-        startDate: z.string().optional(),
-        endDate: z.string().optional(),
-    }).optional(),
+    params: employeeParams,
+    query: z
+        .object({
+            type: z.enum(['SUMMARY', 'WORKLOAD_SUMMARY', 'ATTENDANCE', 'TIME_TRACKING', 'TASKS', 'PROJECTS', 'MEETINGS', 'ACTIVITY']).optional(),
+            format: z.enum(['csv', 'json']).optional(),
+            ...rangeQuery,
+        })
+        .optional(),
 });

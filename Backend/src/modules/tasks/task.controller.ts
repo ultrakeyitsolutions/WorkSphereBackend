@@ -74,6 +74,15 @@ export const createTask = async (req: AuthenticatedRequest, res: Response) => {
                 action: 'UPGRADE_PLAN'
             });
         }
+        if (error.message === 'FEATURE_NOT_AVAILABLE_TEMPLATES') {
+            return res.status(403).json({
+                success: false,
+                code: 'FEATURE_NOT_AVAILABLE',
+                feature: 'TASK_TEMPLATES',
+                message: 'Your current plan does not support task templates.',
+                action: 'UPGRADE_PLAN'
+            });
+        }
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 };
@@ -100,11 +109,12 @@ export const getTaskById = async (req: AuthenticatedRequest, res: Response) => {
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const task = await TaskService.getTaskById(taskId, companyId as string);
+        const task = await TaskService.getTaskById(taskId, companyId as string, req.user?.userId);
         return res.status(200).json({ success: true, data: task });
     } catch (error: any) {
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
+        if (error.message === 'PERMISSION_DENIED') return res.status(403).json({ success: false, message: "You're not a member of this task's project." });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 };
@@ -133,11 +143,22 @@ export const deleteTask = async (req: AuthenticatedRequest, res: Response) => {
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        await TaskService.deleteTask(taskId, companyId as string);
-        return res.status(200).json({ success: true, message: 'Task deleted successfully' });
+        await TaskService.deleteTask(
+            taskId,
+            companyId as string,
+            { userId: req.user?.userId as string, role: req.user?.role as string },
+            req.body?.reason
+        );
+        return res.status(200).json({
+            success: true,
+            message: 'Task deleted. A company admin can restore it from Settings → Deleted Items.',
+        });
     } catch (error: any) {
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
+        if (typeof error.statusCode === 'number' && error.statusCode < 500) {
+            return res.status(error.statusCode).json({ success: false, message: error.message });
+        }
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
 };

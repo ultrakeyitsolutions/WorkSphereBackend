@@ -95,6 +95,13 @@ export interface IAttendanceLeaveDetails {
 export interface IAttendanceHolidayDetails {
     holidayId: Types.ObjectId | null;
     holidayName: string | null;
+    isHalfDay?: boolean;
+}
+
+/** Set when someone works on a day that was off for them (holiday or week-off): the basis for comp-off. */
+export interface IAttendanceOffDayWork {
+    kind: 'HOLIDAY' | 'WEEK_OFF' | null;
+    holidayName?: string | null;
 }
 
 // ─── Attendance Document Interface ───────────────────────────────────────────
@@ -111,6 +118,7 @@ export interface IAttendanceDocument extends Document {
     metrics: IAttendanceMetrics;
     leave: IAttendanceLeaveDetails;
     holiday: IAttendanceHolidayDetails;
+    offDayWork?: IAttendanceOffDayWork;
     source: string; // 'WEB' | 'MOBILE' | 'BIOMETRIC' | 'API' | 'AUTO' | 'ADJUSTMENT'
     punchStatus?: PunchStatus;
     checkoutStatus?: CheckoutStatus;
@@ -157,6 +165,18 @@ export interface IAttendanceEventDocument extends Document {
 }
 
 // ─── Holiday Document Interface ──────────────────────────────────────────────
+export const HOLIDAY_TYPES = ['PUBLIC', 'FESTIVAL', 'COMPANY', 'OPTIONAL', 'WORKING_DAY'] as const;
+export type HolidayType = (typeof HOLIDAY_TYPES)[number];
+export const HOLIDAY_STATUSES = ['DRAFT', 'PUBLISHED'] as const;
+export type HolidayStatus = (typeof HOLIDAY_STATUSES)[number];
+export type HolidayHalf = 'FIRST_HALF' | 'SECOND_HALF';
+
+export interface IHolidayScope {
+    shiftIds: Types.ObjectId[];
+    teamIds: Types.ObjectId[];
+    designationIds: Types.ObjectId[];
+}
+
 export interface IHolidayDocument extends Document {
     _id: Types.ObjectId;
     companyId: Types.ObjectId;
@@ -164,7 +184,14 @@ export interface IHolidayDocument extends Document {
     date: string; // "YYYY-MM-DD"
     description?: string;
     isRecurring: boolean;
+    type: HolidayType;
+    isHalfDay: boolean;
+    halfDayPeriod: HolidayHalf | null;
+    scope: IHolidayScope;
+    status: HolidayStatus;
+    publishedAt?: Date | null;
     createdBy: Types.ObjectId;
+    updatedBy?: Types.ObjectId | null;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -297,6 +324,11 @@ export interface CreateHolidayDto {
     date: string; // "YYYY-MM-DD"
     description?: string;
     isRecurring?: boolean;
+    type?: HolidayType;
+    isHalfDay?: boolean;
+    halfDayPeriod?: HolidayHalf | null;
+    scope?: { shiftIds?: string[]; teamIds?: string[]; designationIds?: string[] };
+    status?: HolidayStatus;
 }
 
 export interface RequestAdjustmentDto {

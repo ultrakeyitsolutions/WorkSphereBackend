@@ -68,8 +68,8 @@ export const deleteModule = async (req: AuthenticatedRequest, res: Response) => 
         const moduleId = req.params.moduleId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        await ModuleService.deleteModule(moduleId, companyId);
-        return res.status(200).json({ success: true, message: 'Module deleted successfully' });
+        const data = await ModuleService.deleteModule(moduleId, companyId);
+        return res.status(200).json({ success: true, message: 'Module deleted successfully', data });
     } catch (e: any) { return handleError(res, e); }
 };
 
@@ -131,7 +131,7 @@ export const listStatuses = async (req: AuthenticatedRequest, res: Response) => 
         const companyId = req.user?.companyId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const data = await StatusService.listStatuses(companyId);
+        const data = await StatusService.listStatuses(companyId, req.user?.userId as string | undefined);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
 };

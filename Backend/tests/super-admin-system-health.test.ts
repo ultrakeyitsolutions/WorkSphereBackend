@@ -5,6 +5,11 @@ import mongoose from 'mongoose';
 import { generateAccessToken } from '../src/utils/tokens';
 import superAdminRouter from '../src/modules/super-admin';
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 const app = express();
 app.use(express.json());
 app.use('/api/superadmin', superAdminRouter);

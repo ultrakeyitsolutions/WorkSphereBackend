@@ -144,7 +144,7 @@ export class ChatController {
             }
 
             const conversationId = req.params.conversationId as string;
-            const { messageType, clientMessageId, text, fileId, audioMetadata, videoMetadata } = req.body;
+            const { messageType, clientMessageId, text, fileId, replyToId, forwarded, audioMetadata, videoMetadata } = req.body;
 
             const result = await ChatService.createMessage({
                 conversationId,
@@ -154,6 +154,8 @@ export class ChatController {
                 clientMessageId,
                 text,
                 fileId,
+                replyToId,
+                forwarded,
                 audioMetadata,
                 videoMetadata,
             });
@@ -197,7 +199,43 @@ export class ChatController {
             if (error.message === 'ATTACHED_FILE_NOT_FOUND' || error.message === 'INVALID_FILE_ID') {
                 return sendError(res, 'Attached file not found or invalid', 400);
             }
+            if (error.message === 'INVALID_REPLY_TO') {
+                return sendError(res, 'The message you replied to is not in this conversation', 400);
+            }
             return sendError(res, error.message || 'Failed to send message', 500);
+        }
+    }
+
+    /**
+     * PUT /api/messages/:messageId/reaction  { emoji: string | null }
+     */
+    static async setReaction(req: AuthenticatedRequest, res: Response): Promise<Response> {
+        try {
+            const companyId = req.user?.companyId;
+            const userId = req.user?.userId;
+            if (!companyId || !userId) {
+                return sendError(res, 'Unauthorized context', 401);
+            }
+
+            const result = await ChatService.setReaction(req.params.messageId as string, req.body?.emoji ?? null, {
+                userId,
+                companyId,
+            });
+
+            const io = getSocketServer();
+            if (io) {
+                io.to(`conversation:${result.conversationId}`).emit('message_reaction', result);
+            }
+
+            return sendSuccess(res, 'Reaction updated', result);
+        } catch (error: any) {
+            if (error.message === 'MESSAGE_NOT_FOUND' || error.message === 'INVALID_MESSAGE_ID') {
+                return sendError(res, 'Message not found', 404);
+            }
+            if (error.message === 'FORBIDDEN_CONVERSATION_ACCESS') {
+                return sendError(res, 'You are not part of this conversation', 403);
+            }
+            return sendError(res, error.message || 'Failed to update reaction', 500);
         }
     }
 

@@ -1,6 +1,7 @@
-import { Schema, model, Document, Types } from 'mongoose';
+﻿import { Schema, model, Document, Types } from 'mongoose';
 import './status.model';
 import './stage.model';
+import { softDeletePlugin } from '../../utils/soft-delete.plugin';
 
 export enum TaskPriority {
     LOW = 'LOW',
@@ -90,6 +91,10 @@ export interface ITask extends Document {
     isPinned: boolean;
     isActive: boolean;
     isArchived: boolean;
+
+    deletedAt?: Date | null;
+    deletedById?: Types.ObjectId | null;
+    deleteReason?: string | null;
 
     orderIndex?: number;
 
@@ -181,10 +186,18 @@ const taskSchema = new Schema<ITask>(
         isActive: { type: Boolean, default: true },
         isArchived: { type: Boolean, default: false },
 
+        // Soft delete (restorable by a company admin from Settings → Deleted Items)
+        deletedAt: { type: Date, default: null },
+        deletedById: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+        deleteReason: { type: String, trim: true, maxlength: 500, default: null },
+
         orderIndex: { type: Number, default: 0 }
     },
     { timestamps: true }
 );
+
+// Deleted tasks are hidden from every read (lists, dashboards, reports) unless explicitly requested.
+taskSchema.plugin(softDeletePlugin);
 
 taskSchema.index({ projectId: 1, itemNumber: 1 });
 taskSchema.index({ companyId: 1, projectId: 1, isArchived: 1 });
@@ -203,5 +216,26 @@ taskSchema.index({ companyId: 1, dueDate: 1 });
 taskSchema.index({ companyId: 1, completedDate: 1 });
 taskSchema.index({ companyId: 1, assignedToId: 1, dueDate: 1 });
 taskSchema.index({ companyId: 1, assignedToId: 1, completedDate: 1 });
+
+/**
+ * Keep completedDate in sync with the task status so dashboards can tell WHEN a task
+ * was completed. Runs only when the status changed and the caller did not set
+ * completedDate explicitly (sprint / time-tracking flows manage it themselves).
+ */
+export const COMPLETED_STATUS_NAME = /\b(complete|completed|done|closed|resolved|finished|delivered)\b/i;
+export const CANCELLED_STATUS_NAME = /cancel|reject|archive|won'?t\s*do|discard/i;
+
+taskSchema.pre('save', async function () {
+    if (!this.isModified('statusId') || this.isModified('completedDate')) return;
+    if (!this.statusId) return;
+    const status = await model('Status').findById(this.statusId).select('name').lean<{ name?: string }>();
+    const name = status?.name || '';
+    const isCompleted = !CANCELLED_STATUS_NAME.test(name) && COMPLETED_STATUS_NAME.test(name);
+    if (isCompleted) {
+        if (!this.completedDate) this.completedDate = new Date();
+    } else if (this.completedDate) {
+        this.completedDate = undefined;
+    }
+});
 
 export const Task = model<ITask>('Task', taskSchema);

@@ -21,8 +21,9 @@ export function getMailTransporter(): Transporter {
                 pass: env.MAIL_PASSWORD,
             },
             tls: {
-                // Allow self-signed certificates in development
-                rejectUnauthorized: env.NODE_ENV === 'production',
+                // Always verify the mail server's certificate; a self-signed dev
+                // server needs an explicit MAIL_ALLOW_SELF_SIGNED=true.
+                rejectUnauthorized: process.env.MAIL_ALLOW_SELF_SIGNED !== 'true',
             },
             connectionTimeout: 10000,
             greetingTimeout: 10000,

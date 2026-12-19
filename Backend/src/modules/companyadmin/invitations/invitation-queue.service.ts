@@ -2,6 +2,7 @@ import { Types } from 'mongoose';
 import { InvitationDelivery } from './invitation-delivery.model';
 import { EmailService } from './email.service';
 import { env } from '../../../config/env';
+import { isEmailProviderQuotaError } from './invitation-rate-limit.service';
 
 export interface QueuedInvitationEmail {
     deliveryId: Types.ObjectId;
@@ -179,21 +180,24 @@ export class InvitationEmailQueue {
         } catch (err: any) {
             const emailMs = Date.now() - start;
             const message = err?.message ?? 'Unknown email error';
+            const isProviderQuota = isEmailProviderQuotaError(err);
+
             console.error(JSON.stringify({
                 level: 'error',
                 component: 'invitation-email-queue',
-                event: 'email_send_failed',
+                event: isProviderQuota ? 'email_provider_quota_exceeded' : 'email_send_failed',
                 deliveryId: String(entry.deliveryId),
                 invitationId: String(entry.invitationId),
                 email: entry.email,
                 attempt: entry.attempt,
                 emailMs,
+                isProviderQuota,
                 error: message,
             }));
 
             await InvitationDelivery.findByIdAndUpdate(entry.deliveryId, {
                 status: 'FAILED',
-                failureReason: message,
+                failureReason: isProviderQuota ? `EMAIL_PROVIDER_QUOTA_EXCEEDED: ${message}` : message,
                 failedAt: new Date(),
             });
 

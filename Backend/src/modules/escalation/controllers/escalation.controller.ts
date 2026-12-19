@@ -12,6 +12,7 @@ import {
 import { sendSuccess, sendError } from '../../../utils/response';
 import { ProjectTeamMember, ProjectInCharge, Project } from '../../companyadmin/projects/project.model';
 import CompanyMember from '../../companyadmin/invitations/company-member.model';
+import { FileService } from '../../files/file.service';
 
 export class EscalationController {
     /**
@@ -579,9 +580,30 @@ export class EscalationController {
                 return sendError(res, 'Escalation case not found', 404);
             }
 
-            // Create base64 or memory-safe mock url if cloud storage not configured for test
+            // Store the file for real. This used to keep only the name and size
+            // and discard the bytes, so evidence could never be opened. Going
+            // through FileService applies the Storage settings' size/type limits
+            // and counts the file against the company's plan storage.
+            let stored;
+            try {
+                stored = await FileService.upload({
+                    file,
+                    companyId: String(companyId),
+                    userId: String(userId),
+                    contextType: 'DOCUMENT',
+                    contextId: String(escalationCase._id),
+                    folder: 'escalation-evidence',
+                });
+            } catch (uploadErr: any) {
+                const status = uploadErr?.statusCode && uploadErr.statusCode < 500 ? uploadErr.statusCode : 500;
+                return sendError(res, uploadErr?.message || 'Failed to store evidence file', status, uploadErr?.errors || uploadErr?.details);
+            }
+
+            const fileId = String(stored._id);
             const evidenceEntry = {
-                fileUrl: `/api/escalations/cases/${id}/evidence/${encodeURIComponent(file.originalname)}`,
+                fileId,
+                // Authorized download through the Files module (same rules as other company files)
+                fileUrl: `/api/files/${fileId}/download`,
                 fileName: file.originalname,
                 fileType: file.mimetype,
                 fileSize: file.size,

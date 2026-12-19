@@ -8,7 +8,9 @@ import {
     forgotPasswordSchema,
     resetPasswordSchema,
     switchTenantSchema,
+    changePasswordSchema,
 } from './auth.schema';
+import type { AuthenticatedRequest } from './auth.types';
 import { sendSuccess, sendError } from '../../utils/response';
 
 export class AuthController {
@@ -148,6 +150,28 @@ export class AuthController {
             return sendSuccess(res, 'Workspace switched successfully', result);
         } catch (error: any) {
             return sendError(res, error.message || 'Failed to switch workspace', error.statusCode || 400);
+        }
+    }
+
+    /** POST /auth/change-password — body { currentPassword, newPassword, refreshToken? } */
+    static async changePassword(req: AuthenticatedRequest, res: Response) {
+        try {
+            const parsed = changePasswordSchema.safeParse(req.body);
+            if (!parsed.success) {
+                const first = parsed.error.issues[0]?.message || 'Validation Error';
+                return sendError(res, first, 400, parsed.error.format());
+            }
+            const userId = req.user?.userId;
+            if (!userId) return sendError(res, 'Authentication required', 401);
+            const result = await AuthService.changePassword(
+                String(userId),
+                parsed.data.currentPassword,
+                parsed.data.newPassword,
+                parsed.data.refreshToken
+            );
+            return sendSuccess(res, 'Password changed', result);
+        } catch (error: any) {
+            return sendError(res, error.message || 'Failed to change password', error.statusCode || 400, error.errors);
         }
     }
 }

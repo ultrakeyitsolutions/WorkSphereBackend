@@ -40,9 +40,22 @@ export const requireManagerWorkspace = async (
         // Check if manager module is enabled in company module access
         if (!isSuperAdmin) {
             const { ModuleAccessService } = await import('../../companyadmin/module-access/module-access.service.js');
-            const isManagerModuleAllowed = await ModuleAccessService.isModuleAllowed(effectiveCompanyId, 'manager', userId);
-            if (!isManagerModuleAllowed) {
-                return sendError(res, 'Forbidden: Manager Workspace is disabled for this organization or user', 403);
+            if (isCompanyAdmin) {
+                // Company admins own the organization: they do not need a per-member module
+                // grant, but the plan and the company-level feature toggle still apply.
+                const access = await ModuleAccessService.getEffectiveMemberModuleAccess(effectiveCompanyId, userId);
+                const reason = access.denialReasons?.manager;
+                if (reason === 'PLAN_NOT_INCLUDED') {
+                    return sendError(res, 'Forbidden: Manager Workspace is not included in your organization subscription plan', 403);
+                }
+                if (reason === 'FEATURE_DISABLED_BY_COMPANY') {
+                    return sendError(res, 'Forbidden: Manager Workspace is disabled for this organization', 403);
+                }
+            } else {
+                const isManagerModuleAllowed = await ModuleAccessService.isModuleAllowed(effectiveCompanyId, 'manager', userId);
+                if (!isManagerModuleAllowed) {
+                    return sendError(res, 'Forbidden: Manager Workspace is disabled for this organization or user', 403);
+                }
             }
         }
 

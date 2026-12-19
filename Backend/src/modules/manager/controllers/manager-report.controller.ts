@@ -66,10 +66,12 @@ export const getManagementSummaryReport = catchAsync(async (req: ManagerRequest,
 
 export const exportReport = catchAsync(async (req: ManagerRequest, res: Response) => {
     const scope = req.managerScope!;
-    const reportType = (req.query.reportType as string) || 'TEAM_PERFORMANCE';
+    const reportType = String(req.query.reportType || 'TEAM_PERFORMANCE');
     const result = await ManagerReportService.exportReport(scope, reportType, req.query as any);
 
     res.setHeader('Content-Type', result.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${result.filename.replace(/[^\w.-]/g, '_')}"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(result.content);
 });

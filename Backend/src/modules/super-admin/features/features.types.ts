@@ -1,7 +1,7 @@
 import { Document } from 'mongoose';
 
 export type FeatureType = 'BOOLEAN' | 'LIMIT';
-export type FeatureUnit = 'COUNT' | 'GB' | 'MB' | 'PER_PROJECT' | 'DAYS' | 'NONE';
+export type FeatureUnit = 'COUNT' | 'GB' | 'MB' | 'KB' | 'PER_PROJECT' | 'DAYS' | 'NONE';
 
 export interface IFeature {
     key: string;           // Unique uppercase identifier e.g. "TASK_MANAGEMENT"

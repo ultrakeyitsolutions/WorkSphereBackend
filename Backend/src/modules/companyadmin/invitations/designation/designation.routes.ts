@@ -1,24 +1,28 @@
 import { Router } from 'express';
 import { DesignationController } from './designation.controller';
+import { authorizeRoles } from '../../../../middleware/authorization.middleware';
 
 const router = Router();
 
-// POST   /api/v1/company/designations
-router.post('/', DesignationController.create);
+// Only company admins may change designations; any company member may read them.
+const adminOnly = authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin');
 
-// GET    /api/v1/company/designations
+// GET    /api/v1/company/designations?search=&status=all|active|inactive
 router.get('/', DesignationController.list);
 
 // GET    /api/v1/company/designations/:designationId
 router.get('/:designationId', DesignationController.getOne);
 
-// PUT    /api/v1/company/designations/:designationId
-router.put('/:designationId', DesignationController.update);
+// POST   /api/v1/company/designations                         { name, description? }
+router.post('/', adminOnly, DesignationController.create);
 
-// PATCH  /api/v1/company/designations/:designationId/status
-router.patch('/:designationId/status', DesignationController.setStatus);
+// PUT    /api/v1/company/designations/:designationId          { name?, description?, isActive? }
+router.put('/:designationId', adminOnly, DesignationController.update);
 
-// DELETE /api/v1/company/designations/:designationId
-router.delete('/:designationId', DesignationController.delete);
+// PATCH  /api/v1/company/designations/:designationId/status   { isActive }
+router.patch('/:designationId/status', adminOnly, DesignationController.setStatus);
+
+// DELETE /api/v1/company/designations/:designationId          (409 if assigned to members / pending invites)
+router.delete('/:designationId', adminOnly, DesignationController.delete);
 
 export default router;

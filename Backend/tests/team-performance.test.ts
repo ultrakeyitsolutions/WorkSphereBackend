@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+﻿import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { TeamService } from '../src/modules/teams/team.service';
 
 // ─── Hoisted mocks ──────────────────────────────────────────────────────────
@@ -17,6 +17,8 @@ vi.mock('../src/modules/tasks/task.model', () => ({
     Task: {
         find: mocks.taskFind,
     },
+    COMPLETED_STATUS_NAME: /\b(complete|completed|done|closed|resolved|finished|delivered)\b/i,
+    CANCELLED_STATUS_NAME: /cancel|reject|archive|won'?t\s*do|discard/i,
 }));
 
 const COMPANY_ID = 'bbbbbbbbbbbbbbbbbbbbbbbb';
@@ -114,6 +116,34 @@ describe('TeamService.getTeamPerformance', () => {
 
         const perf = await TeamService.getTeamPerformance(COMPANY_ID, TEAM_ID);
         expect(perf.metrics.totalTasks).toBe(2);
+    });
+
+    it('counts "Resolved"/"Finished" as completed and uses deliveryDate when there is no dueDate', async () => {
+        const yesterday = new Date(Date.now() - 86400000);
+        mocks.taskFind.mockReturnValue(buildChain([
+            { _id: 't1', statusId: { name: 'Resolved' }, completedDate: null, dueDate: null },
+            { _id: 't2', statusId: { name: 'Finished' }, completedDate: null, dueDate: null },
+            { _id: 't3', statusId: { name: 'Todo' }, completedDate: null, dueDate: null, deliveryDate: yesterday },
+            { _id: 't4', statusId: { name: 'Cancelled' }, completedDate: null, dueDate: null, deliveryDate: yesterday },
+        ]));
+
+        const perf = await TeamService.getTeamPerformance(COMPANY_ID, TEAM_ID);
+        expect(perf.metrics.completedTasks).toBe(2);
+        expect(perf.metrics.overdueTasks).toBe(1); // cancelled tasks are never overdue
+        expect(perf.metrics.completionRate).toBe(50);
+    });
+
+    it('only admins or the team lead/managers can view performance', async () => {
+        mocks.teamFindOne.mockReturnValue(buildChain({
+            _id: TEAM_ID, name: 'Engineering', leadId: MEMBER_1, managerIds: [MEMBER_1], memberIds: [], projectIds: [],
+        }));
+
+        await expect(TeamService.getTeamPerformance(COMPANY_ID, TEAM_ID, { userId: MEMBER_2, role: 'User' }))
+            .rejects.toMatchObject({ statusCode: 403 });
+        await expect(TeamService.getTeamPerformance(COMPANY_ID, TEAM_ID, { userId: MEMBER_1, role: 'User' }))
+            .resolves.toMatchObject({ teamName: 'Engineering' });
+        await expect(TeamService.getTeamPerformance(COMPANY_ID, TEAM_ID, { userId: MEMBER_2, role: 'COMPANY_ADMIN' }))
+            .resolves.toMatchObject({ teamName: 'Engineering' });
     });
 
     it('throws on invalid teamId', async () => {

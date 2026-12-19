@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { PaymentController } from './controllers/payment.controller';
 import { PaymentWebhookController } from './controllers/payment-webhook.controller';
 import { authenticate } from '../../middleware/auth.middleware';
+import { authorizeRoles } from '../../middleware/authorization.middleware';
 import { validateRequest } from '../../middleware/validateRequest';
 import { createPaymentAttemptSchema, verifyPaymentSchema } from './payment.schema';
 
@@ -21,6 +22,8 @@ router.use('/company', companyBillingRoutes);
 // POST /api/v1/payments/attempts
 router.post(
     '/attempts',
+    // Paying for the company's plan is for company admins, not every signed-in member.
+    authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin'),
     validateRequest(createPaymentAttemptSchema),
     PaymentController.createAttempt
 );

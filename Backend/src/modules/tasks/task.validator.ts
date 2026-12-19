@@ -1,4 +1,4 @@
-import { z } from 'zod';
+﻿import { z } from 'zod';
 
 const idSchema = z.string().min(1, 'Invalid ID');
 
@@ -43,6 +43,7 @@ const recurrenceBaseSchema = z.object({
     // Recurring-specific task properties
     moduleId: idSchema.optional(),
     assignedToId: idSchema.optional(),
+    assignedToIds: z.array(idSchema).max(1, 'A task can have only one assignee').optional(),
     priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
     taskType: z.string().optional(),
     criticality: z.enum(['NON_CRITICAL', 'CRITICAL']).optional(),
@@ -89,6 +90,8 @@ export const createTaskSchema = z.object({
         releaseId: idSchema.optional().nullable(),
 
         assignedToId: idSchema.optional(),
+        // Accepted for clients that send a list; a task has exactly one owner.
+        assignedToIds: z.array(idSchema).max(1, 'A task can have only one assignee').optional(),
 
         isRecurring: z.boolean().default(false),
         recurrence: recurrenceSchema.optional()

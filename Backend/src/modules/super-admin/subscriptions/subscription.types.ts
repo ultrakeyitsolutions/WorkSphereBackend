@@ -22,18 +22,37 @@ export interface ISubscription {
 
     cancelAtPeriodEnd: boolean;
     scheduledPlanId?: Types.ObjectId | null;
+    scheduledChangeSource?: 'COMPANY' | 'SUPER_ADMIN' | null;
+    /** Company-scheduled downgrade: activated by paying for it after the current period, never for free. */
+    scheduledChangeRequiresPayment?: boolean;
+    scheduledChangeRequestedAt?: Date | null;
+    scheduledChangeRequestedBy?: Types.ObjectId | null;
 
     pausedAt?: Date | null;
     resumeAt?: Date | null;
     pauseReason?: string;
 
     cancellationReason?: string;
+    /** Super admin scheduled stop (exact moment, second precision). */
+    scheduledCancelAt?: Date | null;
+    scheduledCancelBy?: Types.ObjectId | null;
+    cancelledAt?: Date | null;
 
     isComplimentary?: boolean;
     complimentaryReason?: string | null;
     complimentaryGrantedBy?: Types.ObjectId | null;
     complimentaryGrantedAt?: Date | null;
     pricingOverride?: number | null;
+    /**
+     * Which period end each billing notice was sent for. Storing the period end
+     * (not a boolean) means a renewal automatically re-arms every notice.
+     */
+    lifecycleNotices?: {
+        d7?: Date | null;
+        d1?: Date | null;
+        ended?: Date | null;
+        expired?: Date | null;
+    };
 }
 
 export interface ISubscriptionDocument extends ISubscription, Document {

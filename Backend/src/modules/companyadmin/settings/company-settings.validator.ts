@@ -30,6 +30,8 @@ export const attendancePoliciesSchema = z.object({
     autoCheckOutTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'Must be valid HH:mm time').optional(),
     overtimeThresholdMinutes: z.number().int().min(60).max(1440).optional(),
     halfDayThresholdMinutes: z.number().int().min(60).max(720).optional(),
+    compOffEnabled: z.boolean().optional(),
+    compOffExpiryDays: z.number().int().min(0).max(730).optional(),
 }).strict();
 
 export const securityPoliciesSchema = z.object({

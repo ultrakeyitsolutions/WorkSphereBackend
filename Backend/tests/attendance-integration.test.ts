@@ -4,6 +4,7 @@ import { app } from '../src/app';
 import { Attendance } from '../src/modules/attendance/attendance.model';
 import { AttendanceEvent } from '../src/modules/attendance/attendance-event.model';
 import { Holiday } from '../src/modules/attendance/holiday.model';
+import { HolidayCalendar } from '../src/modules/attendance/holiday-calendar.model';
 import { LeaveRequest } from '../src/modules/attendance/leave.model';
 import { Shift } from '../src/modules/shifts/shift.model';
 import { EmployeeShiftAssignment } from '../src/modules/shifts/employee-shift-assignment.model';
@@ -53,6 +54,7 @@ describe('Attendance Management System - Integration Tests', () => {
             select: vi.fn().mockReturnValue({
                 lean: vi.fn().mockResolvedValue([]),
             }),
+            lean: vi.fn().mockResolvedValue([]),
         } as any);
         vi.spyOn(EmployeeMonthlyLeaveBalance, 'findOne').mockResolvedValue({
             allocatedPaidDays: 2,
@@ -248,7 +250,11 @@ describe('Attendance Management System - Integration Tests', () => {
 
     describe('Holiday Management', () => {
         it('should allow company admin to create a holiday', async () => {
-            vi.spyOn(Holiday, 'findOne').mockResolvedValue(null as any);
+            // No duplicate name on that date, and the year's holiday list is not locked
+            vi.spyOn(Holiday, 'findOne').mockReturnValue({
+                select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(null) }),
+            } as any);
+            vi.spyOn(HolidayCalendar, 'findOne').mockReturnValue({ lean: vi.fn().mockResolvedValue(null) } as any);
             vi.spyOn(Holiday, 'create').mockResolvedValue({
                 _id: new Types.ObjectId(),
                 companyId: new Types.ObjectId(mockCompanyId),

@@ -90,9 +90,10 @@ export const unarchiveProject = catchAsync(async (req: AuthenticatedRequest, res
 
 // ─── DELETE /api/v1/company/projects/:projectId ──────────────────────────────
 
-export const permanentDeleteProject = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+/** Body: { reason } — required. Creator or company admin only (checked in the service). */
+export const deleteProject = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
     const { userId, companyId, email, role } = getActor(req);
-    const result = await ProjectService.permanentDeleteProject(getProjectId(req), companyId, userId, email, role);
+    const result = await ProjectService.deleteProject(getProjectId(req), companyId, userId, email, role, req.body?.reason);
     return sendSuccess(res, result.message, null, 200);
 });
 

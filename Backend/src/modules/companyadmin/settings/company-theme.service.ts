@@ -79,8 +79,14 @@ export class CompanyThemeService {
         let darkPalette = { ...DEFAULT_DARK_PALETTE };
         let updatedAt: Date | undefined;
         let updatedBy: string | null = null;
+        let brand: ICompanyThemeConfig['brand'] = null;
 
         if (settings && settings.theme) {
+            const rawBrand = (settings.theme as any).brand;
+            if (rawBrand && rawBrand.primary) {
+                const b = rawBrand.toObject?.() || rawBrand;
+                brand = { primary: b.primary, secondary: b.secondary, text: b.text ?? null, textSecondary: b.textSecondary ?? null };
+            }
             version = settings.theme.version || 1;
             updatedAt = settings.theme.updatedAt;
             updatedBy = settings.theme.updatedBy ? String(settings.theme.updatedBy) : null;
@@ -104,6 +110,7 @@ export class CompanyThemeService {
 
         const result: ICompanyThemeConfig = {
             version,
+            brand,
             light: lightPalette,
             dark: darkPalette,
             updatedAt,
@@ -185,6 +192,69 @@ export class CompanyThemeService {
             ...DEFAULT_DARK_PALETTE,
             ...(currentTheme.dark ? (currentTheme.dark as any).toObject?.() || currentTheme.dark : {}),
         };
+
+        // ── Brand colours: stored as chosen, never rejected (the theme engine makes them accessible) ──
+        if (dto.brand) {
+            const brand = {
+                primary: dto.brand.primary,
+                secondary: dto.brand.secondary,
+                text: dto.brand.text ?? null,
+                textSecondary: dto.brand.textSecondary ?? null,
+            };
+            const nextVersion = (currentTheme.version || 1) + 1;
+            const updatedAt = new Date();
+            await CompanySettings.findOneAndUpdate(
+                { companyId: companyObjId },
+                {
+                    $set: {
+                        'theme.brand': brand,
+                        'theme.version': nextVersion,
+                        'theme.updatedAt': updatedAt,
+                        'theme.updatedBy': userObjId,
+                        updatedBy: userObjId,
+                    },
+                },
+                { returnDocument: 'after', upsert: true, runValidators: true }
+            );
+            this.invalidateCache(companyId);
+
+            const resultTheme: ICompanyThemeConfig = {
+                version: nextVersion,
+                brand,
+                light: currentLight,
+                dark: currentDark,
+                updatedAt,
+                updatedBy: updatedByUserId,
+                customThemeConfigured: true,
+                entitlement: {
+                    isEntitled: true,
+                    isReadOnly: false,
+                    reasonCode: 'ENTITLED',
+                    message: 'Company is entitled to custom theme customization on this plan.',
+                    billingCycle: entitlement.billingCycle,
+                    planName: entitlement.planName,
+                    status: entitlement.status,
+                },
+            };
+            CompanyThemeRealtimeService.broadcastThemeUpdate(companyId, nextVersion, updatedAt, updatedByUserId, resultTheme).catch((err) => {
+                console.warn('[CompanyThemeService] Realtime broadcast warning:', err?.message);
+            });
+            try {
+                await AuditLogService.log({
+                    action: AuditAction.COMPANY_THEME_UPDATED,
+                    actorId: updatedByUserId || null,
+                    companyId: String(companyObjId),
+                    companyName: company.name,
+                    metadata: { version: nextVersion, brand },
+                    success: true,
+                    description: `Company brand colours updated to version ${nextVersion}`,
+                    req,
+                });
+            } catch {
+                // Non-blocking audit log
+            }
+            return resultTheme;
+        }
 
         // Extract raw inputs (supporting direct light/dark or nested theme.light/theme.dark)
         const rawLight = (dto.light || dto.theme?.light) as Record<string, string> | undefined;
@@ -380,6 +450,7 @@ export class CompanyThemeService {
 
         const defaultTheme: ICompanyThemeConfig = {
             version: nextVersion,
+            brand: null,
             light: { ...DEFAULT_LIGHT_PALETTE },
             dark: { ...DEFAULT_DARK_PALETTE },
             updatedAt,

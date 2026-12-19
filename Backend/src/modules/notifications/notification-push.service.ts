@@ -1,6 +1,32 @@
 import { Types } from 'mongoose';
 import { DeviceToken } from './device-token.model';
 import { INotification } from './notification.model';
+import { User } from '../users/user.model';
+import { buildPushCopy } from './notification-push.copy';
+
+/** Button sets the app registers (see the app's notificationActions.ts). */
+function categoryIdFor(n: Partial<INotification>): string {
+    const t = String(n.type || '');
+    if (t === 'CHAT_MESSAGE' || t === 'MESSAGE_RECEIVED' || t === 'CHAT_MENTION' || t === 'MENTION_RECEIVED') return 'chat_message';
+    return 'general';
+}
+
+/** The person behind the notification: their name and a public https photo, if any. */
+async function loadActor(n: Partial<INotification>, recipientId: string): Promise<{ name: string | null; photo: string | null }> {
+    const actorId = n.actorId?.toString();
+    if (!actorId || !Types.ObjectId.isValid(actorId)) return { name: null, photo: null };
+    try {
+        const u: any = await User.findById(actorId).select('name avatar').lean();
+        const avatar = typeof u?.avatar === 'string' ? u.avatar.trim() : '';
+        return {
+            name: u?.name || null,
+            // Your own actions don't show your own face; only public https images can be fetched by the phone.
+            photo: actorId !== recipientId && /^https:\/\//i.test(avatar) ? avatar : null,
+        };
+    } catch {
+        return { name: null, photo: null };
+    }
+}
 
 export class PushNotificationService {
     /**
@@ -68,12 +94,18 @@ export class PushNotificationService {
                 return;
             }
 
+            const actor = await loadActor(notification, recipientId);
+            const copy = buildPushCopy(notification, actor.name);
+
             const messages = expoPushTokens.map((token) => ({
                 to: token,
                 sound: 'default',
-                title: notification.title || 'WorkSphere Notification',
-                body: notification.message || '',
+                title: copy.title,
+                body: copy.body,
                 priority: 'high',
+                categoryId: categoryIdFor(notification),
+                // Android shows this as the round picture on the notification.
+                ...(actor.photo ? { richContent: { image: actor.photo } } : {}),
                 data: {
                     id: notification._id?.toString(),
                     type: notification.type,

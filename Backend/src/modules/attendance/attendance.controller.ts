@@ -7,6 +7,7 @@ import { AttendanceService } from './attendance.service';
 import { AttendanceAdjustmentService } from './attendance-adjustment.service';
 import { LeaveService } from './leave.service';
 import { HolidayService } from './holiday.service';
+import { CompOffService } from './comp-off.service';
 import { AttendanceReportService } from './attendance-report.service';
 import { AttendanceEventType } from './attendance.types';
 
@@ -297,8 +298,112 @@ export class AttendanceController {
         const companyId = req.user?.companyId;
         if (!companyId) throw AppError.unauthorized('Unauthorized');
 
-        const holidays = await HolidayService.getHolidays(companyId, req.query);
+        const role = req.user?.role;
+        const isAdmin = role === 'ADMIN' || role === 'Admin' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const holidays = await HolidayService.getHolidays(companyId, req.query as any, { includeDrafts: isAdmin });
         sendSuccess(res, 'Holidays retrieved.', { holidays }, 200);
+    });
+
+    static getHolidayCalendar = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        if (!companyId) throw AppError.unauthorized('Unauthorized');
+        const year = Number(req.params.year);
+        const [calendar, optionalPicks] = await Promise.all([
+            HolidayService.getCalendar(companyId, year),
+            HolidayService.optionalPickCounts(companyId, year),
+        ]);
+        sendSuccess(res, 'Holiday calendar retrieved.', { calendar, optionalPicks }, 200);
+    });
+
+    static updateHolidayCalendar = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        if (!companyId) throw AppError.unauthorized('Unauthorized');
+        const calendar = await HolidayService.updateCalendar(companyId, Number(req.params.year), req.body);
+        sendSuccess(res, 'Holiday calendar updated.', { calendar }, 200);
+    });
+
+    static publishHolidayYear = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const result = await HolidayService.publishYear(companyId, Number(req.params.year), userId);
+        sendSuccess(res, `Published ${result.published} holiday${result.published === 1 ? '' : 's'}.`, result, 200);
+    });
+
+    static lockHolidayYear = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const calendar = await HolidayService.setLocked(companyId, Number(req.params.year), userId, true);
+        sendSuccess(res, `The ${req.params.year} holiday list is locked.`, { calendar }, 200);
+    });
+
+    static unlockHolidayYear = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const calendar = await HolidayService.setLocked(companyId, Number(req.params.year), userId, false);
+        sendSuccess(res, `The ${req.params.year} holiday list is unlocked.`, { calendar }, 200);
+    });
+
+    static copyHolidays = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const result = await HolidayService.copyYear(companyId, req.body.fromYear, req.body.toYear, userId);
+        sendSuccess(res, `Copied ${result.copied} holiday${result.copied === 1 ? '' : 's'} as drafts.`, result, 200);
+    });
+
+    // ── Member: my holidays & optional picks ─────────────────────────────────
+
+    static getMyHolidays = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const year = /^\d{4}$/.test(String(req.query.year)) ? Number(req.query.year) : new Date().getFullYear();
+        const result = await HolidayService.getMyHolidays(companyId, userId, year);
+        sendSuccess(res, 'Holidays retrieved.', result, 200);
+    });
+
+    static pickOptionalHoliday = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const result = await HolidayService.setOptionalPick(companyId, userId, String(req.params.id), req.body.date, req.body.picked);
+        sendSuccess(res, req.body.picked ? 'Optional holiday added.' : 'Optional holiday removed.', result, 200);
+    });
+
+    // ── Comp-off ─────────────────────────────────────────────────────────────
+
+    static getCompOffs = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        if (!companyId) throw AppError.unauthorized('Unauthorized');
+        const result = await CompOffService.list(companyId, req.query as any);
+        sendSuccess(res, 'Comp-offs retrieved.', result, 200);
+    });
+
+    static approveCompOff = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const credit = await CompOffService.review(companyId, String(req.params.id), userId, true, req.body?.note);
+        sendSuccess(res, 'Comp-off approved.', { credit }, 200);
+    });
+
+    static rejectCompOff = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const credit = await CompOffService.review(companyId, String(req.params.id), userId, false, req.body?.note);
+        sendSuccess(res, 'Comp-off rejected.', { credit }, 200);
+    });
+
+    static getMyCompOffs = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+        const result = await CompOffService.forEmployee(companyId, userId);
+        sendSuccess(res, 'Comp-offs retrieved.', result, 200);
     });
 
     static updateHoliday = catchAsync(async (req: AuthenticatedRequest, res: Response) => {

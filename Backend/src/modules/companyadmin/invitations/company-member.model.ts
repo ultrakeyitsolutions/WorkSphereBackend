@@ -1,4 +1,5 @@
 import { Schema, model, Document, Types } from 'mongoose';
+import { authContextInvalidationPlugin } from '../../../services/auth-context-cache.service';
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────
 
@@ -14,6 +15,8 @@ export interface ICompanyMember {
     biometricId?: string | null;
     status: MemberStatus;
     joinedAt: Date;
+    /** When the member stopped working here (status left ACTIVE). Null while active. */
+    leftAt?: Date | null;
 }
 
 export interface ICompanyMemberDocument extends ICompanyMember, Document { }
@@ -63,6 +66,10 @@ const companyMemberSchema = new Schema<ICompanyMemberDocument>(
             type: Date,
             default: () => new Date(),
         },
+        leftAt: {
+            type: Date,
+            default: null,
+        },
     },
     { timestamps: true }
 );
@@ -74,8 +81,12 @@ companyMemberSchema.index({ companyId: 1, status: 1 });
 // Biometric ID must be unique within a company if provided
 companyMemberSchema.index(
     { companyId: 1, biometricId: 1 },
-    { unique: true, partialFilterExpression: { biometricId: { $type: 'string', $ne: null } } }
+    // $type 'string' already skips null/missing; partial indexes don't support $ne.
+    { unique: true, partialFilterExpression: { biometricId: { $type: 'string' } } }
 );
+
+// Keep the per-request auth cache in sync with membership status changes.
+companyMemberSchema.plugin(authContextInvalidationPlugin('membership'));
 
 export const CompanyMember = model<ICompanyMemberDocument>('CompanyMember', companyMemberSchema);
 export default CompanyMember;

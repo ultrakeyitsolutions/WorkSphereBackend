@@ -1,6 +1,27 @@
 import { Schema, model } from 'mongoose';
 import { IShiftDocument } from './shift.types';
 
+const weekOffRuleSchema = new Schema(
+    {
+        weekday: { $type: Number, min: 1, max: 7, required: true },
+        weeks: { $type: [Number], default: [] }, // 1-5, -1 = last
+        type: { $type: String, enum: ['OFF', 'WORKING'], default: 'OFF' },
+    },
+    { _id: false, typeKey: '$type' }
+);
+
+// The rotation has a field named `type`, so this sub-schema declares types with `$type`.
+const rotationSchema = new Schema(
+    {
+        type: { $type: String, enum: ['NONE', 'ALTERNATE_WEEKS', 'DAY_CYCLE'], default: 'NONE' },
+        anchorDate: { $type: String, default: null },
+        weekPatterns: { $type: [[Number]], default: undefined },
+        onDays: { $type: Number, default: undefined },
+        offDays: { $type: Number, default: undefined },
+    },
+    { _id: false, typeKey: '$type' }
+);
+
 const shiftSchema = new Schema<IShiftDocument>(
     {
         companyId: {
@@ -62,6 +83,16 @@ const shiftSchema = new Schema<IShiftDocument>(
                 validator: (val: number[]) => val.every((d) => d >= 1 && d <= 7),
                 message: 'Working days must be numbers between 1 (Monday) and 7 (Sunday)',
             },
+        },
+        // Exceptions on top of workingDays, e.g. "2nd and 4th Saturday OFF" (see work-schedule.ts)
+        weekOffRules: {
+            type: [weekOffRuleSchema],
+            default: [],
+        },
+        // Alternating weeks or an N-on/M-off cycle (see work-schedule.ts)
+        rotation: {
+            type: rotationSchema,
+            default: () => ({ type: 'NONE' }),
         },
         breakDurationMinutes: {
             type: Number,

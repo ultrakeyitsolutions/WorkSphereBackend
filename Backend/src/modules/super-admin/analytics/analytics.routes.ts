@@ -22,4 +22,7 @@ router.get('/workforce', SuperAdminAnalyticsController.getWorkforceAnalytics);
 // GET /api/superadmin/analytics/platform-usage
 router.get('/platform-usage', SuperAdminAnalyticsController.getPlatformUsage);
 
+// GET /api/superadmin/analytics/revenue — MRR, monthly revenue, churn, failed payments, top payers
+router.get('/revenue', SuperAdminAnalyticsController.getRevenue);
+
 export default router;

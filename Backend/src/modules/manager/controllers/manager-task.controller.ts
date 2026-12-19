@@ -9,6 +9,8 @@ export const getTasks = catchAsync(async (req: ManagerRequest, res: Response) =>
     const result = await ManagerTaskService.getTasks(scope, {
         page: req.query.page ? parseInt(req.query.page as string, 10) : undefined,
         limit: req.query.limit ? parseInt(req.query.limit as string, 10) : undefined,
+        teamId: req.query.teamId as string,
+        state: req.query.state as string,
         projectId: req.query.projectId as string,
         employeeId: req.query.employeeId as string,
         statusId: req.query.statusId as string,

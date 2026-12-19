@@ -22,9 +22,27 @@ export class StageService {
         await Stage.insertMany(stages, { ordered: false });
     }
 
+    /**
+     * Make sure the project has its default stages. Nothing ever called seedDefaultStages, so
+     * projects were left with no stages at all (empty Stage dropdown, sprint board drags not saved).
+     * Safe to call any time: it does nothing once the project has a stage.
+     */
+    static async ensureDefaultStages(projectId: string) {
+        if (await Stage.exists({ projectId })) return;
+        const project = await Project.findById(projectId).select('companyId createdById').lean();
+        if (!project) return;
+        try {
+            await this.seedDefaultStages(projectId, String((project as any).companyId), String((project as any).createdById));
+        } catch (e: any) {
+            // Another request seeded them at the same moment (unique projectId + name): fine.
+            if (e?.code !== 11000 && !e?.writeErrors) throw e;
+        }
+    }
+
     static async listStages(projectId: string, companyId: string) {
         const project = await Project.findOne({ _id: projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        await this.ensureDefaultStages(projectId);
 
         const stages = await Stage.find({ projectId, isActive: true })
             .sort({ orderIndex: 1 })

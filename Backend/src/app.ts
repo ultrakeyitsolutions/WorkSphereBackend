@@ -5,10 +5,21 @@ import hpp from 'hpp';
 import { apiRateLimiter } from './middleware/rate-limit.middleware';
 import pinoHttp from 'pino-http';
 import routes from './routes';
-import { errorHandler } from './middleware/error.middleware';
+import { errorHandler, notFoundHandler } from './middleware/error.middleware';
+import { friendlyErrorResponses } from './middleware/friendly-error-response.middleware';
+import { captureServerErrors } from './modules/super-admin/system-health/server-error-log';
 import { env } from './config/env';
+import { logger } from './config/logger';
+import { healthHandler } from './utils/health';
+import { resolveTenantContext } from './middleware/tenant.middleware';
+import { corsOriginCallback } from './utils/cors-origin.util';
+import { sanitizeInput } from './middleware/sanitize-input.middleware';
 
 const app = express();
+
+/** Tokens in URLs (file links) must never reach the logs. */
+const redactUrlToken = (url?: string) =>
+    typeof url === 'string' ? url.replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]') : url;
 
 // Trust reverse proxy (Nginx / Hostinger / Vercel) for correct client IP detection in rate limiting
 const trustProxySetting = env.TRUST_PROXY !== undefined
@@ -25,60 +36,31 @@ app.use(
 app.use(hpp());
 
 // Logging
+// Request logs (stdout + Better Stack): one line per request with method, route,
+// status, response time (ms), userId and companyId. Never headers, bodies or tokens.
+const routeOf = (req: any): string =>
+    req.route?.path ? `${req.baseUrl || ''}${req.route.path}` : String(redactUrlToken(req.originalUrl || req.url) || '').split('?')[0];
 app.use(pinoHttp({
-    level: env.NODE_ENV === 'test' ? 'silent' : 'info',
-    redact: [
-        'req.headers.authorization',
-        'req.headers.cookie',
-        "req.headers['x-razorpay-signature']",
-        'res.headers.authorization',
-        'res.headers.cookie',
-    ],
-    // Custom serializers to avoid logging sensitive request/response bodies
+    logger,
+    // Uptime monitors hit /health every minute: not worth a log line each time.
+    autoLogging: { ignore: (req: any) => req.url === '/health' || req.url === '/api/health' || req.method === 'OPTIONS' },
+    customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
+    customSuccessMessage: (req: any, res) => `${req.method} ${routeOf(req)} ${res.statusCode}`,
+    customErrorMessage: (req: any, res) => `${req.method} ${routeOf(req)} ${res.statusCode}`,
+    customProps: (req: any) => ({
+        route: routeOf(req),
+        userId: req.user?.userId ? String(req.user.userId) : undefined,
+        companyId: req.user?.companyId ? String(req.user.companyId) : undefined,
+    }),
     serializers: {
-        req: (req: any) => ({
-            method: req.method,
-            url: req.url,
-            headers: {
-                ...req.headers,
-                authorization: req.headers.authorization ? '[REDACTED]' : undefined,
-                cookie: req.headers.cookie ? '[REDACTED]' : undefined,
-                'x-razorpay-signature': req.headers['x-razorpay-signature'] ? '[REDACTED]' : undefined,
-            },
-            query: req.query,
-            params: req.params,
-            ip: req.ip,
-        }),
-        res: (res: any) => ({
-            statusCode: res.statusCode,
-            headers: {
-                ...res.headers,
-                'set-cookie': res.headers['set-cookie'] ? '[REDACTED]' : undefined,
-            },
-        }),
+        req: (req: any) => ({ method: req.method, url: String(redactUrlToken(req.url) || '').split('?')[0] }),
+        res: (res: any) => ({ statusCode: res.statusCode }),
     },
 }));
 
-// CORS Configuration
-const allowedOrigins = (env.CORS_ORIGIN || '')
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
-
+// CORS Configuration — shared with Socket.IO (see utils/cors-origin.util.ts)
 const corsOptions: cors.CorsOptions = {
-    origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (env.NODE_ENV !== 'production') return callback(null, true);
-        if (
-            allowedOrigins.includes(origin) ||
-            allowedOrigins.includes('*') ||
-            origin.endsWith('.vercel.app') ||
-            origin.includes('localhost')
-        ) {
-            return callback(null, true);
-        }
-        return callback(null, true);
-    },
+    origin: corsOriginCallback,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
     allowedHeaders: [
@@ -90,8 +72,14 @@ const corsOptions: cors.CorsOptions = {
         'Accept',
         'Origin',
         'x-razorpay-signature',
+        'x-tenant-slug',
+        'x-workspace',
+        'x-tenant-id',
         'Range',
         'range',
+        // Sentry distributed tracing: links a slow click in the browser to this API call
+        'sentry-trace',
+        'baggage',
     ],
     exposedHeaders: [
         'Content-Range',
@@ -104,6 +92,12 @@ const corsOptions: cors.CorsOptions = {
 };
 app.use(cors(corsOptions));
 
+// Every error response gets a user-friendly message; raw system errors and
+// stack traces never reach the client. Registered before the body parsers so
+// their errors are covered, and before captureServerErrors so the Super Admin
+// error log still records the original message.
+app.use(friendlyErrorResponses);
+
 // Body parsers`
 app.use(
     express.json({
@@ -114,25 +108,32 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true }));
 
+// Strip `$`-prefixed keys from bodies (MongoDB operator injection)
+app.use(sanitizeInput);
+
 // Rate Limiting (Enabled in Production)
 if (env.NODE_ENV === 'production') {
     app.use(apiRateLimiter);
 }
 
 // Root health check endpoint
-app.get('/health', (req, res) => {
-    res.status(200).json({
-        success: true,
-        message: 'WorkSphere API is running',
-        environment: env.NODE_ENV,
-    });
-});
+app.get('/health', healthHandler);
 
 // Mounted Routes
-app.use('/api', routes);
-app.use('/public/api', routes);
+// Tenant resolution from the request host ({slug}.<platform>) runs before every
+// route: unknown subdomains → 404, suspended companies → 403 (inert until
+// TENANT_SUBDOMAINS_ENABLED=true).
+// Record 5xx responses for Super Admin → System Health → Recent errors
+app.use(captureServerErrors);
+app.use('/api', resolveTenantContext, routes);
+// Older clients still call /public/api (same routes). Set PUBLIC_API_ALIAS=false
+// once none do, so only /api has to be covered by proxy/WAF rules.
+if (process.env.PUBLIC_API_ALIAS !== 'false') {
+    app.use('/public/api', resolveTenantContext, routes);
+}
 
 // Error Handling
+app.use(notFoundHandler);
 app.use(errorHandler);
 
 export { app };

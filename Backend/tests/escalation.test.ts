@@ -25,7 +25,7 @@ import { User } from '../src/modules/users/user.model';
 import CompanySettings from '../src/modules/companyadmin/settings/company-settings.model';
 import CompanyMember from '../src/modules/companyadmin/invitations/company-member.model';
 import LeaveRequest from '../src/modules/attendance/leave.model';
-import Holiday from '../src/modules/attendance/holiday.model';
+import { HolidayResolver } from '../src/modules/attendance/holiday-resolver';
 import AttendanceAdjustment from '../src/modules/attendance/attendance-adjustment.model';
 import { ProjectTeamMember } from '../src/modules/companyadmin/projects/project.model';
 
@@ -146,13 +146,11 @@ describe('WorkSphere Production-Grade Escalation System Test Suite', () => {
             vi.spyOn(LeaveRequest, 'findOne').mockReturnValue({
                 lean: vi.fn().mockResolvedValue(null),
             } as any);
-            vi.spyOn(Holiday, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue({
-                    _id: new Types.ObjectId(),
-                    name: 'Diwali',
-                    date: '2026-11-04',
-                }),
-            } as any);
+            // Holidays are resolved per person (scope, optional picks, yearly repeats)
+            vi.spyOn(HolidayResolver, 'resolveDay').mockResolvedValue({
+                holiday: { _id: new Types.ObjectId(), name: 'Diwali', date: '2026-11-04', type: 'FESTIVAL', isHalfDay: false, halfDayPeriod: null },
+                workingDay: null,
+            });
 
             const result = await EscalationProcessor.checkApprovedExceptions(
                 testCompanyId,
@@ -168,9 +166,7 @@ describe('WorkSphere Production-Grade Escalation System Test Suite', () => {
             vi.spyOn(LeaveRequest, 'findOne').mockReturnValue({
                 lean: vi.fn().mockResolvedValue(null),
             } as any);
-            vi.spyOn(Holiday, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue(null),
-            } as any);
+            vi.spyOn(HolidayResolver, 'resolveDay').mockResolvedValue({ holiday: null, workingDay: null });
             vi.spyOn(AttendanceAdjustment, 'findOne').mockReturnValue({
                 lean: vi.fn().mockResolvedValue({
                     _id: new Types.ObjectId(),
@@ -192,9 +188,7 @@ describe('WorkSphere Production-Grade Escalation System Test Suite', () => {
             vi.spyOn(LeaveRequest, 'findOne').mockReturnValue({
                 lean: vi.fn().mockResolvedValue(null),
             } as any);
-            vi.spyOn(Holiday, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue(null),
-            } as any);
+            vi.spyOn(HolidayResolver, 'resolveDay').mockResolvedValue({ holiday: null, workingDay: null });
             vi.spyOn(AttendanceAdjustment, 'findOne').mockReturnValue({
                 lean: vi.fn().mockResolvedValue(null),
             } as any);

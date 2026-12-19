@@ -1,6 +1,23 @@
 import { Types } from 'mongoose';
 import { randomBytes, randomUUID } from 'crypto';
-import { google } from 'googleapis';
+import type { google as GoogleNamespace } from 'googleapis';
+
+/**
+ * `googleapis` bundles every Google API (~950 files) and took 3–4 s to load at
+ * startup, only for the Calendar/OAuth calls below. Load it on first use instead.
+ */
+let googlePromise: Promise<typeof GoogleNamespace> | null = null;
+const loadGoogle = (): Promise<typeof GoogleNamespace> => {
+    if (!googlePromise) {
+        googlePromise = import('googleapis')
+            .then((m) => m.google)
+            .catch((err) => {
+                googlePromise = null; // allow a retry after a transient failure
+                throw err;
+            });
+    }
+    return googlePromise;
+};
 import CalendarOAuth from './calendar-oauth.model';
 import CompanyCalendarConfig from './company-calendar-config.model';
 import { encrypt, decrypt } from '../../utils/encryption';
@@ -30,15 +47,16 @@ export class CalendarOAuthService {
         const tokens = await CalendarOAuth.find({ companyId: cId, userId: uId });
 
         const googleToken = tokens.find((t) => t.provider === 'google' && t.isConnected);
-        const msToken = tokens.find((t) => t.provider === 'microsoft' && t.isConnected);
 
+        // Microsoft tokens were only ever placeholders (no real code exchange), so
+        // never report Teams as connected; existing "connections" cannot work.
         return {
             googleConnected: !!googleToken,
             googleEmail: googleToken ? googleToken.accountEmail || null : null,
             googleConnectedAt: googleToken ? (googleToken.updatedAt || googleToken.createdAt) : null,
-            msConnected: !!msToken,
-            msEmail: msToken ? msToken.accountEmail || null : null,
-            msConnectedAt: msToken ? (msToken.updatedAt || msToken.createdAt) : null,
+            msConnected: false,
+            msEmail: null,
+            msConnectedAt: null,
         };
     }
 
@@ -207,6 +225,7 @@ export class CalendarOAuthService {
                 }
             } else {
                 try {
+                    const google = await loadGoogle();
                     const oauth2Client = new google.auth.OAuth2(
                         effectiveClientId,
                         effectiveClientSecret,
@@ -233,10 +252,12 @@ export class CalendarOAuthService {
                 }
             }
         } else {
-            // Microsoft OAuth (or test fallback)
-            accessToken = `ws_acc_${provider}_${randomBytes(24).toString('hex')}`;
-            refreshToken = `ws_ref_${provider}_${randomBytes(32).toString('hex')}`;
-            scopes = ['Calendars.ReadWrite'];
+            // The Microsoft code exchange is not implemented. This branch used to
+            // save random placeholder tokens and report "connected", after which
+            // every Teams meeting failed. Refuse honestly instead.
+            throw AppError.badRequest(
+                'Microsoft Teams integration is not available yet. Please use Google Meet for now.'
+            );
         }
 
         if (!accountEmail) {
@@ -398,6 +419,7 @@ export class CalendarOAuthService {
         const effectiveClientSecret = companyCreds?.clientSecret || env.GOOGLE_CLIENT_SECRET;
         const effectiveRedirectUri = companyCreds?.redirectUri || env.GOOGLE_REDIRECT_URI;
 
+        const google = await loadGoogle();
         const oauth2Client = new google.auth.OAuth2(
             effectiveClientId,
             effectiveClientSecret,
@@ -571,6 +593,7 @@ export class CalendarOAuthService {
             }
 
             try {
+                const google = await loadGoogle();
                 const oauth2Client = new google.auth.OAuth2(
                     effectiveClientId,
                     effectiveClientSecret,

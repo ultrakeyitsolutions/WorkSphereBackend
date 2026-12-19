@@ -9,6 +9,8 @@ export interface ProjectHealthInput {
     overdueTasks: number;
     progressPercentage: number;
     unresolvedBlockers?: number;
+    /** Project status is Completed — always reported as on track ("Completed"). */
+    isCompleted?: boolean;
     isEmployeeScope?: boolean;
     myTasks?: number;
     myCompletedTasks?: number;
@@ -33,7 +35,7 @@ export class ProjectHealthService {
         const total = project.totalTasks || 0;
         const completed = project.completedTasks || 0;
         const overdue = project.overdueTasks || 0;
-        const progress = project.progressPercentage || (total > 0 ? (completed / total) * 100 : 0);
+        const progress = project.progressPercentage ?? (total > 0 ? (completed / total) * 100 : 0);
         const blockers = project.unresolvedBlockers || 0;
 
         if (project.isEmployeeScope) {
@@ -59,6 +61,15 @@ export class ProjectHealthService {
         }
 
         // Company-wide Project Evaluation
+        if (project.isCompleted) {
+            return {
+                projectId: project.projectId,
+                projectName: project.projectName,
+                status: 'on_track',
+                reasons: ['Project completed'],
+            };
+        }
+
         if (endDate && endDate < now && progress < 100) {
             isDelayed = true;
             const formattedDate = endDate.toISOString().split('T')[0];

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { colorStringSchema, urlOrEmptySchema } from '../white-label/white-label.schema';
 
 // ─── Create Company Schema ─────────────────────────────────────────────────────
 // Validates the entire POST /super-admin/companies request body.
@@ -26,17 +27,12 @@ export const createCompanySchema = z.object({
         })
         .optional(),
 
-    logoUrl: z
-        .string()
-        .trim()
-        .url({ message: 'Logo URL must be a valid URL' })
-        .nullable()
-        .optional()
-        .or(z.literal('')),
+    logoUrl: urlOrEmptySchema,
 
     // ── Optional identifier and profile fields ─────────────────────────────
     tenantId: z.string().trim().max(100).optional(),
     slug: z.string().trim().max(100).optional(),
+    subdomain: z.string().trim().max(63).optional(),
     companyEmail: z.string().trim().email({ message: 'Invalid company email address' }).toLowerCase().optional(),
     companyPhone: z.string().trim().max(30).optional(),
     contactNumber: z.string().trim().max(30).optional(),
@@ -59,12 +55,12 @@ export const createCompanySchema = z.object({
     // ── White label configuration (flat or nested) ──────────────────────────
     whiteLabelEnabled: z.boolean().optional(),
     displayName: z.string().trim().max(100).optional(),
-    faviconUrl: z.string().trim().url({ message: 'Favicon URL must be a valid URL' }).nullable().optional().or(z.literal('')),
-    primaryColor: z.string().trim().optional(),
-    secondaryColor: z.string().trim().optional(),
-    backgroundColor: z.string().trim().optional(),
-    textColor: z.string().trim().optional(),
-    accentColor: z.string().trim().optional(),
+    faviconUrl: urlOrEmptySchema,
+    primaryColor: colorStringSchema.optional(),
+    secondaryColor: colorStringSchema.optional(),
+    backgroundColor: colorStringSchema.optional(),
+    textColor: colorStringSchema.optional(),
+    accentColor: colorStringSchema.optional(),
     appTitle: z.string().trim().max(100).optional(),
     customDomain: z.string().trim().toLowerCase().optional(),
     emailSenderName: z.string().trim().max(100).optional(),
@@ -72,22 +68,22 @@ export const createCompanySchema = z.object({
     whiteLabel: z.object({
         enabled: z.boolean().optional(),
         displayName: z.string().trim().max(100).optional(),
-        logoUrl: z.string().trim().url().nullable().optional().or(z.literal('')),
-        faviconUrl: z.string().trim().url().nullable().optional().or(z.literal('')),
+        logoUrl: urlOrEmptySchema,
+        faviconUrl: urlOrEmptySchema,
         appTitle: z.string().trim().max(100).optional(),
-        primaryColor: z.string().trim().optional(),
-        secondaryColor: z.string().trim().optional(),
-        backgroundColor: z.string().trim().optional(),
-        textColor: z.string().trim().optional(),
-        accentColor: z.string().trim().optional(),
-        sidebarBackground: z.string().trim().optional(),
-        sidebarText: z.string().trim().optional(),
+        primaryColor: colorStringSchema.optional(),
+        secondaryColor: colorStringSchema.optional(),
+        backgroundColor: colorStringSchema.optional(),
+        textColor: colorStringSchema.optional(),
+        accentColor: colorStringSchema.optional(),
+        sidebarBackground: colorStringSchema.optional(),
+        sidebarText: colorStringSchema.optional(),
         customDomain: z.string().trim().toLowerCase().optional(),
         loginPage: z.object({
             heading: z.string().trim().max(120).optional(),
             subtitle: z.string().trim().max(250).optional(),
-            bannerImageUrl: z.string().trim().url().nullable().optional().or(z.literal('')),
-            backgroundImageUrl: z.string().trim().url().nullable().optional().or(z.literal('')),
+            bannerImageUrl: urlOrEmptySchema,
+            backgroundImageUrl: urlOrEmptySchema,
             hideWorkSphereBranding: z.boolean().optional(),
             customCss: z.string().max(10000).optional(),
         }).optional(),

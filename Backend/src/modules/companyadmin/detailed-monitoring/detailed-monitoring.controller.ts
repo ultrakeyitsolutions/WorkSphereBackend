@@ -4,271 +4,181 @@ import { catchAsync } from '../../../utils/catchAsync';
 import { sendSuccess } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
 import { DetailedMonitoringService } from './detailed-monitoring.service';
-import { MonitoringAlertService } from '../live-monitoring/services/monitoring-alert.service';
+import { DetailedDateRangePreset, DetailedReportType } from './detailed-monitoring.types';
 
-function getActor(req: AuthenticatedRequest) {
+function actor(req: AuthenticatedRequest) {
     const userId = req.user?.userId;
     const companyId = req.user?.companyId;
-    const email = req.user?.email ?? '';
-    const role = req.user?.role ?? '';
-    if (!userId || !companyId) {
-        throw AppError.unauthorized('Unauthorized: Missing user context');
-    }
-    return { userId, companyId, email, role };
+    if (!userId || !companyId) throw AppError.unauthorized('Please sign in again.');
+    return { userId, companyId };
 }
 
-const qs = (val: unknown): string | undefined =>
-    typeof val === 'string' ? val : Array.isArray(val) ? (val[0] as string) : undefined;
+const qs = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : Array.isArray(v) ? (v[0] as string) : undefined);
+const num = (v: unknown) => (v === undefined || v === null || v === '' ? undefined : Number(v));
+const bool = (v: unknown) => (v === 'true' || v === true ? true : v === 'false' || v === false ? false : undefined);
+const param = (req: AuthenticatedRequest, key: string) => (req.params as Record<string, string>)[key] ?? '';
+const range = (req: AuthenticatedRequest) => ({
+    dateRange: qs(req.query.dateRange) as DetailedDateRangePreset | undefined,
+    startDate: qs(req.query.startDate),
+    endDate: qs(req.query.endDate),
+});
 
-// ─── 1. Employee Directory ──────────────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees
+// GET /employees
 export const getEmployeesDirectory = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-
+    const { companyId } = actor(req);
+    const q = req.query;
     const result = await DetailedMonitoringService.getEmployeeDirectory(companyId, {
-        search: qs(req.query.search),
-        departmentId: qs(req.query.departmentId),
-        roleId: qs(req.query.roleId),
-        projectId: qs(req.query.projectId),
-        presence: qs(req.query.presence) as any,
-        attendanceStatus: qs(req.query.attendanceStatus),
-        workStatus: qs(req.query.workStatus) as any,
-        taskStatus: qs(req.query.taskStatus),
-        sortBy: (qs(req.query.sortBy) as any) || 'lastActivity',
-        sortOrder: (qs(req.query.sortOrder) as any) || 'desc',
-        page: req.query.page ? Number(req.query.page) : undefined,
-        pageSize: req.query.pageSize ? Number(req.query.pageSize) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        search: qs(q.search),
+        designationId: qs(q.designationId),
+        departmentId: qs(q.departmentId),
+        workStatus: qs(q.workStatus),
+        presence: qs(q.presence) as 'ONLINE' | 'OFFLINE' | undefined,
+        attendanceStatus: qs(q.attendanceStatus),
+        projectId: qs(q.projectId),
+        onlyWithAlerts: bool(q.onlyWithAlerts),
+        sortBy: qs(q.sortBy),
+        sortOrder: qs(q.sortOrder) as 'asc' | 'desc' | undefined,
+        page: num(q.page),
+        limit: num(q.pageSize) ?? num(q.limit),
     });
-
-    return sendSuccess(res, 'Detailed employee directory retrieved successfully', result);
+    return sendSuccess(res, 'People loaded.', result);
 });
 
-// ─── 2. Individual Employee Profile Header ──────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/profile
+// GET /employees/:employeeId/profile
 export const getEmployeeProfile = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const profile = await DetailedMonitoringService.getEmployeeProfile(companyId, employeeId);
-    return sendSuccess(res, 'Employee detailed profile retrieved successfully', profile);
+    const { companyId } = actor(req);
+    return sendSuccess(res, 'Profile loaded.', await DetailedMonitoringService.getEmployeeProfile(companyId, param(req, 'employeeId')));
 });
 
-// ─── 3. Employee Overview Summary ───────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/overview
+// GET /employees/:employeeId/overview
 export const getEmployeeOverview = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const overview = await DetailedMonitoringService.getEmployeeOverview(companyId, employeeId, {
-        dateRange: qs(req.query.dateRange) as any,
-        startDate: qs(req.query.startDate),
-        endDate: qs(req.query.endDate),
-    });
-
-    return sendSuccess(res, 'Employee overview metrics retrieved successfully', overview);
+    const { companyId } = actor(req);
+    return sendSuccess(res, 'Summary loaded.', await DetailedMonitoringService.getEmployeeOverview(companyId, param(req, 'employeeId'), range(req)));
 });
 
-// ─── 4. Attendance & Time Tracking History ──────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/attendance
-export const getEmployeeAttendance = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
+// GET /employees/:employeeId/analytics (same data as overview, 30-day default)
+export const getEmployeeAnalytics = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+    const { companyId } = actor(req);
+    return sendSuccess(res, 'Summary loaded.', await DetailedMonitoringService.getEmployeeAnalytics(companyId, param(req, 'employeeId'), range(req)));
+});
 
-    const attendanceHistory = await DetailedMonitoringService.getEmployeeAttendanceHistory(companyId, employeeId, {
-        startDate: qs(req.query.startDate),
-        endDate: qs(req.query.endDate),
+// GET /employees/:employeeId/attendance
+export const getEmployeeAttendance = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+    const { companyId } = actor(req);
+    const data = await DetailedMonitoringService.getEmployeeAttendanceHistory(companyId, param(req, 'employeeId'), {
+        ...range(req),
         month: qs(req.query.month),
         year: qs(req.query.year),
-        page: req.query.page ? Number(req.query.page) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        page: num(req.query.page),
+        limit: num(req.query.limit),
     });
-
-    return sendSuccess(res, 'Employee attendance history retrieved successfully', attendanceHistory);
+    return sendSuccess(res, 'Attendance loaded.', data);
 });
 
-// ─── 5. Assigned Projects ───────────────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/projects
+// GET /employees/:employeeId/projects
 export const getEmployeeProjects = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const projects = await DetailedMonitoringService.getEmployeeProjects(companyId, employeeId, {
-        status: qs(req.query.status) as any,
+    const { companyId } = actor(req);
+    const data = await DetailedMonitoringService.getEmployeeProjects(companyId, param(req, 'employeeId'), {
+        status: qs(req.query.status),
         search: qs(req.query.search),
-        page: req.query.page ? Number(req.query.page) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
     });
-
-    return sendSuccess(res, 'Employee assigned projects retrieved successfully', projects);
+    return sendSuccess(res, 'Projects loaded.', data);
 });
 
-// ─── 6. Assigned Tasks & History ────────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/tasks
+// GET /employees/:employeeId/tasks
 export const getEmployeeTasks = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const tasks = await DetailedMonitoringService.getEmployeeTasks(companyId, employeeId, {
-        status: qs(req.query.status),
-        priority: qs(req.query.priority),
-        projectId: qs(req.query.projectId),
-        sprintId: qs(req.query.sprintId),
-        isBlocked: req.query.isBlocked === 'true' ? true : req.query.isBlocked === 'false' ? false : undefined,
-        isOverdue: req.query.isOverdue === 'true' ? true : req.query.isOverdue === 'false' ? false : undefined,
-        startDate: qs(req.query.startDate),
-        endDate: qs(req.query.endDate),
-        search: qs(req.query.search),
-        sortBy: qs(req.query.sortBy),
-        sortOrder: qs(req.query.sortOrder) as any,
-        page: req.query.page ? Number(req.query.page) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+    const { companyId } = actor(req);
+    const q = req.query;
+    const data = await DetailedMonitoringService.getEmployeeTasks(companyId, param(req, 'employeeId'), {
+        group: qs(q.group),
+        status: qs(q.status),
+        priority: qs(q.priority),
+        projectId: qs(q.projectId),
+        isBlocked: bool(q.isBlocked),
+        isOverdue: bool(q.isOverdue),
+        startDate: qs(q.startDate),
+        endDate: qs(q.endDate),
+        search: qs(q.search),
+        sortBy: qs(q.sortBy),
+        sortOrder: qs(q.sortOrder) as 'asc' | 'desc' | undefined,
+        page: num(q.page),
+        limit: num(q.limit),
     });
-
-    return sendSuccess(res, 'Employee assigned tasks retrieved successfully', tasks);
+    return sendSuccess(res, 'Tasks loaded.', data);
 });
 
-// ─── 7. Meeting Participation History ───────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/meetings
+// GET /employees/:employeeId/meetings
 export const getEmployeeMeetings = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const meetings = await DetailedMonitoringService.getEmployeeMeetings(companyId, employeeId, {
-        status: qs(req.query.status),
-        from: qs(req.query.from),
-        to: qs(req.query.to),
-        search: qs(req.query.search),
-        page: req.query.page ? Number(req.query.page) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+    const { companyId } = actor(req);
+    const q = req.query;
+    const data = await DetailedMonitoringService.getEmployeeMeetings(companyId, param(req, 'employeeId'), {
+        filter: qs(q.filter),
+        status: qs(q.status),
+        from: qs(q.from),
+        to: qs(q.to),
+        search: qs(q.search),
+        page: num(q.page),
+        limit: num(q.limit),
     });
-
-    return sendSuccess(res, 'Employee meeting history retrieved successfully', meetings);
+    return sendSuccess(res, 'Meetings loaded.', data);
 });
 
-// ─── 8. Complete Activity Timeline ──────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/timeline
+// GET /employees/:employeeId/timeline
 export const getEmployeeTimeline = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const timeline = await DetailedMonitoringService.getEmployeeTimeline(companyId, employeeId, {
-        eventType: qs(req.query.eventType),
-        projectId: qs(req.query.projectId),
-        taskId: qs(req.query.taskId),
-        from: qs(req.query.from),
-        to: qs(req.query.to),
-        cursor: qs(req.query.cursor),
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+    const { companyId } = actor(req);
+    const q = req.query;
+    const data = await DetailedMonitoringService.getEmployeeTimeline(companyId, param(req, 'employeeId'), {
+        category: qs(q.category),
+        eventType: qs(q.eventType),
+        projectId: qs(q.projectId),
+        taskId: qs(q.taskId),
+        from: qs(q.from),
+        to: qs(q.to),
+        cursor: qs(q.cursor),
+        limit: num(q.limit),
     });
-
-    return sendSuccess(res, 'Employee timeline retrieved successfully', timeline);
+    return sendSuccess(res, 'Activity loaded.', data);
 });
 
-// ─── 9. Workload and Productivity Analytics ─────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/analytics
-export const getEmployeeAnalytics = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const analytics = await DetailedMonitoringService.getEmployeeAnalytics(companyId, employeeId, {
-        dateRange: qs(req.query.dateRange) as any,
-        startDate: qs(req.query.startDate),
-        endDate: qs(req.query.endDate),
-    });
-
-    return sendSuccess(res, 'Employee workload and productivity analytics retrieved successfully', analytics);
-});
-
-// ─── 10. Employee-Specific Alerts ───────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/alerts
+// GET /employees/:employeeId/alerts
 export const getEmployeeAlerts = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const alerts = await DetailedMonitoringService.getEmployeeAlerts(companyId, employeeId, {
+    const { companyId } = actor(req);
+    const data = await DetailedMonitoringService.getEmployeeAlerts(companyId, param(req, 'employeeId'), {
         status: qs(req.query.status),
         severity: qs(req.query.severity),
-        page: req.query.page ? Number(req.query.page) : undefined,
-        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        page: num(req.query.page),
+        limit: num(req.query.limit),
     });
-
-    return sendSuccess(res, 'Employee alerts retrieved successfully', alerts);
+    return sendSuccess(res, 'Alerts loaded.', data);
 });
 
-// ─── 11. Acknowledge Alert ──────────────────────────────────────────────────
-// PATCH /api/v1/company/detailed-monitoring/alerts/:alertId/acknowledge
+// PATCH /alerts/:alertId/acknowledge
 export const acknowledgeAlert = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId, userId } = getActor(req);
-    const alertId = (req.params as Record<string, string>)['alertId'] ?? '';
-    if (!alertId) {
-        throw AppError.unprocessable('alertId is required');
-    }
-
-    const note = (req.body as { note?: string })?.note;
-    const alert = await MonitoringAlertService.acknowledgeAlert(companyId, alertId, userId, note);
-    return sendSuccess(res, 'Alert acknowledged successfully', alert);
+    const { companyId, userId } = actor(req);
+    const { note } = (req.body as { note?: string }) || {};
+    const alert = await DetailedMonitoringService.updateAlert(companyId, param(req, 'alertId'), userId, 'acknowledge', note);
+    return sendSuccess(res, 'Alert marked as seen.', alert);
 });
 
-// ─── 12. Resolve Alert ──────────────────────────────────────────────────────
-// PATCH /api/v1/company/detailed-monitoring/alerts/:alertId/resolve
+// PATCH /alerts/:alertId/resolve
 export const resolveAlert = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId, userId } = getActor(req);
-    const alertId = (req.params as Record<string, string>)['alertId'] ?? '';
-    if (!alertId) {
-        throw AppError.unprocessable('alertId is required');
-    }
-
+    const { companyId, userId } = actor(req);
     const { note, resolutionReason } = (req.body as { note?: string; resolutionReason?: string }) || {};
-    const alert = await MonitoringAlertService.resolveAlert(companyId, alertId, userId, note, resolutionReason);
-    return sendSuccess(res, 'Alert resolved successfully', alert);
+    const alert = await DetailedMonitoringService.updateAlert(companyId, param(req, 'alertId'), userId, 'resolve', note, resolutionReason);
+    return sendSuccess(res, 'Alert resolved.', alert);
 });
 
-// ─── 13. Historical Report Export ───────────────────────────────────────────
-// GET /api/v1/company/detailed-monitoring/employees/:employeeId/export
+// GET /employees/:employeeId/export
 export const exportEmployeeReport = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-    const { companyId } = getActor(req);
-    const employeeId = (req.params as Record<string, string>)['employeeId'] ?? '';
-    if (!employeeId) {
-        throw AppError.unprocessable('employeeId is required');
-    }
-
-    const reportType = (qs(req.query.type) as any) || 'WORKLOAD_SUMMARY';
-    const report = await DetailedMonitoringService.exportEmployeeReport(companyId, employeeId, {
-        type: reportType,
-        format: (qs(req.query.format) as any) || 'csv',
-        startDate: qs(req.query.startDate),
-        endDate: qs(req.query.endDate),
+    const { companyId } = actor(req);
+    const report = await DetailedMonitoringService.exportEmployeeReport(companyId, param(req, 'employeeId'), {
+        type: (qs(req.query.type) as DetailedReportType | 'WORKLOAD_SUMMARY') || 'SUMMARY',
+        format: (qs(req.query.format) as 'csv' | 'json') || 'csv',
+        ...range(req),
     });
-
     res.setHeader('Content-Type', report.contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${report.filename}"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(report.content);
 });

@@ -55,8 +55,17 @@ export interface IMessage {
     deliveredAt?: Date | null;
     readAt?: Date | null;
     deletedAt?: Date | null;
+    replyTo?: Types.ObjectId | null;
+    forwarded?: boolean;
+    reactions?: IMessageReaction[];
     createdAt?: Date;
     updatedAt?: Date;
+}
+
+export interface IMessageReaction {
+    userId: Types.ObjectId;
+    emoji: string;
+    createdAt?: Date;
 }
 
 export interface IMessageDocument extends IMessage, Document {}

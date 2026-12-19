@@ -55,13 +55,13 @@ export class AttendanceAdjustmentService {
                 employeeId: employeeObjId,
                 date: dto.date,
                 status: AttendanceStatus.ABSENT,
-                shiftId: shiftResolution.shift?._id || null,
+                shiftId: shiftResolution.shiftId || null,
                 scheduled: {
                     startTime: shiftResolution.scheduledStartTime || null,
                     endTime: shiftResolution.scheduledEndTime || null,
-                    workingMinutes: (shiftResolution.shift?.workingHours || 8) * 60,
-                    shiftName: shiftResolution.shift?.name || 'General Shift',
-                    shiftCode: shiftResolution.shift?.code || 'GEN',
+                    workingMinutes: shiftResolution.scheduledWorkingMinutes || 480,
+                    shiftName: shiftResolution.shiftName || 'General Shift',
+                    shiftCode: shiftResolution.shiftCode || 'GEN',
                     gracePeriodMinutes: shiftResolution.gracePeriodMinutes || 0,
                     earlyCheckoutGraceMinutes: shiftResolution.earlyCheckoutGraceMinutes || 0,
                 },
@@ -276,7 +276,8 @@ export class AttendanceAdjustmentService {
             const checkoutEval = AttendanceCalculationService.calculateEarlyLeaveAndOvertime(
                 newLastCheckOut,
                 shiftResolution.scheduledEndTime,
-                shiftResolution.earlyCheckoutGraceMinutes
+                shiftResolution.earlyCheckoutGraceMinutes,
+                shiftResolution.overtimeThresholdMinutes
             );
             earlyLeaveMinutes = checkoutEval.earlyLeaveMinutes;
             overtimeMinutes = checkoutEval.overtimeMinutes;

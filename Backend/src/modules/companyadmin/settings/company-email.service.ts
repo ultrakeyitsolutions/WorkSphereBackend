@@ -13,10 +13,38 @@ import { CompanyEmailEntitlementService } from './company-email-entitlement.serv
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import {
+    SENDER_CACHE_TTL_MS,
+    senderCache,
+    transportCache,
+    lastDeliveryErrors,
+    invalidateCompanySenderCache,
+} from './company-email-sender-cache';
+import {
     UpdateCompanyEmailDto,
     SanitizedCompanyEmailSettings,
     EmailMode,
 } from './company-email.types';
+
+/** Turn raw nodemailer / SMTP errors into a sentence an admin can act on. */
+export const describeSmtpError = (err: any): string => {
+    const code = String(err?.code || '');
+    const response = String(err?.response || err?.message || '');
+    const status = Number(err?.responseCode) || Number((response.match(/^\d{3}/) || [])[0]) || 0;
+
+    if (code === 'EAUTH' || status === 535 || /auth|credentials|username and password/i.test(response)) {
+        return 'the mail server rejected the username or password (for Gmail, use a 16-character App Password and make the username the same as the send-from email)';
+    }
+    if (/outbound sending is disabled|sending.*disabled/i.test(response)) {
+        return 'this mail account is blocked from sending emails by its provider';
+    }
+    if (code === 'ETIMEDOUT' || code === 'ECONNECTION' || code === 'ESOCKET' || code === 'ECONNREFUSED' || code === 'ENOTFOUND') {
+        return 'could not connect to the mail server (check the server address, port and SSL setting)';
+    }
+    if (status === 550 || status === 553 || /not allowed|not owned|sender.*rejected/i.test(response)) {
+        return 'the mail server does not allow sending from this address (the send-from email must belong to the SMTP account)';
+    }
+    return response ? response.replace(/\s+/g, ' ').slice(0, 200) : 'unknown mail server error';
+};
 
 export interface ResolvedSender {
     transporter: Transporter;
@@ -27,7 +55,51 @@ export interface ResolvedSender {
     mode: EmailMode | 'PLATFORM_AUTHORIZED_SENDER';
 }
 
+
+/**
+ * Port 465 is implicit TLS and 587/25 use STARTTLS. A stored `secure` flag that contradicts
+ * the port is the most common SMTP misconfiguration, so the port wins for those two cases.
+ */
+export const resolveSmtpSecure = (port: number, secure?: boolean | null) => {
+    if (Number(port) === 465) return true;
+    if (Number(port) === 587 || Number(port) === 25) return false;
+    return Boolean(secure);
+};
+
+export const buildCompanySmtpTransport = (smtp: { host: string; port: number; secure?: boolean | null; username: string }, password: string) =>
+    nodemailer.createTransport({
+        host: smtp.host,
+        port: Number(smtp.port),
+        secure: resolveSmtpSecure(smtp.port, smtp.secure),
+        auth: { user: smtp.username, pass: password },
+        pool: true,
+        maxConnections: 3,
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
+        tls: { rejectUnauthorized: process.env.MAIL_ALLOW_SELF_SIGNED !== 'true' },
+    } as any);
+
 export class CompanyEmailService {
+    /** Drops cached sender / transport for a company so new settings apply immediately. */
+    static invalidateSenderCache(companyId?: string | null): void {
+        invalidateCompanySenderCache(companyId);
+    }
+
+    /** Records a failed company delivery and forces sender re-resolution on the next email. */
+    static recordDeliveryFailure(companyId: string | null | undefined, err: any): void {
+        if (!companyId) return;
+        lastDeliveryErrors.set(String(companyId), {
+            at: new Date(),
+            message: String(err?.message || 'Unknown delivery error').slice(0, 300),
+            code: err?.code || (err?.responseCode ? String(err.responseCode) : null),
+        });
+        senderCache.delete(String(companyId));
+    }
+
+    static getLastDeliveryError(companyId: string) {
+        return lastDeliveryErrors.get(String(companyId)) || null;
+    }
 
     /**
      * Resolves the authoritative mail sender and transporter for a given company.
@@ -39,6 +111,15 @@ export class CompanyEmailService {
      * 3. Otherwise: safely falls back to the global platform sender.
      */
     static async resolveSender(companyId?: string): Promise<ResolvedSender> {
+        if (!companyId || !Types.ObjectId.isValid(companyId)) return this.resolveSenderUncached(companyId);
+        const cached = senderCache.get(String(companyId));
+        if (cached && cached.expiresAt > Date.now()) return cached.sender as ResolvedSender;
+        const sender = await this.resolveSenderUncached(companyId);
+        senderCache.set(String(companyId), { sender, expiresAt: Date.now() + SENDER_CACHE_TTL_MS });
+        return sender;
+    }
+
+    private static async resolveSenderUncached(companyId?: string): Promise<ResolvedSender> {
         const fallbackPlatform: ResolvedSender = {
             transporter: getMailTransporter(),
             from: mailDefaults.from,
@@ -83,22 +164,17 @@ export class CompanyEmailService {
             // 3. Custom SMTP Transporter
             if (emailConfig.smtp?.host && emailConfig.smtp?.passwordEncrypted) {
                 try {
-                    const decryptedPassword = decrypt(emailConfig.smtp.passwordEncrypted);
-                    const customTransporter = nodemailer.createTransport({
-                        host: emailConfig.smtp.host,
-                        port: emailConfig.smtp.port,
-                        secure: Boolean(emailConfig.smtp.secure),
-                        auth: {
-                            user: emailConfig.smtp.username,
-                            pass: decryptedPassword,
-                        },
-                        connectionTimeout: 10000,
-                        greetingTimeout: 10000,
-                        socketTimeout: 15000,
-                        tls: {
-                            rejectUnauthorized: env.NODE_ENV === 'production',
-                        },
-                    });
+                    const smtp = emailConfig.smtp;
+                    const cacheKey = [smtp.host, smtp.port, smtp.secure, smtp.username, smtp.passwordEncrypted].join('|');
+                    let customTransporter: Transporter;
+                    const existing = transportCache.get(companyId);
+                    if (existing && existing.key === cacheKey) {
+                        customTransporter = existing.transporter;
+                    } else {
+                        existing?.transporter.close?.();
+                        customTransporter = buildCompanySmtpTransport(smtp, decrypt(smtp.passwordEncrypted as string));
+                        transportCache.set(companyId, { key: cacheKey, transporter: customTransporter });
+                    }
 
                     return {
                         transporter: customTransporter,
@@ -114,10 +190,14 @@ export class CompanyEmailService {
                 }
             }
 
-            // 4. Platform Transporter with Verified Sender or Provider-Safe Sender
-            // Unless explicitly disallowed with MAIL_ALLOW_CUSTOM_FROM=false:
-            const disallowCustomFrom = process.env.MAIL_ALLOW_CUSTOM_FROM === 'false';
-            if (!disallowCustomFrom) {
+            // 4. No company SMTP: send through the platform mailer.
+            // Putting the company's own address in From would fail the company domain's
+            // SPF/DMARC (e.g. Microsoft 365 / Google reject it as spoofing), so by default we
+            // send as "<Company> via WorkSphere" <platform address> with Reply-To = company.
+            // Set MAIL_ALLOW_CUSTOM_FROM=true only when the platform mailer is authorised to
+            // send for company domains (e.g. SES/SendGrid with each domain verified).
+            const allowCustomFrom = process.env.MAIL_ALLOW_CUSTOM_FROM === 'true';
+            if (allowCustomFrom) {
                 return {
                     transporter: getMailTransporter(),
                     from: `"${senderName}" <${senderEmail}>`,
@@ -196,11 +276,12 @@ export class CompanyEmailService {
                     replyTo: resolvedSender.replyTo,
                     description:
                         resolvedSender.mode === 'COMPANY'
-                            ? 'Sending from verified custom company email address.'
+                            ? 'All company emails (invitations, notifications, leave updates, account and security emails) are sent from your verified company address.'
                             : resolvedSender.mode === 'PLATFORM_AUTHORIZED_SENDER'
-                              ? 'Sending from platform address with company Reply-To header.'
-                              : 'Sending from default WorkSphere platform email configuration.',
+                              ? 'All company emails are sent from the platform address with your company name and Reply-To.'
+                              : 'All company emails are sent from the default WorkSphere platform email configuration.',
                 },
+                lastDeliveryError: this.getLastDeliveryError(companyId),
             },
         };
     }
@@ -300,6 +381,7 @@ export class CompanyEmailService {
         await existingSettings.save();
 
         CompanyEmailEntitlementService.invalidateCache(companyId);
+        this.invalidateSenderCache(companyId);
 
         // 5. Record Audit Log (Omit secrets!)
         try {
@@ -368,10 +450,10 @@ export class CompanyEmailService {
         settings.email.verificationAttempts = 0;
         await settings.save();
 
-        console.log(`[CompanyEmailService] Verification code for ${senderEmail}: ${rawCode} (Expires: ${expiresAt.toISOString()})`);
+        if (process.env.NODE_ENV !== 'production') {
+            console.log(`[CompanyEmailService] Verification code for ${senderEmail}: ${rawCode} (Expires: ${expiresAt.toISOString()})`);
+        }
 
-        // Send code via global platform transporter
-        const transporter = getMailTransporter();
         const html = `
 <!DOCTYPE html>
 <html>
@@ -388,13 +470,53 @@ export class CompanyEmailService {
 </body>
 </html>`;
 
-        await transporter.sendMail({
-            from: mailDefaults.from,
+        const message = {
             to: senderEmail,
             subject: `WorkSphere: Verify your company email address (${companyName})`,
             html,
             text: `Your WorkSphere email verification code is: ${rawCode}. This code expires in 15 minutes.`,
-        });
+        };
+
+        // 1st: the company's own SMTP (also proves the saved credentials work).
+        // 2nd: the platform mailer. Only fail when neither can deliver.
+        const failures: string[] = [];
+        let delivered = false;
+
+        const smtp = settings.email.smtp;
+        if (smtp?.host && smtp?.username && smtp?.passwordEncrypted) {
+            let companyTransport: Transporter | null = null;
+            try {
+                companyTransport = buildCompanySmtpTransport(smtp, decrypt(smtp.passwordEncrypted as string));
+                await companyTransport.sendMail({
+                    ...message,
+                    from: `"${settings.email.senderName?.trim() || companyName}" <${senderEmail}>`,
+                });
+                delivered = true;
+            } catch (err: any) {
+                console.warn(`[CompanyEmailService] Company SMTP (${smtp.host}) failed for verification:`, err?.message);
+                failures.push(`Your mail server (${smtp.host}): ${describeSmtpError(err)}.`);
+            } finally {
+                companyTransport?.close?.();
+            }
+        }
+
+        if (!delivered) {
+            try {
+                await getMailTransporter().sendMail({ ...message, from: mailDefaults.from });
+                delivered = true;
+            } catch (err: any) {
+                console.warn('[CompanyEmailService] Platform mailer failed for verification:', err?.message);
+                failures.push(`WorkSphere default mailer: ${describeSmtpError(err)}.`);
+            }
+        }
+
+        if (!delivered) {
+            // Don't leave a code nobody received.
+            settings.email.verificationCodeHash = null as any;
+            settings.email.verificationCodeExpiresAt = null as any;
+            await settings.save();
+            throw AppError.unprocessable(`Could not send the verification code to ${senderEmail}. ${failures.join(' ')}`);
+        }
 
         return {
             message: `Verification code sent to ${senderEmail}. It will expire in 15 minutes.`,
@@ -467,6 +589,7 @@ export class CompanyEmailService {
         await settings.save();
 
         CompanyEmailEntitlementService.invalidateCache(companyId);
+        this.invalidateSenderCache(companyId);
 
         // Audit Log
         try {
@@ -584,6 +707,7 @@ export class CompanyEmailService {
         }
 
         CompanyEmailEntitlementService.invalidateCache(companyId);
+        this.invalidateSenderCache(companyId);
 
         try {
             const company = await Company.findById(companyObjId).lean();

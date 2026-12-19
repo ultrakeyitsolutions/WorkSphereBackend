@@ -1,81 +1,92 @@
-import { AttendanceMetricsDto, ProductivityScoreDto, TaskMetricsDto, TimeTrackingMetricsDto } from '../performance.types';
+import {
+    AttendanceMetricsDto,
+    ProductivityRating,
+    ProductivityScoreDto,
+    TaskMetricsDto,
+    TimeTrackingMetricsDto,
+} from '../performance.types';
+
+/** Base weights. Components without data are dropped and the rest re-normalised to sum to 1. */
+export const PRODUCTIVITY_WEIGHTS = {
+    production: 0.4,
+    task: 0.3,
+    attendance: 0.15,
+    focus: 0.15,
+} as const;
+
+const clampPct = (ratio: number) => Math.min(100, Math.max(0, Math.round(ratio * 100)));
+
+export const ratingFor = (score: number | null): ProductivityRating => {
+    if (score === null) return 'NO_DATA';
+    if (score >= 85) return 'EXCELLENT';
+    if (score >= 70) return 'GOOD';
+    if (score >= 50) return 'AVERAGE';
+    return 'NEEDS_IMPROVEMENT';
+};
 
 export class ProductivityService {
     /**
-     * Pure deterministic function that calculates a normalized productivity score (0-100).
-     * 
-     * Formula Weights:
-     *  - Production Ratio (Work vs Total Tracked): 40%
-     *  - Task Completion Rate: 30%
-     *  - Attendance Consistency: 15%
-     *  - Focus / Low-Idle Factor: 15%
+     * Single source of truth for the productivity score (pure, deterministic).
+     *
+     * Components (each 0-100, or null when there is no data for the period):
+     *  - production (40%) = tracked WORK minutes ÷ attendance worked minutes, capped at 100.
+     *                       null when the user has no attendance time (nothing to compare against).
+     *  - task       (30%) = tasks completed in period ÷ tasks in scope.   null when no tasks in scope.
+     *  - attendance (15%) = days checked in ÷ expected working days, capped at 100.
+     *                       null when there were no expected working days.
+     *  - focus      (15%) = WORK ÷ (WORK + BREAK + HOLD) tracked time.    null when nothing tracked.
+     *
+     * score = Σ(component × weight) over non-null components, with weights re-normalised to sum to 1,
+     * rounded to the nearest integer. null (rating NO_DATA) when every component is null.
+     * Missing data is never treated as 0 or 100.
      */
     public static calculateScore(
         attendance: AttendanceMetricsDto,
         tracking: TimeTrackingMetricsDto,
         tasks: TaskMetricsDto
     ): ProductivityScoreDto {
-        // 1. Production Score (40% Weight)
-        // Ratio of active productive work vs total tracked duration
-        let productionRatio = 0;
-        if (tracking.totalTrackedMinutes > 0) {
-            productionRatio = tracking.workMinutes / tracking.totalTrackedMinutes;
-        } else if (attendance.totalCheckedInMinutes > 0) {
-            // Fallback if no task tracking: compare work minutes if tracked vs checked-in
-            productionRatio = Math.min(1, tracking.workMinutes / (attendance.totalCheckedInMinutes || 1));
-        }
-        const productionScore = Math.min(100, Math.max(0, Math.round(productionRatio * 100)));
+        const productionScore =
+            attendance.totalCheckedInMinutes > 0
+                ? clampPct(tracking.workMinutes / attendance.totalCheckedInMinutes)
+                : null;
 
-        // 2. Task Completion Score (30% Weight)
-        const taskScore = Math.min(100, Math.max(0, Math.round(tasks.completionRatePercentage || 0)));
+        const taskScore = tasks.completionRatePercentage;
 
-        // 3. Attendance Consistency Score (15% Weight)
-        let attendanceRatio = 0;
-        if (attendance.totalDaysInRange > 0) {
-            attendanceRatio = attendance.checkedInDays / attendance.totalDaysInRange;
-        }
-        const attendanceScore = Math.min(100, Math.max(0, Math.round(attendanceRatio * 100)));
+        const attendanceScore = attendance.attendanceRatePercentage;
 
-        // 4. Focus / Low-Idle Score (15% Weight)
-        // Penalizes excessive break and hold times relative to total tracked time
-        let focusRatio = 1.0;
-        if (tracking.totalTrackedMinutes > 0) {
-            const nonWorkMinutes = tracking.breakMinutes + tracking.holdMinutes;
-            const nonWorkRatio = nonWorkMinutes / tracking.totalTrackedMinutes;
-            focusRatio = Math.max(0, 1 - nonWorkRatio);
-        }
-        const focusScore = Math.min(100, Math.max(0, Math.round(focusRatio * 100)));
+        const focusScore =
+            tracking.totalTrackedMinutes > 0
+                ? clampPct(tracking.workMinutes / tracking.totalTrackedMinutes)
+                : null;
 
-        // Weighted Composite Sum
-        const totalScoreRaw =
-            productionScore * 0.40 +
-            taskScore * 0.30 +
-            attendanceScore * 0.15 +
-            focusScore * 0.15;
+        const parts: Array<[keyof typeof PRODUCTIVITY_WEIGHTS, number | null]> = [
+            ['production', productionScore],
+            ['task', taskScore],
+            ['attendance', attendanceScore],
+            ['focus', focusScore],
+        ];
 
-        const score = Math.min(100, Math.max(0, Math.round(totalScoreRaw)));
+        const weightWithData = parts.reduce((s, [k, v]) => (v === null ? s : s + PRODUCTIVITY_WEIGHTS[k]), 0);
 
-        // Rating Classification
-        let rating: 'EXCELLENT' | 'GOOD' | 'AVERAGE' | 'NEEDS_IMPROVEMENT' = 'AVERAGE';
-        if (score >= 85) {
-            rating = 'EXCELLENT';
-        } else if (score >= 70) {
-            rating = 'GOOD';
-        } else if (score >= 50) {
-            rating = 'AVERAGE';
-        } else {
-            rating = 'NEEDS_IMPROVEMENT';
+        const appliedWeights = { production: 0, task: 0, attendance: 0, focus: 0 };
+        let score: number | null = null;
+
+        if (weightWithData > 0) {
+            let raw = 0;
+            for (const [k, v] of parts) {
+                if (v === null) continue;
+                const w = PRODUCTIVITY_WEIGHTS[k] / weightWithData;
+                appliedWeights[k] = Math.round(w * 10_000) / 10_000;
+                raw += v * w;
+            }
+            score = Math.min(100, Math.max(0, Math.round(raw)));
         }
 
         return {
             score,
-            rating,
-            breakdown: {
-                productionScore,
-                taskScore,
-                attendanceScore,
-                focusScore,
-            },
+            rating: ratingFor(score),
+            breakdown: { productionScore, taskScore, attendanceScore, focusScore },
+            appliedWeights,
         };
     }
 }

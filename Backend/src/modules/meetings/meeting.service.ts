@@ -1,3 +1,6 @@
+import { buildSearchRegex } from '../../utils/regex';
+import { LiveSignal } from '../companyadmin/live-monitoring/services/live-signal.service';
+import { MonitoringEventType } from '../companyadmin/live-monitoring/live-monitoring.types';
 import crypto from 'crypto';
 import { CalendarOAuthService } from '../calendar/calendar-oauth.service';
 import CalendarEvent from '../calendar/calendar-event.model';
@@ -14,6 +17,7 @@ import {
     MeetingType,
 } from './meeting.types';
 import { Types } from 'mongoose';
+import { Company } from '../super-admin/companies/company.model';
 import { Meeting } from './models/meeting.model';
 import { MeetingParticipant } from './models/meeting-participant.model';
 import { MeetingScheduleHistory } from './models/meeting-schedule-history.model';
@@ -692,6 +696,13 @@ export class MeetingService {
             isParticipant.joinedAt = new Date();
             await isParticipant.save();
         }
+        LiveSignal.activity({
+            companyId,
+            employeeId: userId,
+            eventType: MonitoringEventType.MEETING_PARTICIPANT_JOINED,
+            projectId: meeting.projectId ? String(meeting.projectId) : null,
+            summary: (n) => `${n} joined "${meeting.title}"`,
+        });
 
         // Audit Log
         await AuditLogService.log({
@@ -842,8 +853,8 @@ export class MeetingService {
         }
         if (query.search) {
             filter.$or = [
-                { title: { $regex: query.search, $options: 'i' } },
-                { agenda: { $regex: query.search, $options: 'i' } },
+                { title: buildSearchRegex(query.search) },
+                { agenda: buildSearchRegex(query.search) },
             ];
         }
 
@@ -904,8 +915,8 @@ export class MeetingService {
         }
         if (query.search) {
             filter.$or = [
-                { title: { $regex: query.search, $options: 'i' } },
-                { agenda: { $regex: query.search, $options: 'i' } },
+                { title: buildSearchRegex(query.search) },
+                { agenda: buildSearchRegex(query.search) },
             ];
         }
 
@@ -952,8 +963,8 @@ export class MeetingService {
         }
         if (query.search) {
             filter.$or = [
-                { title: { $regex: query.search, $options: 'i' } },
-                { agenda: { $regex: query.search, $options: 'i' } },
+                { title: buildSearchRegex(query.search) },
+                { agenda: buildSearchRegex(query.search) },
             ];
         }
 
@@ -1102,6 +1113,10 @@ export class MeetingService {
         const cId = new Types.ObjectId(companyId);
         const uId = new Types.ObjectId(userId);
 
+        // The company's own timezone (Settings → Profile); India is only the fallback.
+        const companyDoc = await Company.findById(cId).select('timezone').lean();
+        const companyTimezone = (companyDoc as any)?.timezone || 'Asia/Kolkata';
+
         // 1. Check feature entitlement
         const featureKey = dto.provider === 'google_meet' ? 'GOOGLE_MEET' : 'MS_TEAMS';
         const hasFeature = await EntitlementService.hasFeature(companyId, featureKey);
@@ -1242,7 +1257,7 @@ export class MeetingService {
                 description: dto.description || `Instant meeting generated via WorkSphere Meetings Hub${projectName ? ` for project ${projectName}` : ''}`,
                 startTime: startAt,
                 endTime: endAt,
-                timeZone: 'Asia/Kolkata',
+                timeZone: companyTimezone,
                 participantEmails,
             }
         );
@@ -1270,7 +1285,7 @@ export class MeetingService {
             scheduledStartAt: startAt,
             scheduledEndAt: endAt,
             durationMinutes,
-            timezone: 'Asia/Kolkata',
+            timezone: companyTimezone,
             status: MeetingStatus.IN_PROGRESS,
             currentVersion: 1,
         });
@@ -1298,7 +1313,7 @@ export class MeetingService {
                 startTime: startAt,
                 endTime: endAt,
                 allDay: false,
-                timeZone: 'Asia/Kolkata',
+                timeZone: companyTimezone,
                 organizer: {
                     userId: uId,
                     name: organizerName,
@@ -1551,8 +1566,8 @@ export class MeetingService {
             filter.$and = filter.$and || [];
             filter.$and.push({
                 $or: [
-                    { title: { $regex: query.search, $options: 'i' } },
-                    { agenda: { $regex: query.search, $options: 'i' } },
+                    { title: buildSearchRegex(query.search) },
+                    { agenda: buildSearchRegex(query.search) },
                 ],
             });
         }

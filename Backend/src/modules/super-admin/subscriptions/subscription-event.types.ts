@@ -13,6 +13,14 @@ export enum SubscriptionEventType {
     PAYMENT_SUCCEEDED = 'PAYMENT_SUCCEEDED',
     PAYMENT_FAILED = 'PAYMENT_FAILED',
     COMPLIMENTARY_PLAN_GRANTED = 'COMPLIMENTARY_PLAN_GRANTED',
+    SUBSCRIPTION_EXPIRED = 'SUBSCRIPTION_EXPIRED',
+    /** A scheduled (future) plan change was withdrawn before it took effect. */
+    SCHEDULED_CHANGE_CANCELLED = 'SCHEDULED_CHANGE_CANCELLED',
+    /** The company asked to change plan (e.g. downgrade now) and gave a reason; awaits super admin review. */
+    PLAN_CHANGE_REQUESTED = 'PLAN_CHANGE_REQUESTED',
+    PLAN_CHANGE_REQUEST_APPROVED = 'PLAN_CHANGE_REQUEST_APPROVED',
+    PLAN_CHANGE_REQUEST_REJECTED = 'PLAN_CHANGE_REQUEST_REJECTED',
+    PLAN_CHANGE_REQUEST_WITHDRAWN = 'PLAN_CHANGE_REQUEST_WITHDRAWN',
 }
 
 export interface ISubscriptionEvent {

@@ -46,6 +46,6 @@ export const deleteClient = catchAsync(async (req: AuthenticatedRequest, res: Re
     const companyId = req.user?.companyId as string;
     const { memberId } = req.params;
 
-    const result = await MemberService.deleteMember(companyId, memberId as string);
+    const result = await MemberService.deleteMember(companyId, memberId as string, req.user?.userId as string, req.body?.reason, req.user?.role);
     return sendSuccess(res, 'Client deleted', result);
 });

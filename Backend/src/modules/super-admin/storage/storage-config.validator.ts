@@ -1,4 +1,19 @@
 import { z } from 'zod';
+import { MIN_FILE_LIMIT_MB, serverMaxUploadMB } from '../../../utils/file-size';
+
+/**
+ * A per-file upload limit in MB: from 1 KB (1/1024 MB) up to whatever Super
+ * Admin chooses, bounded only by what this server can accept in one upload
+ * (UPLOAD_SERVER_MAX_MB, default 1024 MB).
+ */
+const fileLimitMB = () =>
+    z
+        .number()
+        .min(MIN_FILE_LIMIT_MB, 'Upload limits must be at least 1 KB (0.0009765625 MB).')
+        .refine((v) => v <= serverMaxUploadMB(), {
+            message: `Upload limits can be at most the server maximum (UPLOAD_SERVER_MAX_MB, currently ${serverMaxUploadMB()} MB).`,
+        })
+        .optional();
 
 export const updateStorageConfigSchema = z.object({
     body: z.object({
@@ -28,11 +43,12 @@ export const updateStorageConfigSchema = z.object({
             publicDeliveryUrl: z.string().trim().optional(),
             endpoint: z.string().trim().optional(),
         }).passthrough().optional(),
+        // Values are in MB: 1 KB minimum, no fixed maximum per category.
         limits: z.object({
-            imageMaxSizeMB: z.number().positive().max(100).optional(),
-            documentMaxSizeMB: z.number().positive().max(200).optional(),
-            audioMaxSizeMB: z.number().positive().max(100).optional(),
-            videoMaxSizeMB: z.number().positive().max(1000).optional(),
+            imageMaxSizeMB: fileLimitMB(),
+            documentMaxSizeMB: fileLimitMB(),
+            audioMaxSizeMB: fileLimitMB(),
+            videoMaxSizeMB: fileLimitMB(),
         }).optional(),
         allowedTypes: z.object({
             image: z.array(z.string().toLowerCase().trim()).optional(),

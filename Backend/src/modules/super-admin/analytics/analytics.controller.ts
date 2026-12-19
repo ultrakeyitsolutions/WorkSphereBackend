@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { SuperAdminAnalyticsService } from './analytics.service';
+import { RevenueAnalyticsService } from './revenue.service';
 import { parseDateRange } from '../shared/date-range.util';
 import { sendSuccess, sendError } from '../../../utils/response';
 
@@ -48,6 +49,17 @@ export class SuperAdminAnalyticsController {
             return sendSuccess(res, 'Platform usage analytics retrieved successfully', data);
         } catch (error: any) {
             return sendError(res, error.message || 'Failed to get platform usage analytics', 500);
+        }
+    }
+
+    /** GET /api/superadmin/analytics/revenue?months=12 */
+    public static async getRevenue(req: Request, res: Response): Promise<Response> {
+        try {
+            const months = Number(req.query.months) || 12;
+            const data = await RevenueAnalyticsService.getRevenue(months);
+            return sendSuccess(res, 'Revenue analytics', data);
+        } catch (error: any) {
+            return sendError(res, error.message || 'Failed to get revenue analytics', 500);
         }
     }
 }

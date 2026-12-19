@@ -57,4 +57,15 @@ export class SuperAdminSecurityController {
             return sendError(res, error.message || 'Failed to list security events', 500);
         }
     }
+
+    /** DELETE /api/superadmin/security/sessions/:sessionId */
+    public static async revokeSession(req: Request, res: Response): Promise<Response> {
+        try {
+            const result = await SuperAdminSecurityService.revokeSession(String(req.params.sessionId), (req as any).user?.userId || '');
+            return res.status(200).json({ success: true, message: 'Session revoked', data: result });
+        } catch (error: any) {
+            const status = typeof error?.statusCode === 'number' ? error.statusCode : 500;
+            return res.status(status).json({ success: false, message: error.message || 'Failed to revoke session' });
+        }
+    }
 }

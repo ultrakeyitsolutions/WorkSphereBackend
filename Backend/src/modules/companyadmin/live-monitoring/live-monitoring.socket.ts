@@ -5,6 +5,49 @@ import { RealtimeEventService } from './services/realtime-event.service';
 import { EmployeePresenceService } from './services/employee-presence.service';
 import { MonitoringActivityModel } from './models/monitoring-activity.model';
 import { FeatureAccessService } from '../settings/feature-access.service';
+import { ModuleAccessService } from '../module-access/module-access.service';
+
+const ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'COMPANY_MANAGER', 'HR_ADMIN', 'ADMIN', 'Admin', 'MANAGER'];
+
+/**
+ * Same rule as the REST routes: admins always; other members when their module access
+ * includes Live or Detailed Monitoring. Cached per socket for a minute.
+ */
+async function canWatch(socket: Socket, companyId: string, userId: string, role: string): Promise<boolean> {
+    if (ADMIN_ROLES.includes(role)) return true;
+    const cached = socket.data.monitoringAccess as { ok: boolean; at: number } | undefined;
+    if (cached && Date.now() - cached.at < 60_000) return cached.ok;
+    let ok = false;
+    try {
+        const access = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
+        const mods = (access?.effectiveModules || {}) as Record<string, boolean>;
+        ok = !!(mods['live-monitoring'] || mods['detailed-monitoring']);
+    } catch {
+        ok = false;
+    }
+    socket.data.monitoringAccess = { ok, at: Date.now() };
+    return ok;
+}
+
+import { AuditLogService } from '../../audit-logs/audit-log.service';
+import { AuditAction } from '../../audit-logs/audit-log.types';
+
+/** Super Admin viewing another company's live data is allowed but always audited (deduped per minute). */
+const recentAudit = new Map<string, number>();
+function auditSuperAdminMonitoring(actorId: string, companyId: string) {
+    const key = `${actorId}:${companyId}`;
+    const now = Date.now();
+    if ((recentAudit.get(key) || 0) > now - 60_000) return;
+    recentAudit.set(key, now);
+    AuditLogService.log({
+        action: AuditAction.SUPERADMIN_CROSS_TENANT_ACCESS,
+        actorId,
+        companyId,
+        success: true,
+        description: 'Super Admin opened live monitoring for a company',
+        metadata: { channel: 'socket', feature: 'live-monitoring' },
+    }).catch(() => {});
+}
 
 export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void {
     const user = socket.data.user;
@@ -25,9 +68,12 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
     // ─── Event: monitoring:subscribe ──────────────────────────────────────────
     socket.on(MONITORING_SOCKET_EVENTS.SUBSCRIBE, async (payload: { companyId?: string; scope?: string }) => {
         try {
-            // Authorization guard: Only COMPANY_ADMIN, MANAGER, or SUPER_ADMIN may subscribe
-            const allowedRoles = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'COMPANY_MANAGER', 'HR_ADMIN', 'ADMIN', 'MANAGER'];
-            if (!allowedRoles.includes(role)) {
+            // Authorization: admins, or members whose module access includes monitoring
+            if (!companyId && role !== 'SUPER_ADMIN') {
+                socket.emit(MONITORING_SOCKET_EVENTS.ERROR, { code: 'INVALID_TENANT', message: 'No company on this session.' });
+                return;
+            }
+            if (!(await canWatch(socket, String(companyId), userId, role))) {
                 socket.emit(MONITORING_SOCKET_EVENTS.ERROR, {
                     code: 'FORBIDDEN',
                     message: 'You do not have permission to subscribe to live monitoring feeds.',
@@ -37,6 +83,7 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
 
             // Derive tenant strictly from server-authenticated context unless SUPER_ADMIN specifies companyId
             const targetCompanyId = role === 'SUPER_ADMIN' && payload?.companyId ? payload.companyId : companyId;
+            if (role === 'SUPER_ADMIN' && payload?.companyId) auditSuperAdminMonitoring(userId, String(payload.companyId));
 
             if (!targetCompanyId) {
                 socket.emit(MONITORING_SOCKET_EVENTS.ERROR, {
@@ -61,7 +108,8 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
 
             // Fetch initial snapshot and watermark
             const [overview, watermark] = await Promise.all([
-                LiveMonitoringService.getDashboardOverview(targetCompanyId, true),
+                // Served from the short-lived cache: many admins (re)connecting must not each rebuild it
+                LiveMonitoringService.getDashboardOverview(targetCompanyId, false),
                 RealtimeEventService.getCurrentSequence(targetCompanyId),
             ]);
 
@@ -86,6 +134,7 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
     socket.on(MONITORING_SOCKET_EVENTS.UNSUBSCRIBE, (payload?: { companyId?: string }) => {
         try {
             const targetCompanyId = role === 'SUPER_ADMIN' && payload?.companyId ? payload.companyId : companyId;
+            if (role === 'SUPER_ADMIN' && payload?.companyId) auditSuperAdminMonitoring(userId, String(payload.companyId));
             if (targetCompanyId) {
                 const room = `company:${targetCompanyId}:monitoring`;
                 socket.leave(room);
@@ -101,8 +150,7 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
         MONITORING_SOCKET_EVENTS.EMPLOYEE_SUBSCRIBE,
         async (payload: { employeeId: string; companyId?: string }) => {
             try {
-                const allowedRoles = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'COMPANY_MANAGER', 'HR_ADMIN', 'ADMIN', 'MANAGER'];
-                if (!allowedRoles.includes(role)) {
+                if (!(await canWatch(socket, String(companyId), userId, role))) {
                     socket.emit(MONITORING_SOCKET_EVENTS.ERROR, {
                         code: 'FORBIDDEN',
                         message: 'You do not have permission to subscribe to employee detailed monitoring feeds.',
@@ -111,6 +159,8 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
                 }
 
                 const targetCompanyId = role === 'SUPER_ADMIN' && payload?.companyId ? payload.companyId : companyId;
+
+                if (role === 'SUPER_ADMIN' && payload?.companyId) auditSuperAdminMonitoring(userId, String(payload.companyId));
                 const employeeId = payload?.employeeId;
 
                 if (!targetCompanyId || !employeeId) {
@@ -161,6 +211,7 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
         (payload: { employeeId: string; companyId?: string }) => {
             try {
                 const targetCompanyId = role === 'SUPER_ADMIN' && payload?.companyId ? payload.companyId : companyId;
+                if (role === 'SUPER_ADMIN' && payload?.companyId) auditSuperAdminMonitoring(userId, String(payload.companyId));
                 const employeeId = payload?.employeeId;
                 if (targetCompanyId && employeeId) {
                     const room = `company:${targetCompanyId}:employee:${employeeId}`;
@@ -179,6 +230,7 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
         async (payload: { lastSequence?: number; lastEventId?: string; companyId?: string }) => {
             try {
                 const targetCompanyId = role === 'SUPER_ADMIN' && payload?.companyId ? payload.companyId : companyId;
+                if (role === 'SUPER_ADMIN' && payload?.companyId) auditSuperAdminMonitoring(userId, String(payload.companyId));
                 if (!targetCompanyId) {
                     socket.emit(MONITORING_SOCKET_EVENTS.ERROR, {
                         code: 'INVALID_TENANT',
@@ -194,6 +246,11 @@ export function registerLiveMonitoringHandlers(io: Server, socket: Socket): void
                         code: access.reason || 'FEATURE_DISABLED',
                         message: access.message || 'Live monitoring is disabled for this organization.',
                     });
+                    return;
+                }
+
+                if (!(await canWatch(socket, String(companyId), userId, role))) {
+                    socket.emit(MONITORING_SOCKET_EVENTS.ERROR, { code: 'FORBIDDEN', message: 'You do not have access to live monitoring.' });
                     return;
                 }
 

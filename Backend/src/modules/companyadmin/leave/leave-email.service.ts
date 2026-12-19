@@ -1,5 +1,5 @@
-import { getMailTransporter, mailDefaults } from '../../../config/mail';
 import { env } from '../../../config/env';
+import { deliverMail } from '../settings/company-mail-delivery.service';
 import { LeaveRequest } from '../../attendance/leave.model';
 import { LopDecision } from './lop-decision.model';
 
@@ -117,9 +117,9 @@ export class LeaveEmailService {
 </html>
 `;
 
-            const transporter = getMailTransporter();
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                companyId: company?._id ? String(company._id) : null,
+                category: 'leave',
                 to: employee.email,
                 subject: `[WorkSphere] Leave Request Approved (${leave.startDate} - ${leave.endDate})`,
                 html,
@@ -257,9 +257,9 @@ export class LeaveEmailService {
 </html>
 `;
 
-            const transporter = getMailTransporter();
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                companyId: company?._id ? String(company._id) : null,
+                category: 'leave',
                 to: employee.email,
                 subject: `[WorkSphere] Loss of Pay (LOP) Decision Finalized - ${decision.month}`,
                 html,

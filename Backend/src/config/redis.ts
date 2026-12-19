@@ -123,3 +123,66 @@ export async function redisSet(
         // Silently ignore — caching failure should not break app flow
     }
 }
+
+/**
+ * Delete every key matching a glob pattern using SCAN, never KEYS.
+ * KEYS walks the whole keyspace in one blocking call, which stalls every other
+ * Redis command (sessions, caches, rate limits) while it runs, which is very
+ * noticeable on a hosted Redis. SCAN walks it in small batches instead.
+ * Never throws.
+ */
+export async function deleteKeysByPattern(client: any, pattern: string): Promise<void> {
+    try {
+        if (!client || client.status === 'end' || client.status === 'close') return;
+
+        if (typeof client.scanStream !== 'function') {
+            // Test doubles / minimal clients without SCAN support.
+            if (typeof client.keys !== 'function') return;
+            const keys: string[] = (await client.keys(pattern).catch(() => [])) || [];
+            if (keys.length > 0) await client.del(...keys).catch(() => {});
+            return;
+        }
+
+        await new Promise<void>((resolve) => {
+            const stream = client.scanStream({ match: pattern, count: 200 });
+            const pending: Promise<unknown>[] = [];
+            stream.on('data', (keys: string[]) => {
+                if (keys && keys.length > 0) pending.push(client.del(...keys).catch(() => {}));
+            });
+            stream.on('end', () => {
+                Promise.all(pending).then(() => resolve(), () => resolve());
+            });
+            stream.on('error', () => resolve());
+        });
+    } catch {
+        // Cache invalidation must never break the request.
+    }
+}
+
+/**
+ * A dedicated connection for SUBSCRIBE.
+ *
+ * The shared client uses `enableOfflineQueue: false` + `lazyConnect: true`, so
+ * `redis.duplicate().subscribe(...)` at boot failed at once with "Stream isn't
+ * writeable" (the copy wasn't connected yet) and cross-worker cache
+ * invalidation silently never worked. This copy queues the SUBSCRIBE until it
+ * is connected, retries forever, and ioredis re-subscribes after reconnects.
+ */
+export function createSubscriberConnection(label: string): Redis {
+    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+    const sub = getRedisClient().duplicate({
+        // Tests never open a real subscriber connection.
+        lazyConnect: isTest,
+        enableOfflineQueue: true,
+        maxRetriesPerRequest: null,
+    });
+    let warned = false;
+    sub.on('error', (err) => {
+        if (!warned) console.warn(`[${label}] Redis subscriber error:`, err?.message);
+        warned = true;
+    });
+    sub.on('ready', () => {
+        warned = false;
+    });
+    return sub;
+}

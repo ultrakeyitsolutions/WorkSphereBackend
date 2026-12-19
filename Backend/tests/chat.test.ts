@@ -14,6 +14,14 @@ import { Project } from '../src/modules/companyadmin/projects/project.model';
 import { User } from '../src/modules/users/user.model';
 
 // Mock Models
+/** Query stub that tolerates any number of .populate() calls before .lean(). */
+function populatedQuery(result: unknown) {
+    const q: any = {};
+    q.populate = vi.fn(() => q);
+    q.lean = vi.fn().mockResolvedValue(result);
+    return q;
+}
+
 vi.mock('../src/modules/companyadmin/projects/project.model', () => {
     return {
         Project: {
@@ -257,6 +265,8 @@ describe('Chat, Global File Security & Calling System', () => {
 
             // Employee C is NOT a participant of this conversation
             (ConversationParticipant.exists as any).mockResolvedValue(false);
+            // ...and the file was never forwarded into any chat of theirs
+            (ConversationParticipant.find as any).mockReturnValue({ distinct: vi.fn().mockResolvedValue([]) });
 
             await expect(
                 FileService.getAuthorizedFile(mockFileId, {
@@ -367,13 +377,7 @@ describe('Chat, Global File Security & Calling System', () => {
                 fileId: null,
             };
 
-            (Message.findOne as any).mockReturnValue({
-                populate: vi.fn().mockReturnValue({
-                    populate: vi.fn().mockReturnValue({
-                        lean: vi.fn().mockResolvedValue(existingMockMsg),
-                    }),
-                }),
-            });
+            (Message.findOne as any).mockReturnValue(populatedQuery(existingMockMsg));
 
             const result = await ChatService.createMessage({
                 conversationId: mockConvId,
@@ -395,13 +399,7 @@ describe('Chat, Global File Security & Calling System', () => {
             const clientMsgId = 'cmsg_test_unique_456';
 
             // No existing message found
-            (Message.findOne as any).mockReturnValue({
-                populate: vi.fn().mockReturnValue({
-                    populate: vi.fn().mockReturnValue({
-                        lean: vi.fn().mockResolvedValue(null),
-                    }),
-                }),
-            });
+            (Message.findOne as any).mockReturnValue(populatedQuery(null));
 
             const mockConvDoc = {
                 _id: mockConvId,
@@ -423,19 +421,15 @@ describe('Chat, Global File Security & Calling System', () => {
                 createdAt: new Date(),
             });
 
-            (Message.findById as any).mockReturnValue({
-                populate: vi.fn().mockReturnValue({
-                    populate: vi.fn().mockReturnValue({
-                        lean: vi.fn().mockResolvedValue({
-                            _id: createdMsgId,
-                            clientMessageId: clientMsgId,
-                            text: 'Brand new unique message',
-                            messageType: 'TEXT',
-                            senderId: { _id: userA, name: 'Alice' },
-                        }),
-                    }),
-                }),
-            });
+            (Message.findById as any).mockReturnValue(
+                populatedQuery({
+                    _id: createdMsgId,
+                    clientMessageId: clientMsgId,
+                    text: 'Brand new unique message',
+                    messageType: 'TEXT',
+                    senderId: { _id: userA, name: 'Alice' },
+                })
+            );
 
             const result = await ChatService.createMessage({
                 conversationId: mockConvId.toString(),

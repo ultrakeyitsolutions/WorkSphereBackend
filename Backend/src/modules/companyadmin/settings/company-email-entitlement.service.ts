@@ -9,6 +9,7 @@
  * - Ineligible subscriptions fall back to the platform sender and cannot configure custom sender.
  */
 
+import { invalidateCompanySenderCache } from './company-email-sender-cache';
 import { Types } from 'mongoose';
 import { Subscription } from '../../super-admin/subscriptions/subscription.model';
 import { SubscriptionStatus } from '../../super-admin/subscriptions/subscription.types';
@@ -33,6 +34,8 @@ export class CompanyEmailEntitlementService {
     static invalidateCache(companyId: string): void {
         entitlementCache.delete(String(companyId));
         EntitlementService.invalidateCache(String(companyId));
+        // A plan / subscription change can switch delivery between company and platform sender.
+        invalidateCompanySenderCache(companyId);
     }
 
     /**
@@ -41,6 +44,7 @@ export class CompanyEmailEntitlementService {
     static clearAllCache(): void {
         entitlementCache.clear();
         EntitlementService.clearAllCache();
+        invalidateCompanySenderCache();
     }
 
     /**

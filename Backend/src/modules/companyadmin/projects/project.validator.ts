@@ -9,7 +9,20 @@ const projectSettingsSchema = z.object({
     allowExplanation: z.boolean().optional().default(true),
     deliveryDateMandatory: z.boolean().optional().default(false),
     isConfidential: z.boolean().optional().default(false),
+    isVisibleToAll: z.boolean().optional().default(false),
     enableTemplateHierarchy: z.boolean().optional().default(false),
+}).optional();
+
+// On update, a setting that is not sent stays as it is (no defaults, or a partial
+// update would silently reset the other settings).
+const projectSettingsUpdateSchema = z.object({
+    allowTeamMembersToCreateTasks: z.boolean().optional(),
+    showTaskItemNumber: z.boolean().optional(),
+    allowExplanation: z.boolean().optional(),
+    deliveryDateMandatory: z.boolean().optional(),
+    isConfidential: z.boolean().optional(),
+    isVisibleToAll: z.boolean().optional(),
+    enableTemplateHierarchy: z.boolean().optional(),
 }).optional();
 
 // ─── Shared: projectId param ──────────────────────────────────────────────────
@@ -136,7 +149,7 @@ export const updateProjectBodySchema = z.object({
         .array(z.string().trim().min(1))
         .optional(),
 
-    settings: projectSettingsSchema,
+    settings: projectSettingsUpdateSchema,
 }).refine(
     (data) => {
         if (data.startDate && data.endDate) {

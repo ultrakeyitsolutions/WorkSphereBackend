@@ -36,7 +36,7 @@ const FeatureSchema = new Schema<IFeatureDocument>(
         unit: {
             type: String,
             required: true,
-            enum: ['COUNT', 'GB', 'MB', 'PER_PROJECT', 'DAYS', 'NONE'],
+            enum: ['COUNT', 'GB', 'MB', 'KB', 'PER_PROJECT', 'DAYS', 'NONE'],
             default: 'NONE',
         },
         isActive: {

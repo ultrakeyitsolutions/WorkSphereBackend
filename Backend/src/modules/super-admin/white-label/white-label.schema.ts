@@ -2,17 +2,23 @@ import { z } from 'zod';
 
 const colorRegex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$|^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)$|^hsl\(\s*\d+\s*,\s*[\d.]+%?\s*,\s*[\d.]+%?\s*\)$/;
 
-const colorStringSchema = z
+export const colorStringSchema = z
     .string()
     .trim()
     .refine((val) => colorRegex.test(val), {
         message: 'Must be a valid hex (#RGB or #RRGGBB), rgb(), or hsl() color string',
     });
 
-const urlOrEmptySchema = z
+/** Only http(s) URLs (https in production) — blocks javascript:/data: and similar schemes. */
+export const isSafeAssetUrl = (val: string) =>
+    process.env.NODE_ENV === 'production' ? /^https:\/\//i.test(val) : /^https?:\/\//i.test(val);
+
+export const urlOrEmptySchema = z
     .string()
     .trim()
+    .max(2048)
     .url({ message: 'Must be a valid URL' })
+    .refine(isSafeAssetUrl, { message: 'Must be an https:// URL' })
     .nullable()
     .optional()
     .or(z.literal(''));

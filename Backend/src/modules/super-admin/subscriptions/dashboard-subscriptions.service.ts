@@ -5,6 +5,7 @@ import { Payment } from './payment.model';
 import { Company } from '../companies/company.model';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../shared/pagination.util';
 import { AppError } from '../../../utils/AppError';
+import { liveSubscriptionFilter, expiredSubscriptionFilter } from './subscription-status.util';
 
 export class DashboardSubscriptionsService {
     /**
@@ -19,9 +20,9 @@ export class DashboardSubscriptionsService {
             totalSubscriptions,
             paymentAgg,
         ] = await Promise.all([
-            Subscription.countDocuments({ status: SubscriptionStatus.ACTIVE }),
-            Subscription.countDocuments({ status: SubscriptionStatus.TRIALING }),
-            Subscription.countDocuments({ status: SubscriptionStatus.EXPIRED }),
+            Subscription.countDocuments(liveSubscriptionFilter(SubscriptionStatus.ACTIVE)),
+            Subscription.countDocuments(liveSubscriptionFilter(SubscriptionStatus.TRIALING)),
+            Subscription.countDocuments(expiredSubscriptionFilter()),
             Subscription.countDocuments({ status: SubscriptionStatus.CANCELLED }),
             Subscription.countDocuments({}),
             Payment.aggregate([

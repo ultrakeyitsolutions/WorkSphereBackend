@@ -14,7 +14,7 @@ import {
     updateProject,
     archiveProject,
     unarchiveProject,
-    permanentDeleteProject,
+    deleteProject,
     pinProject,
     unpinProject,
     activateProject,
@@ -154,12 +154,13 @@ router.patch(
     unarchiveProject
 );
 
-// ── DELETE /api/v1/company/projects/:projectId   Permanent delete ────────────────
+// ── DELETE /api/v1/company/projects/:projectId   Soft delete with reason ─────────
+// Allowed for the project's creator or a company admin (enforced in the service),
+// so a creator does not also need the PROJECT_DELETE permission.
 router.delete(
     '/:projectId',
-    authorizePermissions('PROJECT_DELETE'),
     validateRequest(projectParamSchema),
-    permanentDeleteProject
+    deleteProject
 );
 
 // ── PATCH  /api/v1/company/projects/:projectId/pin ───────────────────────────────

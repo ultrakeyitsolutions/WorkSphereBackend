@@ -48,6 +48,19 @@ export class TaskTrackingController {
     });
 
     /**
+     * The caller's open sessions on all tasks (running, paused, on hold).
+     * GET /api/v1/company/task-tracking/mine
+     */
+    static getMyActiveSessions = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
+
+        const sessions = await TaskTrackingService.getMyActiveSessions(companyId, userId);
+        sendSuccess(res, 'Active tracking sessions retrieved', sessions, 200);
+    });
+
+    /**
      * Get tracking history for a specific task
      * GET /api/v1/company/task-tracking/task/:taskId
      */

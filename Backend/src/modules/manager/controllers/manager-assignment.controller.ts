@@ -225,6 +225,6 @@ export const deleteManager = catchAsync(async (req: AuthenticatedRequest, res: R
     const { managerId } = req.params;
     if (!companyId) throw AppError.unauthorized('Company context required');
 
-    const result = await MemberService.deleteMember(companyId, managerId as string);
+    const result = await MemberService.deleteMember(companyId, managerId as string, req.user?.userId as string, req.body?.reason, req.user?.role);
     return sendSuccess(res, 'Manager deleted', result);
 });

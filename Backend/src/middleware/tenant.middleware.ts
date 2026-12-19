@@ -1,8 +1,9 @@
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from '../modules/auth/auth.types';
 import { Company } from '../modules/super-admin/companies/company.model';
-import { WhiteLabelSettings } from '../modules/super-admin/white-label/white-label.model';
 import { sendError } from '../utils/response';
+import { extractTenantSlugFromRequest } from '../utils/tenant-url.util';
+import { TenantResolverService } from '../services/tenant-resolver.service';
 
 /**
  * Sanitizes and extracts the clean hostname, stripping any port numbers and preventing header injection.
@@ -10,7 +11,6 @@ import { sendError } from '../utils/response';
 export const sanitizeHostHeader = (rawHost?: string): string | null => {
     if (!rawHost) return null;
     const clean = rawHost.trim().split(':')[0].toLowerCase();
-    // Validate domain pattern: alphanumeric, dashes, dots
     if (!/^[a-zA-Z0-9.-]+$/.test(clean)) {
         return null;
     }
@@ -18,8 +18,27 @@ export const sanitizeHostHeader = (rawHost?: string): string | null => {
 };
 
 /**
- * Middleware: Resolves tenant context from request headers, subdomain, or query parameters.
- * Validates against Host-header spoofing.
+ * Paths that must keep working on an unknown or suspended company subdomain,
+ * so the frontend can render its "Company not found" / "Account suspended"
+ * pages and branding. Everything else is blocked on such hosts.
+ */
+const TENANT_GATE_ALLOWLIST = [
+    /^\/(v1\/)?public\//,   // /api/v1/public/tenant, /api/v1/public/branding/*
+    /^\/health$/,
+];
+
+/**
+ * Middleware: resolves the tenant from the REQUEST HOST ONLY ({slug}.<platform>).
+ *
+ * Client-supplied tenant headers (x-tenant-id / x-tenant-slug / x-workspace)
+ * and query parameters are deliberately NOT trusted for tenant resolution.
+ *
+ * - main domain                → no tenant (req.hostTenant = null), continue
+ * - unknown subdomain          → 404 TENANT_NOT_FOUND (except allowlisted paths)
+ * - suspended/inactive company → 403 TENANT_SUSPENDED (except allowlisted paths)
+ * - active company             → req.hostTenant / req.resolvedTenant set, continue
+ *
+ * Inert while TENANT_SUBDOMAINS_ENABLED=false (extractTenantSlugFromRequest → null).
  */
 export const resolveTenantContext = async (
     req: AuthenticatedRequest,
@@ -27,81 +46,42 @@ export const resolveTenantContext = async (
     next: NextFunction
 ) => {
     try {
-        const rawHost = req.headers.host || (req.headers['x-forwarded-host'] as string);
-        const cleanHost = sanitizeHostHeader(rawHost);
+        const slug = extractTenantSlugFromRequest(req);
+        (req as any).hostTenantSlug = slug;
+        if (!slug) {
+            (req as any).hostTenant = null;
+            return next();
+        }
 
-        const headerSlug = (req.headers['x-tenant-slug'] || req.headers['x-workspace']) as string;
-        const headerTenantId = req.headers['x-tenant-id'] as string;
-        const querySlug = (req.query.workspace || req.query.slug) as string;
+        const tenant = await TenantResolverService.resolveBySlug(slug);
+        const path = req.path || '';
+        const allowlisted = TENANT_GATE_ALLOWLIST.some((re) => re.test(path));
 
-        let company: any = null;
-
-        // 1. Resolve by explicit header tenantId
-        if (headerTenantId) {
-            company = await Company.findOne({
-                tenantId: headerTenantId,
-                status: { $ne: 'DELETED' },
+        if (!tenant) {
+            if (allowlisted) {
+                (req as any).hostTenant = null;
+                return next();
+            }
+            return res.status(404).json({
+                success: false,
+                code: 'TENANT_NOT_FOUND',
+                message: 'No company workspace exists at this address.',
             });
         }
 
-        // 2. Resolve by workspace slug
-        const targetSlug = headerSlug || querySlug;
-        if (!company && targetSlug) {
-            company = await Company.findOne({
-                slug: targetSlug.toLowerCase().trim(),
-                status: { $ne: 'DELETED' },
+        if (tenant.status !== 'ACTIVE' && !allowlisted) {
+            return res.status(403).json({
+                success: false,
+                code: 'TENANT_SUSPENDED',
+                message:
+                    tenant.status === 'SUSPENDED'
+                        ? 'This company account is suspended. Please contact your administrator.'
+                        : 'This company account is not active.',
             });
         }
 
-        // 3. Resolve by hostname
-        if (!company && cleanHost) {
-            // First check verified custom domain in WhiteLabelSettings
-            const whiteLabelDoc = await WhiteLabelSettings.findOne({
-                customDomain: cleanHost,
-                domainVerificationStatus: 'VERIFIED',
-            });
-            if (whiteLabelDoc) {
-                company = await Company.findOne({
-                    _id: whiteLabelDoc.companyId,
-                    status: { $ne: 'DELETED' },
-                });
-            }
-
-            // Next check company.domain
-            if (!company) {
-                company = await Company.findOne({
-                    domain: cleanHost,
-                    status: { $ne: 'DELETED' },
-                });
-            }
-
-            // Check subdomain if not on base domains
-            if (!company) {
-                const parts = cleanHost.split('.');
-                if (parts.length >= 2) {
-                    const subdomain = parts[0];
-                    if (subdomain !== 'api' && subdomain !== 'www' && subdomain !== 'app' && subdomain !== 'admin') {
-                        company = await Company.findOne({
-                            slug: subdomain,
-                            status: { $ne: 'DELETED' },
-                        });
-                    }
-                }
-            }
-        }
-
-        if (company) {
-            req.resolvedTenant = {
-                companyId: String(company._id),
-                tenantId: company.tenantId || String(company._id),
-                slug: company.slug,
-                name: company.name,
-                status: company.status,
-            };
-            req.tenantId = company.tenantId || String(company._id);
-            req.tenantSlug = company.slug;
-        }
-
+        (req as any).hostTenant = tenant;
+        req.resolvedTenant = tenant;
         return next();
     } catch (err: any) {
         return sendError(res, 'Failed to resolve tenant context', 500);

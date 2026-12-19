@@ -12,6 +12,11 @@ import { TimeTracking } from '../src/modules/task-tracking/time-tracking.model';
 import { Subscription } from '../src/modules/super-admin/subscriptions/subscription.model';
 import superAdminRouter from '../src/modules/super-admin';
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
     Company: {
         find: vi.fn(),
@@ -69,6 +74,14 @@ vi.mock('../src/modules/attendance/attendance.model', () => ({
 vi.mock('../src/modules/task-tracking/time-tracking.model', () => ({
     TimeTracking: {
         aggregate: vi.fn(),
+    },
+    TrackingState: {
+        NOT_STARTED: 'NOT_STARTED',
+        TRACKING: 'TRACKING',
+        PAUSED: 'PAUSED',
+        ON_HOLD: 'ON_HOLD',
+        COMPLETED: 'COMPLETED',
+        CANCELLED: 'CANCELLED',
     },
 }));
 

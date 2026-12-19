@@ -10,7 +10,7 @@ export type LopCalculationMethod = 'FIXED_AMOUNT' | 'SALARY_DIVISOR';
 export type SalaryBasis = 'MONTHLY_BASE_SALARY' | 'MONTHLY_GROSS_SALARY';
 export type DivisorType = 'FIXED_DIVISOR' | 'CALENDAR_DAYS_IN_MONTH' | 'WORKING_DAYS_IN_MONTH';
 export type RoundingRule = 'NONE' | 'ROUND_UP' | 'ROUND_DOWN' | 'ROUND_HALF_UP';
-export type LopDecisionStatus = 'PROPOSED' | 'APPROVED' | 'REJECTED' | 'ADJUSTED';
+export type LopDecisionStatus = 'PROPOSED' | 'APPROVED' | 'REJECTED' | 'ADJUSTED' | 'CANCELLED';
 export type EmailDeliveryStatus = 'PENDING' | 'SENT' | 'FAILED' | 'SKIPPED';
 
 // ─── Employee Overrides ─────────────────────────────────────────────────────
@@ -175,6 +175,7 @@ export interface ILeaveDecisionHistoryEntry {
         | 'REJECTED'
         | 'CANCELLED'
         | 'REVISION_REQUESTED'
+        | 'RESUBMITTED'
         | 'LOP_PROPOSED'
         | 'LOP_APPROVED'
         | 'LOP_REJECTED'

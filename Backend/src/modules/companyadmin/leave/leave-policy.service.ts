@@ -9,6 +9,7 @@ import {
 } from './leave-policy.types';
 import { LeaveType } from '../../attendance/attendance.types';
 import { AppError } from '../../../utils/AppError';
+import { User } from '../../users/user.model';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 
@@ -16,6 +17,17 @@ export class LeavePolicyService {
     /**
      * Get all leave policies for a company. If none exist, initializes default policies.
      */
+    /** Exceptions and salaries can only be set for people in this company. */
+    private static async assertCompanyMember(companyId: string, employeeId: string) {
+        if (!Types.ObjectId.isValid(employeeId)) throw AppError.badRequest('Invalid employee.');
+        const exists = await User.exists({
+            _id: new Types.ObjectId(employeeId),
+            companyId: new Types.ObjectId(companyId),
+            isDeleted: { $ne: true },
+        });
+        if (!exists) throw AppError.notFound('Employee not found in this company.');
+    }
+
     static async getCompanyLeavePolicies(companyId: string) {
         const cId = new Types.ObjectId(companyId);
         let policies = await CompanyLeavePolicy.find({ companyId: cId, isActive: true })
@@ -199,6 +211,7 @@ export class LeavePolicyService {
         if (!policy) {
             throw AppError.notFound('Leave policy not found.');
         }
+        await this.assertCompanyMember(companyId, dto.employeeId);
 
         const empObjId = new Types.ObjectId(dto.employeeId);
         // Remove existing override if present
@@ -356,10 +369,14 @@ export class LeavePolicyService {
             throw AppError.badRequest('customSalary cannot be negative.');
         }
 
+        await this.assertCompanyMember(companyId, dto.employeeId);
+
         const cId = new Types.ObjectId(companyId);
+        // Creates the company's pay deduction settings on first use
+        await this.getOrCreateLopPolicy(companyId);
         const policy = await CompanyLopPolicy.findOne({ companyId: cId });
         if (!policy) {
-            throw AppError.notFound('LOP policy not found. Please initialize LOP policy first.');
+            throw AppError.notFound('LOP policy not found.');
         }
 
         const empObjId = new Types.ObjectId(dto.employeeId);

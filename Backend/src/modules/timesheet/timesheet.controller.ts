@@ -14,8 +14,10 @@ import {
     submitTimesheetSchema,
     approvalParamsSchema,
     rejectTimesheetSchema,
-    correctionSchema
+    correctionSchema,
+    approvalsListSchema
 } from './timesheet.validator';
+import { TimesheetApprovalStatus } from './timesheet.types';
 
 /** Extract and validate companyId + userId from JWT. Throws 401 if absent. */
 function requireAuth(req: AuthenticatedRequest): { companyId: string; userId: string; role: string } {
@@ -135,12 +137,13 @@ export class TimesheetController {
             throw AppError.badRequest(parsed.error.issues.map((e: any) => e.message).join('; '));
         }
 
-        const { startDate, endDate, employeeId } = parsed.data.query;
+        const { startDate, endDate, employeeId, projectId } = parsed.data.query;
 
         const result = await TimesheetService.getAnomalies(companyId, userId, role, {
             startDate: new Date(`${startDate}T00:00:00.000Z`),
             endDate:   new Date(`${endDate}T23:59:59.999Z`),
             employeeId,
+            projectId,
             page: 1,
             pageSize: 100
         });
@@ -195,8 +198,9 @@ export class TimesheetController {
     static approveTimesheet = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const { companyId, userId, role } = requireAuth(req);
 
-        if (role !== 'Admin' && role !== 'SUPER_ADMIN') {
-            throw AppError.forbidden('ADMIN_REQUIRED');
+        // COMPANY_ADMIN was missing here, so company admins got 403 on every review action.
+        if (!TimesheetService.isAdminRole(role)) {
+            throw AppError.forbidden('Only admins can do this.');
         }
 
         const parsed = approvalParamsSchema.safeParse({ params: req.params });
@@ -215,8 +219,9 @@ export class TimesheetController {
     static rejectTimesheet = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const { companyId, userId, role } = requireAuth(req);
 
-        if (role !== 'Admin' && role !== 'SUPER_ADMIN') {
-            throw AppError.forbidden('ADMIN_REQUIRED');
+        // COMPANY_ADMIN was missing here, so company admins got 403 on every review action.
+        if (!TimesheetService.isAdminRole(role)) {
+            throw AppError.forbidden('Only admins can do this.');
         }
 
         const parsed = rejectTimesheetSchema.safeParse({ params: req.params, body: req.body });
@@ -235,8 +240,9 @@ export class TimesheetController {
     static lockTimesheet = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const { companyId, userId, role } = requireAuth(req);
 
-        if (role !== 'Admin' && role !== 'SUPER_ADMIN') {
-            throw AppError.forbidden('ADMIN_REQUIRED');
+        // COMPANY_ADMIN was missing here, so company admins got 403 on every review action.
+        if (!TimesheetService.isAdminRole(role)) {
+            throw AppError.forbidden('Only admins can do this.');
         }
 
         const parsed = approvalParamsSchema.safeParse({ params: req.params });
@@ -255,8 +261,9 @@ export class TimesheetController {
     static createCorrection = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const { companyId, userId, role } = requireAuth(req);
 
-        if (role !== 'Admin' && role !== 'SUPER_ADMIN') {
-            throw AppError.forbidden('ADMIN_REQUIRED');
+        // COMPANY_ADMIN was missing here, so company admins got 403 on every review action.
+        if (!TimesheetService.isAdminRole(role)) {
+            throw AppError.forbidden('Only admins can do this.');
         }
 
         const parsed = correctionSchema.safeParse({ body: req.body });
@@ -264,13 +271,26 @@ export class TimesheetController {
             throw AppError.badRequest(parsed.error.issues.map((e: any) => e.message).join('; '));
         }
 
-        const result = await TimesheetService.createCorrection(
-            companyId,
-            userId,
-            parsed.data.body,
-            req
-        );
+        const result = await TimesheetService.correctDay(companyId, userId, parsed.data.body, req);
 
-        sendSuccess(res, 'Correction recorded successfully.', result, 201);
+        sendSuccess(res, 'Check-in and check-out updated.', result, 201);
+    });
+
+    // ─── GET /timesheets/approvals (Admin only) ───────────────────────────────
+    static listApprovals = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const { companyId, role } = requireAuth(req);
+        if (!TimesheetService.isAdminRole(role)) throw AppError.forbidden('Only admins can review timesheets.');
+
+        const parsed = approvalsListSchema.safeParse({ query: req.query });
+        if (!parsed.success) {
+            throw AppError.badRequest(parsed.error.issues.map((e: any) => e.message).join('; '));
+        }
+        const { status, page, pageSize } = parsed.data.query;
+        const result = await TimesheetService.listApprovals(companyId, {
+            status: status as TimesheetApprovalStatus | undefined,
+            page,
+            pageSize,
+        });
+        sendSuccess(res, 'Timesheet approvals retrieved.', result);
     });
 }

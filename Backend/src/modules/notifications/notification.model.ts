@@ -24,6 +24,8 @@ export interface INotification extends Document {
     metadata?: Record<string, any>;
     actionUrl?: string;
     isRead: boolean;
+    /** false when the company turned in-app off for this type: kept for de-duplication, hidden from the inbox. */
+    inInbox?: boolean;
     readAt?: Date;
     /** Idempotency key: eventId + recipientId */
     eventId?: string;
@@ -64,6 +66,7 @@ const notificationSchema = new Schema<INotification>(
         metadata: { type: Schema.Types.Mixed, default: {} },
         actionUrl: { type: String, default: null },
         isRead: { type: Boolean, default: false, index: true },
+        inInbox: { type: Boolean, default: true },
         readAt: { type: Date, default: null },
         eventId: { type: String, default: null, index: true },
         expiresAt: { type: Date, default: null },
@@ -83,7 +86,8 @@ notificationSchema.index({ companyId: 1, type: 1 });
 notificationSchema.index({ entityType: 1, entityId: 1 });
 
 // TTL index — MongoDB removes documents after expiresAt (§24)
-notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, sparse: true });
+// Not sparse: must match the index already in the database. TTL skips null expiresAt anyway.
+notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 // Idempotency index — sparse so null eventId rows are excluded (§27)
 notificationSchema.index(

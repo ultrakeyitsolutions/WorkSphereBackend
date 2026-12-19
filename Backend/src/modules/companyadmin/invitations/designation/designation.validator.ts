@@ -1,17 +1,8 @@
-import { z } from 'zod';
+import { buildCatalogSchemas } from '../company-catalog.factory';
 
-export const createDesignationSchema = z.object({
-    name: z.string().trim().min(1, 'Designation name is required').max(100),
-    description: z.string().trim().max(500).optional(),
-});
+const schemas = buildCatalogSchemas('Designation');
 
-export const updateDesignationSchema = z.object({
-    name: z.string().trim().min(1).max(100).optional(),
-    description: z.string().trim().max(500).optional(),
-}).refine(data => Object.keys(data).length > 0, {
-    message: 'At least one field must be provided for update',
-});
-
-export const setDesignationStatusSchema = z.object({
-    isActive: z.boolean({ message: 'isActive is required' }),
-});
+export const createDesignationSchema = schemas.create;
+export const updateDesignationSchema = schemas.update;
+export const setDesignationStatusSchema = schemas.status;
+export const listDesignationsQuerySchema = schemas.listQuery;

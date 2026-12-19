@@ -114,9 +114,11 @@ export class TaskIntelligenceService {
         let availableSeconds = 0;
         let deadlineMessage = 'No deadline specified.';
 
-        if (task.dueDate && healthStatus !== 'COMPLETED') {
+        // Tasks from the create form carry deliveryDate; older/API tasks may use dueDate.
+        const deadline = (task as any).dueDate || (task as any).deliveryDate;
+        if (deadline && healthStatus !== 'COMPLETED') {
             const now = new Date();
-            const dueDate = new Date(task.dueDate);
+            const dueDate = new Date(deadline);
             availableSeconds = Math.max(0, Math.floor((dueDate.getTime() - now.getTime()) / 1000));
             
             if (availableSeconds === 0) {

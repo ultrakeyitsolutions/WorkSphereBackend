@@ -276,6 +276,9 @@ describe('Company Admin Custom Invitation Email Suite', () => {
     }
 
     beforeEach(() => {
+        // This suite covers the opt-in path where the platform mailer may send with the
+        // company's own From address. The default (no flag) is covered by test 2b.
+        process.env.MAIL_ALLOW_CUSTOM_FROM = 'true';
         vi.clearAllMocks();
         subscriptionMap.clear();
         settingsMap.clear();
@@ -389,6 +392,28 @@ describe('Company Admin Custom Invitation Email Suite', () => {
         expect(resolved.from).toContain('Acme Invitations');
         expect(resolved.replyTo).toBe('support@acme.com');
         expect(resolved.senderEmail).toBe('invites@acme.com');
+    });
+
+    // ── Test 2b: Default (no SMTP, no opt-in) never spoofs the company domain ──
+    it('2b. Verified company email without SMTP sends as "Company via WorkSphere" with company Reply-To', async () => {
+        delete process.env.MAIL_ALLOW_CUSTOM_FROM;
+        CompanyEmailService.invalidateSenderCache(companyAId);
+        setCompanySubscription(companyAId, true);
+        setCompanySettings(companyAId, {
+            mode: 'COMPANY',
+            senderEmail: 'invites@acme.com',
+            senderName: 'Acme Invitations',
+            replyTo: 'support@acme.com',
+            isVerified: true,
+            verifiedAt: new Date(),
+        });
+
+        const resolved = await CompanyEmailService.resolveSender(companyAId);
+
+        expect(resolved.mode).toBe('PLATFORM_AUTHORIZED_SENDER');
+        expect(resolved.from).toContain('Acme Invitations via WorkSphere');
+        expect(resolved.from).not.toContain('invites@acme.com');
+        expect(resolved.replyTo).toBe('support@acme.com');
     });
 
     // ── Test 3: Ineligible subscription cannot configure custom sender ────────

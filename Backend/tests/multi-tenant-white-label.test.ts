@@ -20,6 +20,11 @@ import { requireTenantScope } from '../src/middleware/tenant.middleware';
 import authRoutes from '../src/modules/auth/auth.routes';
 
 // Mock DB Models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
     Company: {
         find: vi.fn(),
@@ -193,6 +198,20 @@ vi.mock('../src/config/mail', () => ({
         from: 'no-reply@worksphere.io',
     },
 }));
+
+// White-labeling is a plan feature; each test decides whether the company's plan includes it.
+const whiteLabelPlan = vi.hoisted(() => ({ entitled: true }));
+vi.mock('../src/modules/super-admin/white-label/white-label.entitlement', async (importOriginal) => {
+    const actual: any = await importOriginal();
+    return {
+        ...actual,
+        isWhiteLabelEntitled: vi.fn(async () => whiteLabelPlan.entitled),
+        requireWhiteLabelPlan: async (req: any, res: any, next: any) => {
+            if (whiteLabelPlan.entitled) return next();
+            return res.status(403).json({ success: false, code: 'PLAN_UPGRADE_REQUIRED', message: actual.WHITE_LABEL_PLAN_MESSAGE });
+        },
+    };
+});
 
 vi.mock('../src/config/redis', () => {
     const client = {
@@ -461,7 +480,8 @@ describe('Multi-Tenant White Labeling System', () => {
         expect(res.body.success).toBe(true);
         expect(res.body.data.slug).toBe('acme');
         expect(res.body.data.displayName).toBe('Acme Portal');
-        expect(res.body.data.theme.primaryColor).toBe('#FF5500');
+        // White-labeling is assets + login page only: a stored custom palette is never applied
+        expect(res.body.data.theme.primaryColor).not.toBe('#FF5500');
         expect(res.body.data.loginPage.hideWorkSphereBranding).toBe(true);
         // Sensitive administrative fields must not be leaked in public branding
         expect(res.body.data.adminId).toBeUndefined();
@@ -487,10 +507,19 @@ describe('Multi-Tenant White Labeling System', () => {
             loginPage: {},
             emailBranding: {},
             save: vi.fn().mockResolvedValue(true),
+            toObject() {
+                return { companyId: this.companyId, tenantId: this.tenantId, displayName: this.displayName, enabled: this.enabled };
+            },
         };
 
         vi.mocked(Company.findOne).mockResolvedValue(mockCompany as any);
         vi.mocked(WhiteLabelSettings.findOne).mockResolvedValue(mockSettings as any);
+        // The controller reads the slug with Company.findById(...).select(...).lean()
+        const activeCompany = { ...mockCompany, isActive: true };
+        vi.mocked(Company.findById).mockImplementation(() => ({
+            select: () => ({ lean: () => Promise.resolve(activeCompany) }),
+            then: (resolve: any) => resolve(activeCompany),
+        }) as any);
 
         // GET branding as Company Admin
         const getRes = await request(app)
@@ -564,37 +593,54 @@ describe('Multi-Tenant White Labeling System', () => {
         expect(res.status).toBe(401);
     });
 
-    // ── 8. Domain Ownership Validation ───────────────────────────────────────
-    it('8. Domain ownership validation rejects duplicate claims and verifies valid token', async () => {
-        const mockCompany = {
-            _id: new Types.ObjectId(companyAId),
-            tenantId: companyATenantId,
-            name: 'Acme',
-            slug: 'acme',
-            save: vi.fn().mockResolvedValue(true),
-        };
+    // ── 8. Plan gate & removed custom-domain endpoints ───────────────────────
+    it('8. Branding changes are rejected when the plan does not include white-labeling', async () => {
+        whiteLabelPlan.entitled = false;
+        try {
+            const res = await request(app)
+                .patch('/api/company/branding')
+                .set('Authorization', `Bearer ${companyAToken}`)
+                .send({ displayName: 'Acme' });
+            expect(res.status).toBe(403);
+            expect(res.body.code).toBe('PLAN_UPGRADE_REQUIRED');
+        } finally {
+            whiteLabelPlan.entitled = true;
+        }
+    });
 
-        const mockSettings = {
-            companyId: mockCompany._id,
-            tenantId: companyATenantId,
-            customDomain: 'portal.acme.com',
-            domainVerificationToken: 'ws-verify-1234567890abcdef',
-            domainVerificationStatus: 'PENDING',
-            save: vi.fn().mockResolvedValue(true),
-        };
+    it('8b. Public branding falls back to defaults when the plan no longer includes white-labeling', async () => {
+        whiteLabelPlan.entitled = false;
+        try {
+            await WhiteLabelService.invalidateCache(companyATenantId, 'acme-downgraded');
+            vi.mocked(Company.findOne).mockResolvedValue({
+                _id: new Types.ObjectId(companyAId),
+                tenantId: companyATenantId,
+                name: 'Acme Corporation',
+                slug: 'acme-downgraded',
+                status: 'ACTIVE',
+            } as any);
+            vi.mocked(WhiteLabelSettings.findOne).mockResolvedValue({
+                enabled: true,
+                displayName: 'Acme Portal',
+                logoUrl: 'https://cdn.example.com/logo.png',
+                loginPage: { heading: 'Custom heading' },
+            } as any);
 
-        vi.mocked(Company.findOne).mockResolvedValue(mockCompany as any);
-        vi.mocked(WhiteLabelSettings.findOne).mockResolvedValue(mockSettings as any);
+            const res = await request(app).get('/api/v1/public/branding/resolve?workspace=acme-downgraded');
+            expect(res.status).toBe(200);
+            expect(res.body.data.whiteLabelEnabled).toBe(false);
+            expect(res.body.data.displayName).toBe('Acme Corporation');
+        } finally {
+            whiteLabelPlan.entitled = true;
+        }
+    });
 
-        // Verify domain with mockVerification = true
-        const verifyRes = await request(app)
+    it('8c. Custom domain endpoints no longer exist (the subdomain is assigned at registration)', async () => {
+        const res = await request(app)
             .post('/api/company/branding/domain/verify')
             .set('Authorization', `Bearer ${companyAToken}`)
-            .send({ verificationType: 'TOKEN', mockVerification: true });
-
-        expect(verifyRes.status).toBe(200);
-        expect(verifyRes.body.data.status).toBe('VERIFIED');
-        expect(mockSettings.domainVerificationStatus).toBe('VERIFIED');
+            .send({ verificationType: 'DNS_TXT' });
+        expect(res.status).toBe(404);
     });
 
     // ── 9. Multi-Company Membership & Tenant Switching ───────────────────────

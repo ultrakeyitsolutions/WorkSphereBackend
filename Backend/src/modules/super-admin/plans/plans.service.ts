@@ -5,6 +5,9 @@ import { CreatePlanInput, UpdatePlanInput } from './plans.schema';
 import { EntitlementService } from '../../../services/entitlement.service';
 import { CompanyEmailEntitlementService } from '../../companyadmin/settings/company-email-entitlement.service';
 import { CompanyThemeEntitlementService } from '../../companyadmin/settings/company-theme-entitlement.service';
+import { Feature } from '../features/features.model';
+import { PlanFeature } from '../plan-features/plan-features.model';
+import { WHITE_LABELING_FEATURE_KEY, isWhiteLabelBillingCycle } from '../white-label/white-label.entitlement';
 
 export class PlanService {
 
@@ -66,7 +69,7 @@ export class PlanService {
             );
 
             // Create PlanFeature entitlements (validates feature IDs, types etc.)
-            await PlanFeatureService.createEntitlements(String(plan._id), dto.features, session);
+            await PlanFeatureService.createEntitlements(String(plan._id), dto.features, session, dto.billingCycle);
 
             await session.commitTransaction();
 
@@ -140,8 +143,13 @@ export class PlanService {
             await Plan.findByIdAndUpdate(id, planFields, { session, runValidators: true });
 
             // If features were provided, replace all entitlements (including empty array to remove all)
+            const billingCycle = dto.billingCycle ?? plan.billingCycle;
             if (features !== undefined) {
-                await PlanFeatureService.replaceEntitlements(id, features, session);
+                await PlanFeatureService.replaceEntitlements(id, features, session, billingCycle);
+            } else if (!isWhiteLabelBillingCycle(billingCycle)) {
+                // Moved to a monthly cycle: white-labeling is no longer allowed on this plan.
+                const wl = await Feature.findOne({ key: WHITE_LABELING_FEATURE_KEY }).session(session);
+                if (wl) await PlanFeature.updateOne({ planId: id, featureId: wl._id }, { $set: { enabled: false } }, { session });
             }
 
             await session.commitTransaction();

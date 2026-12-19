@@ -13,8 +13,191 @@ import { CompanyEmailEntitlementService } from '../../companyadmin/settings/comp
 import { EntitlementService } from '../../../services/entitlement.service';
 import { SubscriptionEntitlementSyncService } from '../../../services/subscription-entitlement-sync.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
+import { AppError } from '../../../utils/AppError';
+import { AuditLogService } from '../../audit-logs/audit-log.service';
+import { SubscriptionScheduledStopService } from './subscription-scheduled-stop.service';
 
 export class SubscriptionService {
+    /** Removes a pending plan change completely (plan + who/when/payment flags). */
+    public static clearScheduledChange(sub: ISubscriptionDocument): void {
+        sub.scheduledPlanId = undefined;
+        sub.scheduledChangeSource = null;
+        sub.scheduledChangeRequiresPayment = false;
+        sub.scheduledChangeRequestedAt = null;
+        sub.scheduledChangeRequestedBy = null;
+    }
+
+    /**
+     * Direction of a plan change, by list price (same rule super admin plan changes use):
+     * a cheaper plan is a downgrade, anything else that is a different plan is an upgrade.
+     */
+    public static classifyPlanChange(
+        currentPlan: { _id: unknown; price?: number } | null | undefined,
+        targetPlan: { _id: unknown; price?: number }
+    ): 'SAME' | 'UPGRADE' | 'DOWNGRADE' {
+        if (currentPlan && String(currentPlan._id) === String(targetPlan._id)) return 'SAME';
+        return (targetPlan.price || 0) < (currentPlan?.price || 0) ? 'DOWNGRADE' : 'UPGRADE';
+    }
+
+    /**
+     * The company's running *paid* plan: ACTIVE, not complimentary, priced above zero, period not over.
+     * While one runs, a cheaper plan cannot be bought — it can only be scheduled for after it ends.
+     */
+    public static async getRunningPaidPlan(
+        companyId: string
+    ): Promise<{ sub: ISubscriptionDocument; plan: any } | null> {
+        const sub = await this.getActiveSubscriptionDocument(companyId);
+        if (
+            !sub ||
+            sub.status !== SubscriptionStatus.ACTIVE ||
+            sub.isComplimentary ||
+            !sub.currentPeriodEnd ||
+            new Date(sub.currentPeriodEnd).getTime() <= Date.now()
+        ) {
+            return null;
+        }
+        const q: any = Plan.findById(sub.planId);
+        const plan: any = q && typeof q.lean === 'function' ? await q.lean() : await q;
+        if (!plan || !(plan.price > 0)) return null;
+        return { sub, plan };
+    }
+
+    /** Blocks a downgrade the company has outgrown (active users above the target plan's limit). */
+    public static async assertWithinPlanLimits(companyId: string, targetPlanId: string): Promise<void> {
+        const maxUsersFeature = await Feature.findOne({ key: 'MAX_USERS' });
+        if (!maxUsersFeature) return;
+        const planLimit = await PlanFeature.findOne({ planId: targetPlanId, featureId: maxUsersFeature._id });
+        if (planLimit && planLimit.enabled && planLimit.limitType === 'LIMITED' && planLimit.value !== null) {
+            const userCount = await User.countDocuments({ companyId: new Types.ObjectId(companyId), status: 'ACTIVE' });
+            if (userCount > planLimit.value) {
+                throw AppError.badRequest(
+                    `This plan allows ${planLimit.value} active users and your company has ${userCount}. Deactivate some users first, then schedule the change.`
+                );
+            }
+        }
+    }
+
+    /**
+     * Company admin picks a cheaper plan while a paid plan is still running.
+     * Nothing is charged and nothing changes now: the plan is saved as "scheduled", shown to the company
+     * and to super admin, and the company pays for it when the current plan ends (payment activates it).
+     */
+    public static async scheduleCompanyPlanChange(
+        companyId: string,
+        targetPlanId: string,
+        actorId: string
+    ): Promise<{ subscription: ISubscriptionDocument; plan: any }> {
+        const targetPlan = await Plan.findById(targetPlanId);
+        if (!targetPlan || !targetPlan.isActive || targetPlan.isArchived) {
+            throw AppError.badRequest('This plan is not available.');
+        }
+
+        const running = await this.getRunningPaidPlan(companyId);
+        if (!running) {
+            throw AppError.badRequest('Your current plan is not running, so there is nothing to wait for: choose this plan and pay to start it now.');
+        }
+        const { sub, plan: currentPlan } = running;
+
+        const direction = this.classifyPlanChange(currentPlan, targetPlan);
+        if (direction === 'SAME') throw AppError.conflict(`You are already on ${targetPlan.name}.`);
+        if (direction === 'UPGRADE') {
+            throw AppError.badRequest(`${targetPlan.name} costs more than ${currentPlan.name}, so it is an upgrade: pay now to switch immediately.`);
+        }
+
+        // Already scheduled: nothing to do (double click / retry).
+        if (sub.scheduledPlanId && String(sub.scheduledPlanId) === String(targetPlan._id) && sub.scheduledChangeSource === 'COMPANY') {
+            return { subscription: sub, plan: targetPlan };
+        }
+
+        await this.assertWithinPlanLimits(companyId, targetPlanId);
+
+        const replaced = sub.scheduledPlanId;
+        sub.scheduledPlanId = new Types.ObjectId(targetPlanId);
+        sub.scheduledChangeSource = 'COMPANY';
+        sub.scheduledChangeRequiresPayment = true;
+        sub.scheduledChangeRequestedAt = new Date();
+        sub.scheduledChangeRequestedBy = new Types.ObjectId(actorId);
+        await sub.save();
+        await this.updateCompanySubscriptionId(companyId, sub._id);
+
+        const effectiveAt = new Date(sub.currentPeriodEnd);
+        await SubscriptionEvent.create({
+            subscriptionId: sub._id,
+            companyId,
+            type: SubscriptionEventType.PLAN_DOWNGRADED,
+            fromPlanId: sub.planId,
+            toPlanId: targetPlan._id,
+            fromStatus: sub.status,
+            toStatus: sub.status,
+            effectiveAt,
+            performedBy: actorId,
+            metadata: {
+                immediate: false,
+                scheduled: true,
+                source: 'COMPANY',
+                requiresPayment: true,
+                replacedScheduledPlanId: replaced ? String(replaced) : undefined,
+                message: `Company scheduled ${targetPlan.name} to start after ${currentPlan.name} ends; paid when it starts.`,
+            },
+        });
+
+        void Promise.resolve()
+            .then(() => AuditLogService.log({
+            action: AuditAction.SUBSCRIPTION_DOWNGRADED,
+            actorId,
+            companyId,
+            success: true,
+            description: `Scheduled downgrade from ${currentPlan.name} to ${targetPlan.name}, starting ${effectiveAt.toISOString().slice(0, 10)} (payment due then)`,
+            metadata: { scheduled: true, fromPlanId: String(sub.planId), toPlanId: targetPlanId, effectiveAt, requiresPayment: true },
+        }))
+            .catch(() => {});
+
+        return { subscription: sub, plan: targetPlan };
+    }
+
+    /** Withdraws a scheduled plan change before it starts. A company can only withdraw its own. */
+    public static async cancelScheduledPlanChange(
+        companyId: string,
+        actorId: string,
+        by: 'COMPANY' | 'SUPER_ADMIN'
+    ): Promise<ISubscriptionDocument | null> {
+        const sub = await this.getActiveSubscriptionDocument(companyId);
+        if (!sub || !sub.scheduledPlanId) return sub;
+        if (by === 'COMPANY' && sub.scheduledChangeSource !== 'COMPANY') {
+            throw AppError.forbidden('This plan change was scheduled by the WorkSphere team. Contact support to change it.');
+        }
+
+        const scheduledPlanId = sub.scheduledPlanId;
+        this.clearScheduledChange(sub);
+        await sub.save();
+
+        await SubscriptionEvent.create({
+            subscriptionId: sub._id,
+            companyId,
+            type: SubscriptionEventType.SCHEDULED_CHANGE_CANCELLED,
+            fromPlanId: sub.planId,
+            toPlanId: scheduledPlanId,
+            fromStatus: sub.status,
+            toStatus: sub.status,
+            effectiveAt: new Date(),
+            performedBy: actorId,
+            metadata: { source: by },
+        });
+
+        void Promise.resolve()
+            .then(() => AuditLogService.log({
+            action: AuditAction.SUBSCRIPTION_DOWNGRADED,
+            actorId,
+            companyId,
+            success: true,
+            description: 'Scheduled plan change cancelled',
+            metadata: { cancelledScheduledPlanId: String(scheduledPlanId), by },
+        }))
+            .catch(() => {});
+
+        return sub;
+    }
+
     /**
      * Invalidate all subscription and entitlement caches for a company.
      */
@@ -135,11 +318,11 @@ export class SubscriptionService {
         opts?: { periodStart?: Date; durationDays?: number }
     ): Promise<ISubscriptionDocument> {
         const company = await Company.findById(companyId);
-        if (!company) throw new Error('Company not found');
+        if (!company) throw AppError.notFound('Company not found');
 
         const plan = await Plan.findById(planId);
-        if (!plan) throw new Error('Plan not found');
-        if (!plan.isActive || plan.isArchived) throw new Error('Cannot subscribe to inactive plan');
+        if (!plan) throw AppError.notFound('Plan not found');
+        if (!plan.isActive || plan.isArchived) throw AppError.badRequest('Cannot subscribe to inactive plan');
 
         const existingSub = await this.getActiveSubscriptionDocument(companyId);
         if (
@@ -148,21 +331,38 @@ export class SubscriptionService {
                 existingSub.status as any
             )
         ) {
-            throw new Error('Company already has an active subscription');
+            throw AppError.conflict('Company already has an active subscription');
         }
 
         const now = opts?.periodStart || new Date();
         const endDate = this.calculatePeriodEnd(now, plan.billingCycle || 'MONTHLY', opts?.durationDays);
 
-        const subscription = await Subscription.create({
-            companyId,
-            planId,
-            status: SubscriptionStatus.ACTIVE,
-            startedAt: now,
-            currentPeriodStart: now,
-            currentPeriodEnd: endDate,
-            cancelAtPeriodEnd: false,
-        });
+        // companyId is unique: a lapsed (past-due / cancelled / expired) record is
+        // reused instead of inserting a second one, which would fail.
+        const lapsed = await Subscription.findOne({ companyId });
+        let subscription: ISubscriptionDocument;
+        if (lapsed) {
+            lapsed.planId = planId as any;
+            lapsed.status = SubscriptionStatus.ACTIVE;
+            lapsed.startedAt = now;
+            lapsed.currentPeriodStart = now;
+            lapsed.currentPeriodEnd = endDate;
+            lapsed.cancelAtPeriodEnd = false;
+            SubscriptionService.clearScheduledChange(lapsed);
+            lapsed.isComplimentary = false;
+            lapsed.pricingOverride = null;
+            subscription = await lapsed.save();
+        } else {
+            subscription = await Subscription.create({
+                companyId,
+                planId,
+                status: SubscriptionStatus.ACTIVE,
+                startedAt: now,
+                currentPeriodStart: now,
+                currentPeriodEnd: endDate,
+                cancelAtPeriodEnd: false,
+            });
+        }
 
         await this.updateCompanySubscriptionId(companyId, subscription._id);
 
@@ -200,11 +400,11 @@ export class SubscriptionService {
         opts?: { reason?: string; durationDays?: number; periodEnd?: Date }
     ): Promise<ISubscriptionDocument> {
         const company = await Company.findById(companyId);
-        if (!company) throw new Error('Company not found');
+        if (!company) throw AppError.notFound('Company not found');
 
         const targetPlan = await Plan.findById(targetPlanId);
-        if (!targetPlan) throw new Error('Target plan not found');
-        if (!targetPlan.isActive || targetPlan.isArchived) throw new Error('Target plan is not active');
+        if (!targetPlan) throw AppError.notFound('Target plan not found');
+        if (!targetPlan.isActive || targetPlan.isArchived) throw AppError.badRequest('Target plan is not active');
 
         const now = new Date();
         const endDate = opts?.periodEnd
@@ -235,7 +435,7 @@ export class SubscriptionService {
             activeSub.currentPeriodStart = now;
             activeSub.currentPeriodEnd = endDate;
             activeSub.cancelAtPeriodEnd = false;
-            activeSub.scheduledPlanId = undefined;
+            SubscriptionService.clearScheduledChange(activeSub);
             activeSub.isComplimentary = true;
             activeSub.complimentaryReason = opts?.reason || 'Complimentary plan granted by SuperAdmin';
             activeSub.complimentaryGrantedBy = new Types.ObjectId(adminId);
@@ -299,8 +499,8 @@ export class SubscriptionService {
         pricingOverride?: number | null
     ) {
         const targetPlan = await Plan.findById(targetPlanId);
-        if (!targetPlan) throw new Error('Target plan not found');
-        if (!targetPlan.isActive || targetPlan.isArchived) throw new Error('Target plan is not active');
+        if (!targetPlan) throw AppError.notFound('Target plan not found');
+        if (!targetPlan.isActive || targetPlan.isArchived) throw AppError.badRequest('Target plan is not active');
 
         const activeSub = await this.getActiveSubscriptionDocument(companyId);
 
@@ -310,7 +510,7 @@ export class SubscriptionService {
         }
 
         if (activeSub.planId.toString() === targetPlanId.toString() && !activeSub.scheduledPlanId) {
-            throw new Error('Company is already on this plan');
+            throw AppError.conflict('Company is already on this plan');
         }
 
         const currentPlan = await Plan.findById(activeSub.planId);
@@ -332,7 +532,7 @@ export class SubscriptionService {
 
                 if (planLimit && planLimit.enabled && planLimit.limitType === 'LIMITED' && planLimit.value !== null) {
                     if (userCount > planLimit.value) {
-                        throw new Error(`Downgrade blocked — current user count (${userCount}) exceeds the target plan limit of ${planLimit.value}.`);
+                        throw AppError.badRequest(`Downgrade blocked — current user count (${userCount}) exceeds the target plan limit of ${planLimit.value}.`);
                     }
                 }
             }
@@ -342,7 +542,7 @@ export class SubscriptionService {
             const previousPlanId = activeSub.planId;
             activeSub.planId = new Types.ObjectId(targetPlanId);
             activeSub.status = SubscriptionStatus.ACTIVE;
-            activeSub.scheduledPlanId = undefined; // Clear any pending scheduled plan change
+            SubscriptionService.clearScheduledChange(activeSub);
 
             // Reset pricingOverride unless explicitly provided (SuperAdmin custom pricing)
             // or the plan is complimentary
@@ -388,6 +588,10 @@ export class SubscriptionService {
         } else {
             // Next cycle change
             activeSub.scheduledPlanId = new Types.ObjectId(targetPlanId);
+            activeSub.scheduledChangeSource = 'SUPER_ADMIN';
+            activeSub.scheduledChangeRequiresPayment = false;
+            activeSub.scheduledChangeRequestedAt = new Date();
+            activeSub.scheduledChangeRequestedBy = Types.ObjectId.isValid(adminId) ? new Types.ObjectId(adminId) : null;
             await activeSub.save();
             await this.updateCompanySubscriptionId(companyId, activeSub._id);
 
@@ -404,16 +608,18 @@ export class SubscriptionService {
                 metadata: { immediate: false, reason, message: 'Plan change scheduled for next billing cycle' },
             });
 
-            await SubscriptionEntitlementSyncService.sync({
-                companyId,
-                fromPlanId: activeSub.planId,
-                toPlanId: targetPlanId,
-                actorId: adminId,
+            // Only record it: entitlements change when the plan actually switches (reconcileScheduledSubscription).
+            // Syncing here revoked the lost features immediately, on the day the change was scheduled.
+            void Promise.resolve()
+            .then(() => AuditLogService.log({
                 action: isUpgrade ? AuditAction.SUBSCRIPTION_UPGRADED : AuditAction.SUBSCRIPTION_DOWNGRADED,
-                reason,
-                effectiveDate: activeSub.currentPeriodEnd,
-                metadata: { immediate: false, scheduled: true, effectiveAt: activeSub.currentPeriodEnd },
-            });
+                actorId: adminId,
+                companyId,
+                success: true,
+                description: `Plan change to ${targetPlan.name} scheduled for ${new Date(activeSub.currentPeriodEnd).toISOString().slice(0, 10)}`,
+                metadata: { immediate: false, scheduled: true, effectiveAt: activeSub.currentPeriodEnd, reason },
+            }))
+            .catch(() => {});
 
             return activeSub;
         }
@@ -440,12 +646,12 @@ export class SubscriptionService {
         }
     ): Promise<ISubscriptionDocument> {
         const targetPlan = await Plan.findById(targetPlanId);
-        if (!targetPlan) throw new Error('Target plan not found');
-        if (!targetPlan.isActive || targetPlan.isArchived) throw new Error('Target plan is not active');
+        if (!targetPlan) throw AppError.notFound('Target plan not found');
+        if (!targetPlan.isActive || targetPlan.isArchived) throw AppError.badRequest('Target plan is not active');
 
         const now = new Date();
         const company = await Company.findById(companyId);
-        if (!company) throw new Error('Company not found');
+        if (!company) throw AppError.notFound('Company not found');
 
         const activeSub = await this.getActiveSubscriptionDocument(companyId);
 
@@ -514,7 +720,7 @@ export class SubscriptionService {
         activeSub.currentPeriodStart = now;
         activeSub.currentPeriodEnd = endDate;
         activeSub.cancelAtPeriodEnd = false;
-        activeSub.scheduledPlanId = undefined;
+        SubscriptionService.clearScheduledChange(activeSub);
         activeSub.isComplimentary = isComplimentary;
         activeSub.complimentaryReason = isComplimentary ? (opts?.reason || 'Complimentary plan granted by SuperAdmin') : undefined;
         activeSub.complimentaryGrantedBy = isComplimentary ? new Types.ObjectId(adminId) : undefined;
@@ -575,6 +781,11 @@ export class SubscriptionService {
             return null;
         }
 
+        // Company-scheduled downgrade: starts when the company pays for it (payment activates it).
+        if (sub.scheduledChangeRequiresPayment) {
+            return null;
+        }
+
         const now = new Date();
         if (now < new Date(sub.currentPeriodEnd)) {
             return null; // Not due yet
@@ -591,7 +802,7 @@ export class SubscriptionService {
         );
 
         sub.planId = targetPlanId;
-        sub.scheduledPlanId = undefined;
+        SubscriptionService.clearScheduledChange(sub);
         sub.currentPeriodStart = newPeriodStart;
         sub.currentPeriodEnd = newPeriodEnd;
         await sub.save();
@@ -629,8 +840,8 @@ export class SubscriptionService {
         reason?: string
     ) {
         const sub = await Subscription.findOne({ companyId });
-        if (!sub) throw new Error('Subscription not found');
-        if (sub.status !== SubscriptionStatus.ACTIVE) throw new Error('Can only pause active subscriptions');
+        if (!sub) throw AppError.notFound('Subscription not found');
+        if (sub.status !== SubscriptionStatus.ACTIVE) throw AppError.badRequest('Can only pause active subscriptions');
 
         const applyNow = !pauseFrom || pauseFrom <= new Date();
 
@@ -671,7 +882,7 @@ export class SubscriptionService {
         resumeImmediate: boolean
     ) {
         const sub = await Subscription.findOne({ companyId });
-        if (!sub) throw new Error('Subscription not found');
+        if (!sub) throw AppError.notFound('Subscription not found');
 
         if (resumeImmediate && sub.status === SubscriptionStatus.PAUSED) {
             sub.status = SubscriptionStatus.ACTIVE;
@@ -705,13 +916,25 @@ export class SubscriptionService {
         companyId: string,
         adminId: string,
         cancelImmediate: boolean,
-        reason?: string
+        reason?: string,
+        effectiveAt?: string
     ) {
-        const sub = await Subscription.findOne({ companyId });
-        if (!sub) throw new Error('Subscription not found');
+        const sub = (await this.getActiveSubscriptionDocument(companyId)) || (await Subscription.findOne({ companyId }));
+        if (!sub) throw AppError.notFound('Subscription not found');
 
-        if (cancelImmediate) {
-            sub.status = SubscriptionStatus.CANCELLED;
+        // ── Stop at an exact moment ────────────────────────────────────────────
+        if (effectiveAt) {
+            const at = new Date(effectiveAt);
+            if (Number.isNaN(at.getTime())) throw AppError.badRequest('Invalid stop date and time.');
+            if (at.getTime() <= Date.now() + 5000) {
+                throw AppError.badRequest('The stop time must be in the future. Use "Stop now" to stop immediately.');
+            }
+            if (![SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING, SubscriptionStatus.PAUSED, SubscriptionStatus.PAST_DUE].includes(sub.status)) {
+                throw AppError.badRequest(`This subscription is already ${String(sub.status).toLowerCase()}.`);
+            }
+
+            sub.scheduledCancelAt = at;
+            sub.scheduledCancelBy = new Types.ObjectId(adminId);
             sub.cancelAtPeriodEnd = false;
             sub.cancellationReason = reason;
             await sub.save();
@@ -720,22 +943,25 @@ export class SubscriptionService {
                 subscriptionId: sub._id,
                 companyId,
                 type: SubscriptionEventType.SUBSCRIPTION_CANCELLED,
-                fromStatus: SubscriptionStatus.ACTIVE,
-                toStatus: SubscriptionStatus.CANCELLED,
-                effectiveAt: new Date(),
+                effectiveAt: at,
                 performedBy: adminId,
-                metadata: { immediate: true, reason },
+                metadata: { immediate: false, scheduled: true, scheduledFor: at.toISOString(), reason },
             });
 
-            await SubscriptionEntitlementSyncService.sync({
-                companyId,
-                toPlanId: sub.planId,
-                actorId: adminId,
-                action: AuditAction.SUBSCRIPTION_CANCELLED,
-                reason,
-                effectiveDate: new Date(),
-            });
-        } else {
+            SubscriptionScheduledStopService.armTimer(String(sub._id), at);
+            SubscriptionScheduledStopService.notify(companyId, 'scheduled', at).catch((err) =>
+                console.error('[Subscription] scheduled-stop notice failed:', err?.message)
+            );
+            return sub;
+        }
+
+        if (cancelImmediate) {
+            await SubscriptionScheduledStopService.executeStop(sub._id, { actorId: adminId, reason });
+            return Subscription.findById(sub._id);
+        }
+
+        // ── Cancel at the end of the current billing period ────────────────────
+        {
             sub.cancelAtPeriodEnd = true;
             sub.cancellationReason = reason;
             await sub.save();
@@ -771,6 +997,137 @@ export class SubscriptionService {
      *  - Last 20 subscription events
      * Returns null if no subscription exists (not an error).
      */
+    /**
+     * Super admin "Renew" for a company whose subscription was stopped / is ending:
+     *  - stop scheduled but not reached yet  → remove the scheduled stop (plan just continues)
+     *  - stopped before its paid due date    → reactivate, continuing until the ORIGINAL due date (no payment)
+     *  - paid period already over            → 402: the company must pay (its admins are asked to renew)
+     */
+    static async renewSubscription(companyId: string, adminId: string) {
+        if (!companyId || !Types.ObjectId.isValid(companyId)) throw AppError.badRequest('Invalid company id');
+        const sub = await Subscription.findOne({ companyId: new Types.ObjectId(companyId) }).sort({ updatedAt: -1, createdAt: -1 });
+        if (!sub) throw AppError.notFound('This company has never had a subscription. Assign a plan instead.');
+
+        const now = new Date();
+        const periodEnd = sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd) : null;
+        const paidTimeLeft = !!periodEnd && periodEnd.getTime() > now.getTime();
+        const live = [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING, SubscriptionStatus.PAUSED].includes(sub.status);
+
+        // 1. Still running but set to stop → just remove the stop.
+        if (live && paidTimeLeft && (sub.scheduledCancelAt || sub.cancelAtPeriodEnd)) {
+            const updated = await this.removeScheduledStop(companyId, adminId);
+            return { outcome: 'STOP_REMOVED' as const, subscription: updated, activeUntil: periodEnd };
+        }
+        if (live && paidTimeLeft) {
+            throw AppError.conflict(`This subscription is already active until ${periodEnd!.toDateString()}.`);
+        }
+
+        // 2. Stopped before the due date → continue until the original due date.
+        if (paidTimeLeft) {
+            const fromStatus = sub.status;
+            sub.status = SubscriptionStatus.ACTIVE;
+            sub.cancelledAt = null;
+            sub.scheduledCancelAt = null;
+            sub.scheduledCancelBy = null;
+            sub.cancelAtPeriodEnd = false;
+            sub.pausedAt = null;
+            sub.resumeAt = null;
+            await sub.save();
+            await this.updateCompanySubscriptionId(sub.companyId, sub._id);
+            SubscriptionScheduledStopService.clearTimer(String(sub._id));
+
+            await SubscriptionEvent.create({
+                subscriptionId: sub._id,
+                companyId,
+                type: SubscriptionEventType.SUBSCRIPTION_REACTIVATED,
+                fromStatus,
+                toStatus: SubscriptionStatus.ACTIVE,
+                toPlanId: sub.planId,
+                effectiveAt: now,
+                performedBy: adminId,
+                metadata: { resumedUntil: periodEnd, reason: 'Renewed after stop — continues until the original due date' },
+            });
+
+            await SubscriptionEntitlementSyncService.sync({
+                companyId,
+                toPlanId: sub.planId,
+                actorId: adminId,
+                action: AuditAction.SUBSCRIPTION_CREATED,
+                reason: 'Subscription reactivated until original due date',
+                effectiveDate: now,
+                metadata: { reactivated: true, activeUntil: periodEnd },
+            } as any).catch((err) => console.error('[Subscription] reactivation entitlement sync failed:', err?.message));
+
+            SubscriptionScheduledStopService.notify(companyId, 'reactivated', periodEnd!).catch(() => {});
+            return { outcome: 'RESUMED' as const, subscription: sub, activeUntil: periodEnd };
+        }
+
+        // 3. Paid period is over → payment needed.
+        if (periodEnd) {
+            SubscriptionScheduledStopService.notify(companyId, 'payment_required', periodEnd).catch(() => {});
+        }
+        throw new AppError(
+            `The paid period ended on ${periodEnd ? periodEnd.toDateString() : 'an earlier date'}, so renewing needs a new payment. ` +
+                `The company admins have been asked to renew from Billing.`,
+            402,
+            { code: 'PAYMENT_REQUIRED', periodEnd }
+        );
+    }
+
+    /** Removes a scheduled stop (and any pending cancel-at-period-end). */
+    static async removeScheduledStop(companyId: string, adminId: string) {
+        const sub = await this.getActiveSubscriptionDocument(companyId);
+        if (!sub) throw AppError.notFound('No active subscription found for this company.');
+        if (!sub.scheduledCancelAt && !sub.cancelAtPeriodEnd) {
+            throw AppError.badRequest('This subscription has no scheduled stop.');
+        }
+
+        const previous = sub.scheduledCancelAt ?? sub.currentPeriodEnd;
+        sub.scheduledCancelAt = null;
+        sub.scheduledCancelBy = null;
+        sub.cancelAtPeriodEnd = false;
+        await sub.save();
+        SubscriptionScheduledStopService.clearTimer(String(sub._id));
+
+        await SubscriptionEvent.create({
+            subscriptionId: sub._id,
+            companyId,
+            type: SubscriptionEventType.SUBSCRIPTION_REACTIVATED,
+            effectiveAt: new Date(),
+            performedBy: adminId,
+            metadata: { scheduledStopRemoved: true, previousStopAt: previous },
+        });
+
+        SubscriptionScheduledStopService.notify(companyId, 'unscheduled', new Date()).catch(() => {});
+        return sub;
+    }
+
+    /** Recent subscription events for a company (newest first), with plans and actor populated. */
+    static async getSubscriptionEvents(companyId: string, limit = 50) {
+        return SubscriptionEvent.find({ companyId: new Types.ObjectId(companyId) })
+            .sort({ effectiveAt: -1, createdAt: -1 })
+            .limit(limit)
+            .populate('fromPlanId', 'name code price billingCycle')
+            .populate('toPlanId', 'name code price billingCycle')
+            .populate('performedBy', 'name email')
+            .lean();
+    }
+
+    /**
+     * When a company has no live subscription (stopped / cancelled / expired), still return the
+     * last subscription and its history so admins can see what happened and when it stopped.
+     */
+    static async getLastSubscriptionWithHistory(companyId: string) {
+        if (!companyId || !Types.ObjectId.isValid(companyId)) return { lastSubscription: null, events: [] };
+        const lastSubscription = await Subscription.findOne({ companyId: new Types.ObjectId(companyId) })
+            .sort({ updatedAt: -1, createdAt: -1 })
+            .populate('planId', 'name code price billingCycle description isActive')
+            .populate('scheduledPlanId', 'name code price billingCycle description isActive')
+            .lean();
+        const events = await this.getSubscriptionEvents(companyId);
+        return { lastSubscription, events };
+    }
+
     static async getCompanySubscription(companyId: string) {
         // If scheduled rollover has arrived, perform durable transition first
         try {
@@ -789,14 +1146,7 @@ export class SubscriptionService {
 
         if (!sub) return null;
 
-        // Fetch recent subscription events for this company
-        const events = await SubscriptionEvent.find({ companyId: new Types.ObjectId(companyId) })
-            .sort({ createdAt: -1 })
-            .limit(20)
-            .populate('fromPlanId', 'name code price billingCycle')
-            .populate('toPlanId', 'name code price billingCycle')
-            .populate('performedBy', 'name email')
-            .lean();
+        const events = await this.getSubscriptionEvents(companyId);
 
         return {
             subscription: sub,

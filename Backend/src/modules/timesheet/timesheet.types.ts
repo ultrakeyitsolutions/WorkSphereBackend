@@ -52,6 +52,9 @@ export interface AnomalyRecord {
     duration?: number;
     taskId?: string | null;
     projectId?: string | null;
+    /** Set on company-wide anomaly lists so each row says whose day it is */
+    userId?: string;
+    employeeName?: string;
 }
 
 // ─── Productivity Metrics (one user x one calendar day) ──────────────────────
@@ -146,6 +149,10 @@ export interface TimesheetDayData extends ProductivityMetrics {
     date: string; // YYYY-MM-DD
     checkInTime: string | null;  // ISO
     checkOutTime: string | null; // ISO (or null if still checked in)
+    /** Attendance record for the day (null when the person never checked in) */
+    attendanceId: string | null;
+    /** Check-in / check-out were changed by an admin */
+    isEdited: boolean;
     timesheetHealth: TimesheetHealthSummary;
     anomalies: AnomalyRecord[];
     /** Chronological activity events for the day */
@@ -171,6 +178,19 @@ export interface TimesheetUserSummary {
     totalInefficientHours: 0;
     totalOvertimeHours: number;
     totalWorkHours: number;
+    /** totalProductionHours / totalWorkHours × 100 */
+    totalProductivityScore: number;
+    /** Days in the range with any time recorded */
+    daysWorked: number;
+    /** Approval record overlapping the requested period (null = not submitted / draft) */
+    approval: {
+        id: string;
+        status: TimesheetApprovalStatus;
+        periodStart: string;
+        periodEnd: string;
+        submittedAt: string | null;
+        rejectionReason: string | null;
+    } | null;
 }
 
 // ─── Full Timesheet Response ──────────────────────────────────────────────────
@@ -185,6 +205,9 @@ export interface TimesheetResponse {
     grandTotalMeetingHours: 0;
     grandTotalOvertimeHours: number;
     grandTotalWorkHours: number;
+    /** grandTotalProductionHours / grandTotalWorkHours × 100 */
+    grandProductivityScore: number;
+    timezone: string;
     pagination: {
         page: number;
         pageSize: number;

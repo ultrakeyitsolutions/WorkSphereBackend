@@ -30,6 +30,11 @@ import globalSearchRouter from '../src/modules/super-admin/global-search/global-
 
 // ─── Mock all Mongoose models ─────────────────────────────────────────────────
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
     Company: {
         aggregate: vi.fn(),
@@ -104,10 +109,12 @@ vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => ({
     default: {
         find: vi.fn(),
         countDocuments: vi.fn(),
+        findOne: vi.fn().mockResolvedValue(null), // auth middleware membership check
     },
     CompanyMember: {
         find: vi.fn(),
         countDocuments: vi.fn(),
+        findOne: vi.fn().mockResolvedValue(null),
     },
 }));
 

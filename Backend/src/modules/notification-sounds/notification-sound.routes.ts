@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { authenticate } from '../../middleware/auth.middleware';
 import { authorizeRoles } from '../../middleware/authorization.middleware';
 import {
@@ -15,19 +14,13 @@ import {
     setDefaultSound,
     testSound,
 } from './notification-sound.controller';
-import { NOTIFICATION_SOUND_MAX_SIZE_MB } from './notification-sound.constants';
+import { uploadFields } from '../../middleware/upload.middleware';
 
 const router = Router();
 
 // Multer memory storage configuration
-const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: {
-        fileSize: NOTIFICATION_SOUND_MAX_SIZE_MB * 1024 * 1024,
-    },
-});
-
-const uploadAudioMiddleware = upload.fields([
+// Size limit: Super Admin → Storage → Limits (audio).
+const uploadAudioMiddleware = uploadFields([
     { name: 'file', maxCount: 1 },
     { name: 'audio', maxCount: 1 },
 ]);
@@ -72,9 +65,9 @@ router.post('/test', testSound);
 // PATCH  /api/superadmin/notification-sounds/:soundId
 // DELETE /api/superadmin/notification-sounds/:soundId
 router.get('/', getSounds);
-router.post('/', uploadAudioMiddleware, normalizeUploadedFile, uploadSound);
+router.post('/', ...uploadAudioMiddleware, normalizeUploadedFile, uploadSound);
 router.get('/:soundId', getSound);
-router.patch('/:soundId', uploadAudioMiddleware, normalizeUploadedFile, updateSound);
+router.patch('/:soundId', ...uploadAudioMiddleware, normalizeUploadedFile, updateSound);
 router.delete('/:soundId', deleteSound);
 
 export default router;

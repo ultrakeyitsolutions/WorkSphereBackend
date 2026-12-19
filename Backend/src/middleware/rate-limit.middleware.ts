@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { verifyAccessToken } from '../utils/tokens';
 import { env } from '../config/env';
+import { RedisRateLimitStore } from './redis-rate-limit.store';
 
 /**
  * Derives a rate limit key for incoming requests.
@@ -29,13 +30,23 @@ export const getRateLimitKey = (req: Request): string => {
     return `ip:${ipKeyGenerator(clientIp)}`;
 };
 
+const isSuperAdminPath = (req: Request): boolean => {
+    const url = (req.originalUrl || '').toLowerCase();
+    return (
+        url.startsWith('/api/super-admin') ||
+        url.startsWith('/api/superadmin') ||
+        url.startsWith('/api/v1/super-admin') ||
+        url.startsWith('/api/v1/superadmin')
+    );
+};
+
 /**
  * Production general API rate limiter.
  * - Authenticated users get an enterprise allowance (default: 1500 req / 15 min ~ 100 req/min)
  *   keyed by their verified user ID.
  * - Unauthenticated traffic gets a strict IP-based limit (default: 200 req / 15 min ~ 13 req/min)
  *   preventing credential stuffing and scraping without blocking legitimate traffic.
- * - Health checks and Super Admin routes are exempted from the general limiter.
+ * - Health checks are exempt. Super Admin routes get 4x the authenticated allowance.
  * - Targeted logging records detailed client diagnostics on 429 errors.
  */
 export const apiRateLimiter = rateLimit({
@@ -54,10 +65,13 @@ export const apiRateLimiter = rateLimit({
             }
         }
 
-        return (req as any).rateLimitUser
-            ? env.RATE_LIMIT_MAX_AUTH
-            : env.RATE_LIMIT_MAX_UNAUTH;
+        if (!(req as any).rateLimitUser) return env.RATE_LIMIT_MAX_UNAUTH;
+        // Super Admin consoles make many calls: higher allowance, but no longer unlimited.
+        return isSuperAdminPath(req) ? env.RATE_LIMIT_MAX_AUTH * 4 : env.RATE_LIMIT_MAX_AUTH;
     },
+    // Shared by all PM2 workers and kept across restarts (falls back to memory without Redis).
+    store: new RedisRateLimitStore('api'),
+    passOnStoreError: true,
     keyGenerator: (req) => getRateLimitKey(req),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
@@ -69,17 +83,6 @@ export const apiRateLimiter = rateLimit({
 
         // Health check endpoints for AWS ALB / monitoring probes
         if (req.path === '/health' || req.originalUrl === '/health' || req.originalUrl === '/api/health') {
-            return true;
-        }
-
-        // Super Admin routes (already guarded by requireSuperAdmin)
-        const url = req.originalUrl.toLowerCase();
-        if (
-            url.startsWith('/api/super-admin') ||
-            url.startsWith('/api/superadmin') ||
-            url.startsWith('/api/v1/super-admin') ||
-            url.startsWith('/api/v1/superadmin')
-        ) {
             return true;
         }
 
@@ -96,7 +99,7 @@ export const apiRateLimiter = rateLimit({
             ip: req.ip,
             userId: (req as any).rateLimitUser || null,
             method: req.method,
-            url: req.originalUrl,
+            url: String(req.originalUrl || '').replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]'),
             forwardedFor: req.headers['x-forwarded-for'] || null,
             userAgent: req.headers['user-agent'] || null,
         };

@@ -17,6 +17,8 @@ import AttendanceEvent from '../../attendance/attendance-event.model';
 import { AttendanceEventType } from '../../attendance/attendance.types';
 import CompanySettings from '../../companyadmin/settings/company-settings.model';
 import Company from '../../super-admin/companies/company.model';
+import { jobStartupDelayMs } from '../../../utils/background';
+import { withHeartbeat } from '../../../utils/heartbeat';
 
 let schedulerInterval: NodeJS.Timeout | null = null;
 let isJobRunning = false;
@@ -418,13 +420,15 @@ export class EscalationSchedulerJob {
     public static start(intervalMs: number = 60 * 1000): void {
         if (schedulerInterval) return;
 
-        // Run initial tick safely
-        this.processAll().catch((err) => {
-            console.error('[EscalationSchedulerJob] Initial tick error:', err);
-        });
+        // First tick after boot settles, so it doesn't compete with the first requests
+        setTimeout(() => {
+            withHeartbeat('ESCALATIONS', this.processAll()).catch((err) => {
+                console.error('[EscalationSchedulerJob] Initial tick error:', err);
+            });
+        }, jobStartupDelayMs()).unref?.();
 
         schedulerInterval = setInterval(() => {
-            this.processAll().catch((err) => {
+            withHeartbeat('ESCALATIONS', this.processAll()).catch((err) => {
                 console.error('[EscalationSchedulerJob] Interval tick error:', err);
             });
         }, intervalMs);

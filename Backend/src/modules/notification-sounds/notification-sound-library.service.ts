@@ -10,7 +10,6 @@ import {
 import {
     ALLOWED_AUDIO_EXTENSIONS,
     ALLOWED_AUDIO_MIME_TYPES,
-    NOTIFICATION_SOUND_MAX_SIZE_MB,
     DEFAULT_NOTIFICATION_SOUND_ID,
 } from './notification-sound.constants';
 import { StorageConfigurationService } from '../super-admin/storage/storage-config.service';
@@ -18,6 +17,7 @@ import { StorageProviderFactory } from '../../infrastructure/storage/storage-pro
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { NotificationSoundService } from './notification-sound.service';
+import { assertWithinStorageLimit } from '../files/upload-limits';
 
 export class NotificationSoundLibraryService {
     /**
@@ -53,12 +53,7 @@ export class NotificationSoundLibraryService {
             throw new Error('Audio file is required and cannot be empty.');
         }
 
-        const maxBytes = NOTIFICATION_SOUND_MAX_SIZE_MB * 1024 * 1024;
-        if (file.size > maxBytes) {
-            throw new Error(
-                `Audio file size exceeds the maximum allowed limit of ${NOTIFICATION_SOUND_MAX_SIZE_MB}MB.`
-            );
-        }
+        // Size: Super Admin → Storage → Limits (audio), checked in uploadToStorage.
 
         const ext = file.originalname.split('.').pop()?.toLowerCase() || '';
         if (!ALLOWED_AUDIO_EXTENSIONS.includes(ext)) {
@@ -83,6 +78,8 @@ export class NotificationSoundLibraryService {
         file: Express.Multer.File,
         soundId: string
     ): Promise<{ storageKey: string; fileUrl: string }> {
+        // Storage settings' audio limit applies on top of the route's own cap.
+        await assertWithinStorageLimit(file.size, 'audio');
         const activeConfig = await StorageConfigurationService.getActiveConfiguration();
         const basePath = (activeConfig?.configuration?.basePath || 'worksphere').replace(/^\/+|\/+$/g, '');
         const sanitizedOriginal = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');

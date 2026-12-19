@@ -32,6 +32,8 @@ export const createMessageSchema = z.object({
         messageType: z.enum(['TEXT', 'IMAGE', 'DOCUMENT', 'AUDIO', 'VIDEO']).default('TEXT'),
         text: z.string().optional().nullable(),
         fileId: z.string().optional().nullable(),
+        replyToId: z.string().optional().nullable(),
+        forwarded: z.boolean().optional(),
         audioMetadata: z.object({
             duration: z.number().optional(),
             mimeType: z.string().optional(),
@@ -44,5 +46,15 @@ export const createMessageSchema = z.object({
 export const messageParamSchema = z.object({
     params: z.object({
         messageId: z.string().min(1, 'messageId is required'),
+    }),
+});
+
+export const messageReactionSchema = z.object({
+    params: z.object({
+        messageId: z.string().min(1, 'messageId is required'),
+    }),
+    body: z.object({
+        // null / empty removes the caller's reaction
+        emoji: z.string().max(16).optional().nullable(),
     }),
 });

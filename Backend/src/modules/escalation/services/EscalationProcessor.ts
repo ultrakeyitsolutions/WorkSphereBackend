@@ -8,7 +8,7 @@ import {
 } from '../constants/escalation.constants';
 import { IEscalationRuleDocument } from '../types/escalation.types';
 import LeaveRequest from '../../attendance/leave.model';
-import Holiday from '../../attendance/holiday.model';
+import { HolidayResolver } from '../../attendance/holiday-resolver';
 import AttendanceAdjustment from '../../attendance/attendance-adjustment.model';
 import { AdjustmentStatus } from '../../attendance/attendance.types';
 
@@ -79,10 +79,9 @@ export class EscalationProcessor {
         }
 
         // 2. Check Company Holiday for this date
-        const holiday = await Holiday.findOne({
-            companyId: companyObjId,
-            date: eventDate,
-        }).lean();
+        // Published holidays that apply to this person (scope, optional picks, yearly repeats); half days don't exempt
+        const { holiday: dayHoliday } = await HolidayResolver.resolveDay(companyId, employeeId, eventDate);
+        const holiday = dayHoliday && !dayHoliday.isHalfDay ? dayHoliday : null;
 
         if (holiday) {
             return {

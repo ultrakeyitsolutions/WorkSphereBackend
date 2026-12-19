@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../utils/regex';
 import { Request } from 'express';
 import { AuditLog } from './audit-log.model';
 import { AuditAction } from './audit-log.types';
@@ -75,7 +76,7 @@ export class AuditLogService {
         const query: Record<string, any> = {};
 
         if (filters.action) query.action = filters.action;
-        if (filters.actorEmail) query.actorEmail = { $regex: filters.actorEmail, $options: 'i' };
+        if (filters.actorEmail) query.actorEmail = buildSearchRegex(filters.actorEmail);
         if (filters.companyId) query.companyId = new Types.ObjectId(filters.companyId);
         if (filters.success !== undefined)
             query.success = filters.success === 'true';

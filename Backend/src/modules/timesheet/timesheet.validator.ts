@@ -80,7 +80,8 @@ export const anomaliesQuerySchema = z.object({
     query: z.object({
         startDate:  dateStringSchema,
         endDate:    dateStringSchema,
-        employeeId: optionalObjectId
+        employeeId: optionalObjectId,
+        projectId:  optionalObjectId
     }).refine(data => data.startDate <= data.endDate, {
         message: 'startDate must be on or before endDate',
         path: ['startDate']
@@ -131,18 +132,23 @@ export const rejectTimesheetSchema = z.object({
 
 // ─── Correction ───────────────────────────────────────────────────────────────
 
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a time like 09:30');
+
+/** Admin fixes check-in / check-out for one employee-day. Times are in the company timezone. */
 export const correctionSchema = z.object({
     body: z.object({
-        userId:        z.string().min(1, 'userId is required'),
-        attendanceId:  optionalObjectId,
-        trackingId:    optionalObjectId,
-        activityId:    optionalObjectId,
-        fieldChanged:  z.string().min(1, 'fieldChanged is required').max(100),
-        originalValue: z.any(),
-        newValue:      z.any(),
-        reason:        z.string().min(1, 'Reason is required').max(2000)
-    }).refine(
-        data => data.attendanceId || data.trackingId || data.activityId,
-        { message: 'One of attendanceId, trackingId, or activityId is required' }
-    )
+        userId:   z.string().regex(/^[0-9a-fA-F]{24}$/, 'Choose an employee'),
+        date:     dateStringSchema,
+        checkIn:  hhmm.nullable().optional(),
+        checkOut: hhmm.nullable().optional(),
+        reason:   z.string().trim().min(3, 'Please give a short reason').max(1000)
+    }).refine(d => d.checkIn || d.checkOut, { message: 'Enter a check-in or check-out time', path: ['checkIn'] })
+});
+
+export const approvalsListSchema = z.object({
+    query: z.object({
+        status:   z.enum(['SUBMITTED', 'APPROVED', 'REJECTED', 'LOCKED']).optional(),
+        page:     z.coerce.number().int().min(1).default(1),
+        pageSize: z.coerce.number().int().min(1).max(100).default(20)
+    })
 });

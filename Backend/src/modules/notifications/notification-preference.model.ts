@@ -31,7 +31,7 @@ const notificationPreferenceSchema = new Schema<INotificationPreference>(
         enabled: { type: Boolean, default: true },
         channels: {
             inApp: { type: Boolean, default: true },
-            push: { type: Boolean, default: false },
+            push: { type: Boolean, default: true },
             email: { type: Boolean, default: false },
         },
         style: { type: String, default: 'INFO' },

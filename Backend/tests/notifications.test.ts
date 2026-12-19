@@ -211,6 +211,52 @@ describe('WorkSphere Desktop & In-App Notification System Audit', () => {
         });
     });
 
+    describe('3b. Per-channel delivery choices', () => {
+        it('in-app off: kept out of the inbox (no unread count) but still pushed', async () => {
+            vi.spyOn(NotificationPreferenceService.prototype, 'getEffectivePreference').mockResolvedValue({
+                enabled: true,
+                channels: { inApp: false, push: true, email: false },
+                titleTemplate: '',
+                messageTemplate: '',
+                style: 'INFO',
+            });
+            let savedDocs: any[] = [];
+            vi.spyOn(NotificationRepository, 'createMany').mockImplementation(async (docs: any[]) => {
+                savedDocs = docs;
+                return docs.map((d) => ({ ...d, _id: new Types.ObjectId() })) as any;
+            });
+            const deliverSpy = vi.spyOn(SocketNotificationChannel, 'deliverNotification').mockImplementation(() => {});
+            const countSpy = vi.spyOn(NotificationRepository, 'countUnread').mockResolvedValue(0);
+
+            await service.publish({ type: 'CHAT_MESSAGE', companyId: testCompanyId, actorId: testActorId, recipientIds: [testRecipientId] });
+
+            expect(savedDocs[0].inInbox).toBe(false);
+            expect(deliverSpy).toHaveBeenCalled(); // push / desktop pop-up still goes out
+            expect(countSpy).not.toHaveBeenCalled();
+        });
+
+        it('a type with every channel off counts as not sent', async () => {
+            vi.restoreAllMocks();
+            vi.spyOn(NotificationRepository, 'getPreference').mockResolvedValue({
+                enabled: true,
+                channels: { inApp: false, push: false, email: false },
+            } as any);
+            const pref = await new NotificationPreferenceService().getEffectivePreference(testCompanyId, 'CHAT_MESSAGE' as any);
+            expect(pref.enabled).toBe(false);
+        });
+
+        it('stored channels are respected (not forced back on)', async () => {
+            vi.restoreAllMocks();
+            vi.spyOn(NotificationRepository, 'getPreference').mockResolvedValue({
+                enabled: true,
+                channels: { inApp: true, push: false, email: true },
+            } as any);
+            const pref = await new NotificationPreferenceService().getEffectivePreference(testCompanyId, 'CHAT_MESSAGE' as any);
+            expect(pref.channels).toEqual({ inApp: true, push: false, email: true });
+            expect(pref.enabled).toBe(true);
+        });
+    });
+
     describe('4. Idempotency & Duplicate Prevention', () => {
         it('should skip duplicate eventId for the same recipient', async () => {
             const eventId = 'unique-event-xyz-123';

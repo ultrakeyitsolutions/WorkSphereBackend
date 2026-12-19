@@ -1,4 +1,4 @@
-import { getRedisClient } from '../../../config/redis';
+import { getRedisClient, createSubscriberConnection } from '../../../config/redis';
 import { getSocketServer } from '../../../sockets/socket-server';
 
 export const SUPERADMIN_NOTIFICATION_REDIS_CHANNEL = 'worksphere:superadmin:notifications';
@@ -29,7 +29,7 @@ export class SuperAdminNotificationRedisService {
                 return;
             }
 
-            const subscriber = redis.duplicate();
+            const subscriber = createSubscriberConnection('SuperAdminRedis');
 
             subscriber.subscribe(SUPERADMIN_NOTIFICATION_REDIS_CHANNEL, (err) => {
                 if (err) {
@@ -49,10 +49,6 @@ export class SuperAdminNotificationRedisService {
                         console.warn('[SuperAdminRedis] Failed parsing pub/sub message:', parseErr?.message);
                     }
                 }
-            });
-
-            subscriber.on('error', (err) => {
-                console.warn('[SuperAdminRedis] Subscriber error:', err?.message);
             });
         } catch (err: any) {
             console.warn('[SuperAdminRedis] Redis subscriber initialization skipped:', err?.message);

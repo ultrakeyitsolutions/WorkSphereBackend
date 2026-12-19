@@ -1,3 +1,5 @@
+import { CompanyDataService } from './company-data.service';
+import { CompanyOverviewService } from './company-overview.service';
 import { Request, Response } from 'express';
 import { DashboardCompaniesService } from './dashboard-companies.service';
 import { getPaginationParams } from '../shared/pagination.util';
@@ -48,6 +50,33 @@ export class DashboardCompaniesController {
         } catch (error: any) {
             const statusCode = error instanceof AppError ? error.statusCode : 500;
             return sendError(res, error.message || 'Failed to get company statistics', statusCode);
+        }
+    }
+
+    /** GET /api/superadmin/companies/:companyId/export — ZIP of CSVs (secrets left out) */
+    public static async exportCompanyData(req: Request, res: Response): Promise<Response | void> {
+        try {
+            const actorUserId = (req as any).user?.userId || '';
+            const { filename, zip } = await CompanyDataService.exportCompany(String(req.params.companyId), actorUserId);
+            res.setHeader('Content-Type', 'application/zip');
+            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+            res.setHeader('Content-Length', String(zip.length));
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(zip);
+        } catch (error: any) {
+            const statusCode = error instanceof AppError ? error.statusCode : 500;
+            return sendError(res, error.message || 'Failed to export company data', statusCode);
+        }
+    }
+
+    /** GET /api/superadmin/companies/:companyId/overview — storage, teams, task health, recent activity */
+    public static async getCompanyOverview(req: Request, res: Response): Promise<Response> {
+        try {
+            const data = await CompanyOverviewService.getOverview(String(req.params.companyId));
+            return sendSuccess(res, 'Company overview', data);
+        } catch (error: any) {
+            const statusCode = error instanceof AppError ? error.statusCode : 500;
+            return sendError(res, error.message || 'Failed to get company overview', statusCode);
         }
     }
 

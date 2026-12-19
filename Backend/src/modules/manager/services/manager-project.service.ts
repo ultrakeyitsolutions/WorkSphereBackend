@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../../utils/regex';
 import { Types } from 'mongoose';
 import { AppError } from '../../../utils/AppError';
 import { ManagerAccessScope, TeamAccessService } from './team-access.service';
@@ -5,6 +6,7 @@ import { Project, ProjectTeamMember, ProjectInCharge, ProjectSettings } from '..
 import { Task } from '../../tasks/task.model';
 import { TaskActivity } from '../../task-activities/task-activity.model';
 import { User } from '../../users/user.model';
+import { buildManagerAnalyticsContext, loadScopedTasks, uniqueIds } from './manager-analytics.context';
 
 export class ManagerProjectService {
     /**
@@ -29,7 +31,7 @@ export class ManagerProjectService {
         }
 
         if (query.search && query.search.trim()) {
-            filter.name = new RegExp(query.search.trim(), 'i');
+            filter.name = buildSearchRegex(query.search);
         }
 
         const [projects, total] = await Promise.all([
@@ -199,26 +201,28 @@ export class ManagerProjectService {
         const project = await Project.findOne({ _id: projectIdStr, companyId: scope.companyId }).lean();
         if (!project) throw AppError.notFound('Project not found');
 
-        const tasks = await Task.find({ projectId: projectIdStr })
-            .populate('assignedToId', 'name')
-            .populate('statusId', 'isCompleted')
+        const ctx = await buildManagerAnalyticsContext(scope, { projectId: projectIdStr });
+        const classified = await loadScopedTasks(ctx);
+        const names = await User.find({ _id: { $in: uniqueIds(classified.map((c) => c.task.assignedToId)) } })
+            .select('name')
             .lean();
+        const nameById = new Map((names as any[]).map((u) => [String(u._id), u.name]));
 
-        const totalTasks = tasks.length;
+        const totalTasks = classified.length;
         let completed = 0;
         let overdue = 0;
-        const now = new Date();
 
         const memberTaskCount = new Map<string, { name: string; count: number; completed: number }>();
 
-        for (const t of tasks as any[]) {
-            const isDone = t.progress === 100 || t.statusId?.isCompleted === true;
+        for (const c of classified) {
+            const t = c.task;
+            const isDone = c.isCompleted;
             if (isDone) completed++;
-            else if (t.dueDate && new Date(t.dueDate) < now) overdue++;
+            else if (c.isOverdue) overdue++;
 
             if (t.assignedToId) {
-                const uId = String(t.assignedToId._id || t.assignedToId);
-                const name = t.assignedToId.name || 'Unknown';
+                const uId = String(t.assignedToId);
+                const name = nameById.get(uId) || 'Unknown';
                 const cur = memberTaskCount.get(uId) || { name, count: 0, completed: 0 };
                 cur.count++;
                 if (isDone) cur.completed++;

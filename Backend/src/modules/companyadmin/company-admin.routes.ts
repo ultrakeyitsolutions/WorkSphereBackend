@@ -1,13 +1,16 @@
 import { requireModuleAccess } from '../../middleware/module-access.middleware';
 import { Router } from 'express';
 import { authenticate } from '../../middleware/auth.middleware';
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { authorizeRoles } from '../../middleware/authorization.middleware';
+import type { Request, Response, NextFunction } from 'express';
 import companyRoleRoutes from './invitations/roles/company-role.routes';
 import designationRoutes from './invitations/designation/designation.routes';
 import invitationRoutes from './invitations/invitation.routes';
 import employeeRoutes from './members/employee.routes';
 import managerAdminRoutes from '../manager/routes/manager-admin.routes';
 import teamRoutes from '../teams/team.routes';
+import orgChartRoutes from '../org-chart/org-chart.routes';
+import deletionLogRoutes from '../deletion-log/deletion-log.routes';
 import clientRoutes from './members/client.routes';
 import memberRoutes from './members/member.routes';
 import memberDeletionRoutes from './members/member-deletion.routes';
@@ -29,24 +32,26 @@ import companyBillingRoutes from './billing/company-billing.routes';
 
 const router = Router();
 
-// ─── Rate limiting for invitation endpoints (per authenticated admin) ─────────
-const inviteLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 30,
-    keyGenerator: (req) => (req as any).user?.userId || ipKeyGenerator(req.ip || '127.0.0.1'),
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { success: false, message: 'Too many invitation requests, please try again later.' },
-});
-
-
 // ─── Authentication guard for ALL company-admin routes ───────────────────────
 // Note: companyId is read from the JWT payload (set during token generation).
 // The frontend must NEVER supply companyId directly for these routes.
 router.use(authenticate);
 
+// ─── Role guards for member/invitation management ────────────────────────────
+// These routes were previously only behind `authenticate`, so ANY logged-in
+// employee of the company could invite people, delete members, change roles or
+// suspend accounts by calling the API directly. Restrict them to admins.
+const COMPANY_ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin'];
+const adminOnly = authorizeRoles(...COMPANY_ADMIN_ROLES);
+/** Reads stay open (e.g. managers picking employees); writes need an admin. */
+const adminOnlyForWrites = (req: Request, res: Response, next: NextFunction) =>
+    req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS'
+        ? next()
+        : (adminOnly as any)(req, res, next);
+
 // ── /api/v1/company/billing ───────────────────────────────────────────────────
-router.use('/billing', companyBillingRoutes);
+// Billing (payments, invoices, starting a plan upgrade) is for company admins only.
+router.use('/billing', adminOnly, companyBillingRoutes);
 
 // ── /api/v1/company/impersonation ─────────────────────────────────────────────
 router.use('/impersonation', impersonationRoutes);
@@ -75,30 +80,36 @@ router.use('/roles', companyRoleRoutes);
 router.use('/designations', designationRoutes);
 
 // ── /api/v1/company/invitations ───────────────────────────────────────────────
-router.use('/invitations', inviteLimiter, invitationRoutes);
+router.use('/invitations', adminOnly, invitationRoutes);
 
 // ── /api/v1/company/employees ────────────────────────────────────────────────
-router.use('/employees', employeeRoutes);
+router.use('/employees', adminOnlyForWrites, employeeRoutes);
 
 // ── /api/v1/company/users/permissions & performance ─────────────────────────
 import { searchAllUsers, changeUserRole } from './members/employee.controller';
 router.get('/users/search-all', searchAllUsers);
-router.post('/users/:userId/role', changeUserRole);
+router.post('/users/:userId/role', adminOnly, changeUserRole);
 router.use('/users/permissions', permissionsRoutes);
 router.use('/users', performanceRoutes);
 
 // ── /api/v1/company/clients ──────────────────────────────────────────────────
-router.use('/clients', clientRoutes);
+router.use('/clients', adminOnlyForWrites, clientRoutes);
 
 // ── /api/v1/company/managers ─────────────────────────────────────────────────
-router.use('/managers', managerAdminRoutes);
+router.use('/managers', adminOnlyForWrites, managerAdminRoutes);
 router.use('/teams', teamRoutes);
 
+// ── /api/v1/company/org-chart (company admins only) ──────────────────────────
+router.use('/org-chart', adminOnly, orgChartRoutes);
+
+// ── /api/v1/company/deletion-logs (Settings → Deleted Items, admins only) ─────
+router.use('/deletion-logs', adminOnly, deletionLogRoutes);
+
 // ── /api/v1/company/members ──────────────────────────────────────────────────
-router.use('/members', memberRoutes);
+router.use('/members', adminOnly, memberRoutes);
 
 // ── /api/v1/company/member-deletion ──────────────────────────────────────────
-router.use('/member-deletion', memberDeletionRoutes);
+router.use('/member-deletion', adminOnly, memberDeletionRoutes);
 
 // ── /api/v1/company/projects ──────────────────────────────────────────────────
 router.use('/projects', requireModuleAccess('projects'), projectRoutes);
@@ -148,10 +159,11 @@ router.use('/timesheets', requireModuleAccess('timesheet'), timesheetRoutes);
 import { shiftRoutes, shiftAssignmentRoutes } from '../shifts';
 
 // ── /api/v1/company/shifts ────────────────────────────────────────────────────
-router.use('/shifts', requireModuleAccess('shifts'), shiftRoutes);
+// Members only read their shifts (/main/shifts); creating and assigning shifts is for admins.
+router.use('/shifts', requireModuleAccess('shifts'), adminOnlyForWrites, shiftRoutes);
 
 // ── /api/v1/company/shift-assignments ─────────────────────────────────────────
-router.use('/shift-assignments', requireModuleAccess('shifts'), shiftAssignmentRoutes);
+router.use('/shift-assignments', requireModuleAccess('shifts'), adminOnlyForWrites, shiftAssignmentRoutes);
 
 import liveMonitoringRoutes from './live-monitoring/live-monitoring.routes';
 import detailedMonitoringRoutes from './detailed-monitoring/detailed-monitoring.routes';

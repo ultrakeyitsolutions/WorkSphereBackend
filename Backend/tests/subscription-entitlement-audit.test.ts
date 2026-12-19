@@ -30,6 +30,11 @@ import subscriptionRoutes from '../src/modules/super-admin/subscriptions/subscri
 import dashboardSubscriptionRoutes from '../src/modules/super-admin/subscriptions/dashboard-subscriptions.routes';
 
 // Mock Mongoose models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/plans/plans.model', () => ({
     Plan: {
         findById: vi.fn(),

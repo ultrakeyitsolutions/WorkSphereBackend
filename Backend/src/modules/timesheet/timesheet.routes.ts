@@ -36,6 +36,9 @@ router.get('/timeline/:date', TimesheetController.getTimeline);
 
 // ─── Approval workflow ────────────────────────────────────────────────────────
 
+// GET /api/v1/company/timesheets/approvals?status=SUBMITTED  (Admin only) — review queue
+router.get('/approvals', TimesheetController.listApprovals);
+
 // POST /api/v1/company/timesheets/submit
 // Member submits their timesheet for a period.
 router.post('/submit', TimesheetController.submitTimesheet);

@@ -71,6 +71,8 @@ export interface SanitizedCompanyEmailSettings {
         replyTo?: string | null;
         description: string;
     };
+    /** Most recent failed delivery through the company configuration (platform fallback was used). */
+    lastDeliveryError?: { at: Date; message: string; code: string | null } | null;
 }
 
 export interface UpdateCompanyEmailDto {

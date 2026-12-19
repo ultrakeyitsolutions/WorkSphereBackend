@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { FileService } from './file.service';
 import { sendSuccess, sendError } from '../../utils/response';
 import { FileContextType } from './file.types';
+import { generateStreamToken } from '../../utils/tokens';
 
 export class FileController {
     /**
@@ -17,7 +18,9 @@ export class FileController {
 
             const userId = req.user?.userId || req.currentUser?.userId;
             const isSuperAdmin = (req.user?.role || req.currentUser?.role) === 'SUPER_ADMIN';
-            const companyId = req.user?.companyId || req.currentUser?.companyId || req.body?.companyId;
+            // Only a Super Admin may upload on behalf of another company; anyone else
+            // always uploads into (and is counted against) their own company's quota.
+            const companyId = req.user?.companyId || req.currentUser?.companyId || (isSuperAdmin ? req.body?.companyId : undefined);
 
             if (!userId) {
                 return sendError(res, 'Authentication required', 401);
@@ -215,12 +218,9 @@ export class FileController {
                 role: req.user.role,
             });
 
-            // Extract auth token from request header or query
-            const authHeader = req.headers.authorization;
-            const token = authHeader && authHeader.startsWith('Bearer ')
-                ? authHeader.split(' ')[1]
-                : (req.query.token as string) || '';
-
+            // A short-lived token valid for this one file only — never the
+            // caller's access token, which would then sit in URLs and logs.
+            const token = generateStreamToken(req.user, file._id.toString());
             const streamUrl = FileService.resolveFileStreamUrl(file._id.toString(), token);
             const directUrl = await FileService.resolveFileUrl(file);
 

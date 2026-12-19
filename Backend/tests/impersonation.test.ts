@@ -14,6 +14,11 @@ import { UserService } from '../src/modules/users/user.service';
 import impersonationRoutes from '../src/modules/super-admin/impersonation/impersonation.routes';
 
 // Mock mongoose models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/users/user.model', () => {
     const UserMock = {
         find: vi.fn(),
@@ -45,6 +50,16 @@ vi.mock('../src/modules/super-admin/companies/company.model', () => {
         Company: CompanyMock,
         default: CompanyMock,
     };
+});
+
+// Auth middleware re-checks company membership on every request.
+vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => {
+    const M = { findOne: vi.fn().mockResolvedValue(null), find: vi.fn().mockResolvedValue([]) };
+    return { CompanyMember: M, default: M };
+});
+vi.mock('../src/modules/super-admin/white-label/tenant-membership.model', () => {
+    const M = { findOne: vi.fn().mockResolvedValue(null), find: vi.fn().mockResolvedValue([]) };
+    return { TenantMembership: M, default: M };
 });
 
 vi.mock('../src/modules/super-admin/impersonation/impersonation.model', () => {
@@ -359,7 +374,7 @@ describe('Super Admin & Company Admin Impersonation System', () => {
             const res = await request(app)
                 .post('/api/superadmin/impersonation/start')
                 .set('Authorization', `Bearer ${superAdminToken}`)
-                .send({ targetUserId: employeeId });
+                .send({ targetUserId: employeeId, reason: 'Support ticket #42' });
 
             expect(res.status).toBe(200);
             expect(res.body.success).toBe(true);
@@ -473,7 +488,7 @@ describe('Super Admin & Company Admin Impersonation System', () => {
             const res = await request(app)
                 .post('/api/superadmin/impersonation/start')
                 .set('Authorization', `Bearer ${superAdminToken}`)
-                .send({ targetUserId: nonExistentId });
+                .send({ targetUserId: nonExistentId, reason: 'Support ticket #42' });
 
             expect(res.status).toBe(404);
             expect(res.body.success).toBe(false);
@@ -490,7 +505,7 @@ describe('Super Admin & Company Admin Impersonation System', () => {
             const res = await request(app)
                 .post('/api/superadmin/impersonation/start')
                 .set('Authorization', `Bearer ${superAdminToken}`)
-                .send({ targetUserId: employeeId });
+                .send({ targetUserId: employeeId, reason: 'Support ticket #42' });
 
             expect(res.status).toBe(403);
             expect(res.body.success).toBe(false);
@@ -504,7 +519,7 @@ describe('Super Admin & Company Admin Impersonation System', () => {
             const res = await request(app)
                 .post('/api/superadmin/impersonation/start')
                 .set('Authorization', `Bearer ${impersonatedEmployeeToken}`)
-                .send({ targetUserId: companyAdminId });
+                .send({ targetUserId: companyAdminId, reason: 'Support ticket #42' });
 
             expect(res.status).toBe(200);
             expect(res.body.success).toBe(true);
@@ -595,6 +610,49 @@ describe('Super Admin & Company Admin Impersonation System', () => {
             expect(res.status).toBe(401);
             expect(res.body.success).toBe(false);
             expect(res.body.message).toContain('Impersonation session has expired');
+        });
+
+        it('requires a reason before a Super Admin can start impersonating (400)', async () => {
+            const res = await request(app)
+                .post('/api/superadmin/impersonation/start')
+                .set('Authorization', `Bearer ${superAdminToken}`)
+                .send({ targetUserId: employeeId, reason: ' ok ' });
+
+            expect(res.status).toBe(400);
+            expect(res.body.message).toContain('reason');
+        });
+
+        it('refuses writes in a read-only session but still allows reads and stopping', async () => {
+            const readOnlySession = () =>
+                Promise.resolve({
+                    sessionId: mockSessionId,
+                    originalUserId: new Types.ObjectId(superAdminId),
+                    targetUserId: new Types.ObjectId(employeeId),
+                    targetCompanyId: new Types.ObjectId(targetCompanyId),
+                    status: ImpersonationStatus.ACTIVE,
+                    readOnly: true,
+                    startedAt: new Date(),
+                    expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+                    save: vi.fn().mockResolvedValue(true),
+                });
+            (ImpersonationSession.findOne as any).mockImplementation(readOnlySession);
+
+            const write = await request(app)
+                .post('/api/superadmin/impersonation/start')
+                .set('Authorization', `Bearer ${impersonatedEmployeeToken}`)
+                .send({ targetUserId: companyAdminId, reason: 'Support ticket #42' });
+            expect(write.status).toBe(403);
+            expect(write.body.code).toBe('IMPERSONATION_READ_ONLY');
+
+            const read = await request(app)
+                .get('/api/test/employee-only')
+                .set('Authorization', `Bearer ${impersonatedEmployeeToken}`);
+            expect(read.status).not.toBe(403);
+
+            const stop = await request(app)
+                .post('/api/superadmin/impersonation/stop')
+                .set('Authorization', `Bearer ${impersonatedEmployeeToken}`);
+            expect(stop.status).toBe(200);
         });
     });
 

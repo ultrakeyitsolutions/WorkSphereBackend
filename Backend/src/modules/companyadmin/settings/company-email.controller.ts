@@ -4,6 +4,7 @@ import { CompanyEmailService } from './company-email.service';
 import { CompanyEmailEntitlementService } from './company-email-entitlement.service';
 import { sendSuccess, sendError } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
+import { detectEmailProvider, EMAIL_PROVIDER_PRESETS } from './email-provider-detect.service';
 
 export class CompanyEmailController {
     /**
@@ -186,6 +187,31 @@ export class CompanyEmailController {
                 return sendError(res, error.message, error.statusCode || 500, error.errors);
             }
             return sendError(res, error.message || 'Failed to reset company email settings', 500);
+        }
+    }
+
+    /**
+     * GET /api/v1/company/settings/email/detect-provider?email=hr@acme.com
+     * Looks up the domain's mail provider and returns SMTP settings + setup steps.
+     */
+    static async detectProvider(req: AuthenticatedRequest, res: Response): Promise<Response> {
+        try {
+            const email = String(req.query.email || req.query.domain || '').trim();
+            if (!email) {
+                return sendError(res, 'Provide an email address or domain to detect.', 400);
+            }
+            const detected = await detectEmailProvider(email);
+            if (!detected) {
+                return sendError(res, 'That does not look like a valid email address or domain.', 400);
+            }
+            return sendSuccess(
+                res,
+                'Email provider detected',
+                { detected, providers: Object.values(EMAIL_PROVIDER_PRESETS) },
+                200
+            );
+        } catch (error: any) {
+            return sendError(res, error?.message || 'Failed to detect email provider', 500);
         }
     }
 }

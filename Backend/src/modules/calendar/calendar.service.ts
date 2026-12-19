@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../utils/regex';
 import crypto from 'crypto';
 import { Meeting } from '../meetings/models/meeting.model';
 import { MeetingParticipant } from '../meetings/models/meeting-participant.model';
@@ -196,7 +197,7 @@ export class CalendarService {
         }
 
         if (filters.search) {
-            const searchRegex = { $regex: filters.search, $options: 'i' };
+            const searchRegex = buildSearchRegex(filters.search);
             query.$or = [
                 { title: searchRegex },
                 { description: searchRegex },

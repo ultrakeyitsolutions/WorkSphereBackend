@@ -1,11 +1,14 @@
 import { Router } from 'express';
 import { TaskTrackingController } from './task-tracking.controller';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import { RedisRateLimitStore } from '../../middleware/redis-rate-limit.store';
 
 const router = Router();
 
 // Rate limiting to prevent duplicate start task requests rapidly
 const trackingLimiter = rateLimit({
+    store: new RedisRateLimitStore('task-tracking'),
+    passOnStoreError: true,
     windowMs: 1 * 60 * 1000, // 1 minute
     max: 10,
     keyGenerator: (req) => (req as any).user?.userId || ipKeyGenerator(req.ip || '127.0.0.1'),
@@ -22,6 +25,7 @@ router.post('/resume', TaskTrackingController.resumeTracking);
 router.post('/complete', TaskTrackingController.completeTracking);
 
 router.get('/current', TaskTrackingController.getCurrentTracking);
+router.get('/mine', TaskTrackingController.getMyActiveSessions);
 router.get('/task/:taskId', TaskTrackingController.getTrackingByTask);
 
 export default router;

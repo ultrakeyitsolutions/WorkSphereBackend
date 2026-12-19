@@ -8,6 +8,7 @@ import { Company } from '../src/modules/super-admin/companies/company.model';
 import { User } from '../src/modules/users/user.model';
 import { Role } from '../src/modules/roles/role.model';
 import superAdminRouter from '../src/modules/super-admin/super-admin.routes';
+import { StorageConfigurationService } from '../src/modules/super-admin/storage/storage-config.service';
 
 // Mock dependencies
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
@@ -80,6 +81,12 @@ vi.mock('../src/modules/super-admin/white-label/white-label.model', () => ({
         footerText: null,
     },
 }));
+
+// Auth middleware re-checks membership when the token's company differs from the user's primary company.
+vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => {
+    const M = { findOne: vi.fn().mockResolvedValue(null), find: vi.fn().mockResolvedValue([]) };
+    return { CompanyMember: M, default: M };
+});
 
 vi.mock('../src/modules/super-admin/white-label/tenant-membership.model', () => ({
     TenantMembership: {
@@ -217,7 +224,14 @@ describe('Company Logo Management Feature', () => {
             );
         });
 
-        it('rejects logo upload exceeding 5MB limit', async () => {
+        it('rejects a logo larger than the Super Admin image limit', async () => {
+            // Limit comes from Super Admin → Storage → Limits (here 5 MB for images)
+            vi.mocked(StorageConfigurationService.getActiveConfiguration).mockResolvedValueOnce({
+                enabled: false,
+                provider: 'BUNNY',
+                configuration: {},
+                limits: { imageMaxSizeMB: 5 },
+            } as any);
             const fakeFile: any = {
                 originalname: 'huge_logo.png',
                 mimetype: 'image/png',
@@ -225,7 +239,7 @@ describe('Company Logo Management Feature', () => {
                 size: 6 * 1024 * 1024,
             };
             await expect(CompanyService.uploadLogo(fakeFile)).rejects.toThrow(
-                'exceeds the maximum allowed logo size of 5MB'
+                'exceeds the maximum allowed size of 5 MB'
             );
         });
 

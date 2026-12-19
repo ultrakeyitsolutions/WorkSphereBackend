@@ -42,6 +42,8 @@ export interface IProject {
     isArchived: boolean;
     isPinned: boolean;
     deletedAt?: Date | null;
+    deletedById?: Types.ObjectId | null;
+    deleteReason?: string | null;
 }
 
 export interface IProjectDocument extends IProject, Document { }
@@ -55,6 +57,7 @@ export interface IProjectSettings {
     allowExplanation: boolean;
     deliveryDateMandatory: boolean;
     isConfidential: boolean;
+    isVisibleToAll: boolean;
     enableTemplateHierarchy: boolean;
     lastTaskItemNumber: number;
 }

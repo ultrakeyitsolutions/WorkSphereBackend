@@ -9,6 +9,22 @@ import { User } from '../users/user.model';
 import { PresenceService } from '../../sockets/presence.service';
 import { StorageConfigurationService } from '../super-admin/storage/storage-config.service';
 
+/** Populate everything a message bubble needs: sender, file, quoted reply and reactors. */
+function populateMessage<T>(query: T): T {
+    return (query as any)
+        .populate('senderId', 'name email avatar')
+        .populate('fileId')
+        .populate({
+            path: 'replyTo',
+            select: 'text messageType senderId fileId deletedAt',
+            populate: [
+                { path: 'senderId', select: 'name' },
+                { path: 'fileId', select: 'originalName fileCategory mimeType' },
+            ],
+        })
+        .populate('reactions.userId', 'name avatar');
+}
+
 export class ChatService {
     /**
      * Check if a user is an active participant in a conversation.
@@ -234,29 +250,57 @@ export class ChatService {
             .sort({ lastMessageAt: -1 })
             .lean();
 
+        if (conversations.length === 0) {
+            return [];
+        }
+
+        // Batched lookups (previously 3 queries per conversation, fired all at once):
+        //  1. the other participant of every conversation, in one query
+        //  2. unread counts for every conversation, in one aggregation
+        const me = new Types.ObjectId(authUser.userId);
+        const convIds = conversations.map((c) => c._id);
+
+        const [otherParticipantDocs, unreadRows] = await Promise.all([
+            ConversationParticipant.find({
+                conversationId: { $in: convIds },
+                userId: { $ne: me },
+            })
+                .populate('userId', 'name email avatar status isActive')
+                .lean(),
+            Message.aggregate([
+                {
+                    $match: {
+                        $or: conversations.map((conv) => ({
+                            conversationId: conv._id,
+                            createdAt: { $gt: convoMap.get(conv._id.toString()) || new Date(0) },
+                        })),
+                        senderId: { $ne: me },
+                        deletedAt: null,
+                    },
+                },
+                { $group: { _id: '$conversationId', count: { $sum: 1 } } },
+            ]),
+        ]);
+
+        // First "other" participant per conversation (same as the previous findOne).
+        const otherByConversation = new Map<string, any>();
+        for (const p of otherParticipantDocs as any[]) {
+            const key = String(p.conversationId);
+            if (!otherByConversation.has(key)) otherByConversation.set(key, p);
+        }
+        const unreadByConversation = new Map<string, number>(
+            (unreadRows as { _id: Types.ObjectId; count: number }[]).map((r) => [String(r._id), r.count])
+        );
+
         const formattedList = await Promise.all(
             conversations.map(async (conv) => {
                 const convIdStr = conv._id.toString();
-                const lastReadAt = convoMap.get(convIdStr) || new Date(0);
 
-                // Find other participant
-                const otherParticipantDoc = await ConversationParticipant.findOne({
-                    conversationId: conv._id,
-                    userId: { $ne: new Types.ObjectId(authUser.userId) },
-                })
-                    .populate('userId', 'name email avatar status isActive')
-                    .lean();
-
+                const otherParticipantDoc = otherByConversation.get(convIdStr);
                 const otherUser = (otherParticipantDoc as any)?.userId;
                 const otherUserId = otherUser?._id?.toString() || '';
 
-                // Count unread messages
-                const unreadCount = await Message.countDocuments({
-                    conversationId: conv._id,
-                    senderId: { $ne: new Types.ObjectId(authUser.userId) },
-                    createdAt: { $gt: lastReadAt },
-                    deletedAt: null,
-                });
+                const unreadCount = unreadByConversation.get(convIdStr) || 0;
 
                 return {
                     conversationId: conv._id,
@@ -328,12 +372,9 @@ export class ChatService {
             }
         }
 
-        const messages = await Message.find(query)
-            .sort({ createdAt: -1 })
-            .limit(limit)
-            .populate('senderId', 'name email avatar')
-            .populate('fileId')
-            .lean();
+        const messages = await populateMessage(
+            Message.find(query).sort({ createdAt: -1 }).limit(limit)
+        ).lean();
 
         // Update read receipt and participant's lastReadAt
         await Promise.all([
@@ -409,6 +450,8 @@ export class ChatService {
         clientMessageId?: string | null;
         text?: string | null;
         fileId?: string | null;
+        replyToId?: string | null;
+        forwarded?: boolean;
         audioMetadata?: {
             duration?: number;
             mimeType?: string;
@@ -433,6 +476,8 @@ export class ChatService {
             clientMessageId,
             text,
             fileId,
+            replyToId,
+            forwarded,
             audioMetadata,
             videoMetadata,
         } = params;
@@ -443,15 +488,14 @@ export class ChatService {
 
         // 1. Idempotency Check: if clientMessageId is provided, check if already recorded
         if (clientMessageId) {
-            const existingMessage = await Message.findOne({
-                conversationId: new Types.ObjectId(conversationId),
-                senderId: new Types.ObjectId(senderId),
-                clientMessageId,
-                deletedAt: null,
-            })
-                .populate('senderId', 'name email avatar')
-                .populate('fileId')
-                .lean();
+            const existingMessage = await populateMessage(
+                Message.findOne({
+                    conversationId: new Types.ObjectId(conversationId),
+                    senderId: new Types.ObjectId(senderId),
+                    clientMessageId,
+                    deletedAt: null,
+                })
+            ).lean();
 
             if (existingMessage) {
                 if (existingMessage.fileId) {
@@ -517,10 +561,34 @@ export class ChatService {
                 throw new Error('ATTACHED_FILE_NOT_FOUND');
             }
 
-            // Link file to conversation
-            fileDoc.contextType = 'MESSAGE';
-            fileDoc.contextId = conversation._id;
-            await fileDoc.save();
+            const alreadyInChat =
+                (fileDoc.contextType === 'MESSAGE' || fileDoc.contextType === 'CHAT') && fileDoc.contextId;
+            if (alreadyInChat && fileDoc.contextId.toString() !== conversation._id.toString()) {
+                // Forwarding a file from another chat: the sender must be able to see it there,
+                // and its original link stays so the first chat keeps access.
+                const canSee = await ChatService.canAccessChatFile(fileDoc._id.toString(), senderId);
+                if (!canSee) {
+                    throw new Error('ATTACHED_FILE_NOT_FOUND');
+                }
+            } else {
+                // Link file to conversation
+                fileDoc.contextType = 'MESSAGE';
+                fileDoc.contextId = conversation._id;
+                await fileDoc.save();
+            }
+        }
+
+        // 5b. Validate quoted reply (must live in the same conversation)
+        let replyToObjectId: Types.ObjectId | null = null;
+        if (replyToId) {
+            if (!Types.ObjectId.isValid(replyToId)) {
+                throw new Error('INVALID_REPLY_TO');
+            }
+            const quoted = await Message.exists({ _id: replyToId, conversationId: conversation._id });
+            if (!quoted) {
+                throw new Error('INVALID_REPLY_TO');
+            }
+            replyToObjectId = new Types.ObjectId(replyToId);
         }
 
         // 6. Check recipient presence for immediate delivery receipt
@@ -542,6 +610,8 @@ export class ChatService {
             status: isRecipientOnline ? 'DELIVERED' : 'SENT',
             text: text || null,
             fileId: fileDoc ? fileDoc._id : null,
+            replyTo: replyToObjectId,
+            forwarded: Boolean(forwarded),
             audioMetadata: audioMetadata ? {
                 duration: audioMetadata.duration || 0,
                 mimeType: audioMetadata.mimeType || 'audio/webm',
@@ -566,10 +636,7 @@ export class ChatService {
         await conversation.save();
 
         // 9. Populate message for response/broadcast
-        const populatedMessage = await Message.findById(message._id)
-            .populate('senderId', 'name email avatar')
-            .populate('fileId')
-            .lean();
+        const populatedMessage = await populateMessage(Message.findById(message._id)).lean();
 
         if (!populatedMessage) {
             throw new Error('Failed to retrieve created message');
@@ -603,6 +670,70 @@ export class ChatService {
             otherUserId,
             conversation,
             otherParticipant,
+        };
+    }
+
+    /**
+     * True when the user is a participant of any conversation holding a live message with this file.
+     * Lets forwarded attachments open for everyone who received them.
+     */
+    static async canAccessChatFile(fileId: string, userId: string): Promise<boolean> {
+        if (!Types.ObjectId.isValid(fileId) || !Types.ObjectId.isValid(userId)) return false;
+        const conversationIds = await ConversationParticipant.find({ userId: new Types.ObjectId(userId) }).distinct(
+            'conversationId'
+        );
+        if (conversationIds.length === 0) return false;
+        const hit = await Message.exists({
+            fileId: new Types.ObjectId(fileId),
+            conversationId: { $in: conversationIds },
+            deletedAt: null,
+        });
+        return Boolean(hit);
+    }
+
+    /**
+     * Set, replace or remove (emoji = null) the caller's reaction on a message.
+     */
+    static async setReaction(
+        messageId: string,
+        emoji: string | null | undefined,
+        authUser: { userId: string; companyId: string }
+    ) {
+        if (!Types.ObjectId.isValid(messageId)) {
+            throw new Error('INVALID_MESSAGE_ID');
+        }
+        const message = await Message.findById(messageId).select('conversationId deletedAt');
+        if (!message || message.deletedAt) {
+            throw new Error('MESSAGE_NOT_FOUND');
+        }
+        const conversation = await Conversation.exists({ _id: message.conversationId, companyId: authUser.companyId });
+        const participant = await ConversationParticipant.exists({
+            conversationId: message.conversationId,
+            userId: authUser.userId,
+        });
+        if (!conversation || !participant) {
+            throw new Error('FORBIDDEN_CONVERSATION_ACCESS');
+        }
+
+        const userObjectId = new Types.ObjectId(authUser.userId);
+        // Atomic: drop the caller's old reaction, then add the new one.
+        await Message.updateOne({ _id: messageId }, { $pull: { reactions: { userId: userObjectId } } });
+        const clean = typeof emoji === 'string' ? emoji.trim() : '';
+        if (clean) {
+            await Message.updateOne(
+                { _id: messageId },
+                { $push: { reactions: { userId: userObjectId, emoji: clean, createdAt: new Date() } } }
+            );
+        }
+
+        const updated = await Message.findById(messageId)
+            .select('conversationId reactions')
+            .populate('reactions.userId', 'name avatar')
+            .lean();
+        return {
+            messageId,
+            conversationId: message.conversationId.toString(),
+            reactions: updated?.reactions || [],
         };
     }
 

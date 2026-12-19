@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.service';
 import QRCode from 'qrcode';
 import speakeasy from 'speakeasy';
 import argon2 from 'argon2';
@@ -10,7 +11,6 @@ import { MfaChallenge } from './mfa-challenge.model';
 import { encrypt, decrypt } from '../../../utils/encryption';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
-import { getMailTransporter, mailDefaults } from '../../../config/mail';
 
 export class MfaService {
     /**
@@ -39,7 +39,6 @@ export class MfaService {
      */
     static async sendManualKeyEmail(toEmail: string, secretKey: string, userName?: string): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'Your WorkSphere MFA Manual Setup Key';
             const name = userName || 'User';
 
@@ -105,8 +104,9 @@ export class MfaService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'mfa',
                 to: toEmail,
                 subject,
                 html,
@@ -152,7 +152,6 @@ export class MfaService {
      */
     private static async sendKeyRequestOtpEmail(toEmail: string, otpCode: string, userName?: string): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Verification Code for MFA Key Request';
             const name = userName || 'User';
 
@@ -204,8 +203,9 @@ export class MfaService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'mfa',
                 to: toEmail,
                 subject,
                 html,

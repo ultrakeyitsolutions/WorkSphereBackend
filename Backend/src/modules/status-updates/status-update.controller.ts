@@ -1,5 +1,5 @@
 import { Response } from 'express';
-import { AuthenticatedRequest } from '../../types';
+import { AuthenticatedRequest } from '../auth/auth.types';
 import { catchAsync } from '../../utils/catchAsync';
 import { AppError } from '../../utils/AppError';
 import { sendSuccess } from '../../utils/response';
@@ -31,7 +31,7 @@ export class StatusUpdateController {
         const result = await StatusUpdateService.updateStatusUpdate(
             companyId,
             employeeId,
-            req.params.id,
+            String(req.params.id),
             req.body
         );
         sendSuccess(res, 'Status update updated successfully.', result, 200);
@@ -92,7 +92,7 @@ export class StatusUpdateController {
         const result = await StatusUpdateService.getStatusUpdateById(
             companyId,
             userId,
-            req.params.id,
+            String(req.params.id),
             isAdmin
         );
         sendSuccess(res, 'Status update details retrieved successfully.', result, 200);
@@ -112,7 +112,7 @@ export class StatusUpdateController {
             companyId,
             authorId,
             authorRole,
-            req.params.id,
+            String(req.params.id),
             req.body.comment
         );
         sendSuccess(res, 'Feedback added successfully.', result, 201);

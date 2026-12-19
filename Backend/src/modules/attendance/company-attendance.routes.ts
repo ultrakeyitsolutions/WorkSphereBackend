@@ -1,3 +1,4 @@
+import { applyLeaveSchema } from '../companyadmin/leave/leave-admin.validator';
 import { Router } from 'express';
 import { AttendanceController } from './attendance.controller';
 import { authenticate } from '../../middleware/auth.middleware';
@@ -7,6 +8,13 @@ import { requireFeature } from '../../middleware/entitlement.middleware';
 import {
     lateArrivalsQuerySchema,
     companyAttendanceRecordsQuerySchema,
+    createHolidaySchema,
+    updateHolidaySchema,
+    holidayYearSchema,
+    updateHolidayCalendarSchema,
+    copyHolidaysSchema,
+    optionalHolidayPickSchema,
+    compOffReviewSchema,
 } from './attendance.validator';
 
 const router = Router();
@@ -95,7 +103,7 @@ router.patch('/admin/adjustments/:id/reject', adminOnly, AttendanceController.re
 /**
  * ── Leaves Endpoints ──
  */
-router.post('/leaves', AttendanceController.applyLeave);
+router.post('/leaves', validateRequest(applyLeaveSchema), AttendanceController.applyLeave);
 router.get('/leaves', AttendanceController.getLeaves);
 router.get('/leaves/preview', AttendanceController.previewLeave);
 router.patch('/leaves/:id/cancel', AttendanceController.cancelLeave);
@@ -107,10 +115,28 @@ router.post('/admin/leaves/:id/request-revision', adminOnly, AttendanceControlle
 /**
  * ── Holidays Endpoints ──
  */
-router.post('/holidays', adminOnly, AttendanceController.createHoliday);
+router.post('/holidays', adminOnly, validateRequest(createHolidaySchema), AttendanceController.createHoliday);
 router.get('/holidays', AttendanceController.getHolidays);
-router.put('/holidays/:id', adminOnly, AttendanceController.updateHoliday);
+// Self-service (any member): the holidays that apply to me, and my optional-holiday picks
+router.get('/holidays/mine', AttendanceController.getMyHolidays);
+router.post('/holidays/:id/pick', validateRequest(optionalHolidayPickSchema), AttendanceController.pickOptionalHoliday);
+// Yearly list: settings, publish drafts, lock/unlock, copy from another year
+router.post('/holidays/copy', adminOnly, validateRequest(copyHolidaysSchema), AttendanceController.copyHolidays);
+router.get('/holidays/calendar/:year', adminOnly, validateRequest(holidayYearSchema), AttendanceController.getHolidayCalendar);
+router.patch('/holidays/calendar/:year', adminOnly, validateRequest(updateHolidayCalendarSchema), AttendanceController.updateHolidayCalendar);
+router.post('/holidays/calendar/:year/publish', adminOnly, validateRequest(holidayYearSchema), AttendanceController.publishHolidayYear);
+router.post('/holidays/calendar/:year/lock', adminOnly, validateRequest(holidayYearSchema), AttendanceController.lockHolidayYear);
+router.post('/holidays/calendar/:year/unlock', adminOnly, validateRequest(holidayYearSchema), AttendanceController.unlockHolidayYear);
+router.put('/holidays/:id', adminOnly, validateRequest(updateHolidaySchema), AttendanceController.updateHoliday);
 router.delete('/holidays/:id', adminOnly, AttendanceController.deleteHoliday);
+
+/**
+ * ── Comp-off Endpoints ──
+ */
+router.get('/comp-offs/mine', AttendanceController.getMyCompOffs);
+router.get('/admin/comp-offs', adminOnly, AttendanceController.getCompOffs);
+router.patch('/admin/comp-offs/:id/approve', adminOnly, validateRequest(compOffReviewSchema), AttendanceController.approveCompOff);
+router.patch('/admin/comp-offs/:id/reject', adminOnly, validateRequest(compOffReviewSchema), AttendanceController.rejectCompOff);
 
 /**
  * ── Reports Endpoints ──

@@ -31,6 +31,7 @@ const employeeExplanationSchema = new Schema<IEmployeeExplanation>(
 
 const supportingEvidenceSchema = new Schema<ISupportingEvidence>(
     {
+        fileId: { type: String, default: undefined },
         fileUrl: { type: String, required: true, trim: true },
         fileName: { type: String, required: true, trim: true },
         fileType: { type: String, required: true, trim: true },

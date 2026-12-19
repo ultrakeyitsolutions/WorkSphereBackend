@@ -17,6 +17,9 @@ router.get('/:companyId', DashboardCompaniesController.getCompanyDetails);
 router.get('/:companyId/statistics', DashboardCompaniesController.getCompanyStatistics);
 
 // GET /api/superadmin/companies/:companyId/users
+router.get('/:companyId/overview', DashboardCompaniesController.getCompanyOverview);
+router.get('/:companyId/export', DashboardCompaniesController.exportCompanyData);
+
 router.get('/:companyId/users', DashboardCompaniesController.getCompanyUsers);
 
 // GET /api/superadmin/companies/:companyId/projects

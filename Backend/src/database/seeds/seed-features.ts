@@ -192,6 +192,15 @@ export const SYSTEM_FEATURE_CATALOG: IFeature[] = [
         isActive: true,
     },
     {
+        key: 'WHITE_LABELING',
+        name: 'White-Labeling',
+        description: 'Brand the workspace: general assets (display name, browser title, logo, favicon) and the login experience. Semi-annual and yearly plans only.',
+        category: 'customization',
+        type: 'BOOLEAN',
+        unit: 'NONE',
+        isActive: true,
+    },
+    {
         key: 'LIVE_MONITORING',
         name: 'Live Monitoring',
         description: 'Real-time employee activity, presence, and live dashboard monitoring',

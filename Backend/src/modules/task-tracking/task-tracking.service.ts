@@ -9,6 +9,12 @@ import { TaskActivity, ActivityType } from '../task-activities/task-activity.mod
 import { TaskExplanationRatingService } from '../task-explanation-rating/task-explanation-rating.service';
 import { UserService } from '../users/user.service';
 import { AppError } from '../../utils/AppError';
+import { LiveSignal } from '../companyadmin/live-monitoring/services/live-signal.service';
+import { MonitoringEventType } from '../companyadmin/live-monitoring/live-monitoring.types';
+
+/** Tell Live Monitoring a timer changed (never blocks or fails the request). */
+const signalTimer = (companyId: string, userId: string, taskId: string, projectId: unknown, eventType: MonitoringEventType, verb: string) =>
+    LiveSignal.activity({ companyId, employeeId: userId, eventType, taskId, projectId: projectId ? String(projectId) : null, summary: (n) => `${n} ${verb}` });
 
 export class TaskTrackingService {
     
@@ -89,6 +95,7 @@ export class TaskTrackingService {
             type: ActivityType.TASK_STARTED,
             content: 'Task tracking started.'
         });
+        signalTimer(companyId, userId, taskId, projectId, MonitoringEventType.TASK_STARTED, 'started a task timer');
 
         return trackingSession;
     }
@@ -96,6 +103,33 @@ export class TaskTrackingService {
     /**
      * Get the current active tracking session for a user.
      */
+    /**
+     * All of the user's open sessions (running, paused or on hold) — one per task.
+     * Lets a task list show Start / Pause / Hold / Resume for every row in one request.
+     */
+    static async getMyActiveSessions(companyId: string, userId: string) {
+        const sessions = await TimeTracking.find({
+            companyId,
+            userId,
+            state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] },
+        })
+            .select('taskId projectId state workedSeconds startedAt updatedAt intervals')
+            .lean();
+        return sessions.map((s: any) => {
+            const last = s.intervals?.[s.intervals.length - 1];
+            return {
+                taskId: String(s.taskId),
+                projectId: String(s.projectId),
+                state: s.state as TrackingState,
+                workedSeconds: s.workedSeconds ?? 0,
+                startedAt: s.startedAt,
+                holdReason: s.state === TrackingState.ON_HOLD ? last?.reason ?? null : null,
+                /** Start of the running work interval, so the client can show a live timer. */
+                runningSince: s.state === TrackingState.TRACKING && last && !last.endedAt ? last.startedAt : null,
+            };
+        });
+    }
+
     static async getCurrentTracking(companyId: string, userId: string): Promise<ITimeTracking | null> {
         return await TimeTracking.findOne({
             companyId,
@@ -166,6 +200,7 @@ export class TaskTrackingService {
             companyId, projectId: session.projectId, taskId, userId,
             type: ActivityType.TASK_PAUSED, content: 'Task tracking paused.'
         });
+        signalTimer(companyId, userId, taskId, session.projectId, MonitoringEventType.TASK_STATUS_CHANGED, 'paused a task timer');
 
         return updated;
     }
@@ -180,17 +215,24 @@ export class TaskTrackingService {
 
         await this.validateTaskAccess(companyId, userId, taskId);
 
-        const session = await TimeTracking.findOne({ companyId, userId, taskId, state: TrackingState.TRACKING });
+        // A task can be put on hold while running or while paused.
+        const session = await TimeTracking.findOne({
+            companyId, userId, taskId,
+            state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED] },
+        });
         if (!session) throw AppError.conflict('TRACKING_SESSION_NOT_FOUND_OR_INVALID_STATE');
 
         const originalState = session.state;
         const now = new Date();
         const activeInterval = session.intervals[session.intervals.length - 1];
 
-        if (activeInterval && activeInterval.type === IntervalType.WORK && !activeInterval.endedAt) {
+        if (activeInterval && !activeInterval.endedAt) {
             activeInterval.endedAt = now;
-            const workedDuration = Math.floor((now.getTime() - activeInterval.startedAt.getTime()) / 1000);
-            session.workedSeconds += Math.max(0, workedDuration);
+            // Only work time counts; an open break (paused) is just closed.
+            if (activeInterval.type === IntervalType.WORK) {
+                const workedDuration = Math.floor((now.getTime() - activeInterval.startedAt.getTime()) / 1000);
+                session.workedSeconds += Math.max(0, workedDuration);
+            }
         }
 
         session.state = TrackingState.ON_HOLD;
@@ -211,6 +253,7 @@ export class TaskTrackingService {
             companyId, projectId: session.projectId, taskId, userId,
             type: ActivityType.TASK_HELD, content: `Task tracking on hold. Reason: ${reason}`
         });
+        signalTimer(companyId, userId, taskId, session.projectId, MonitoringEventType.TASK_BLOCKED, 'put a task on hold');
 
         return updated;
     }
@@ -253,6 +296,7 @@ export class TaskTrackingService {
             companyId, projectId: session.projectId, taskId, userId,
             type: ActivityType.TASK_RESUMED, content: 'Task tracking resumed.'
         });
+        signalTimer(companyId, userId, taskId, session.projectId, MonitoringEventType.TASK_STARTED, 'resumed a task timer');
 
         return updated;
     }
@@ -304,6 +348,7 @@ export class TaskTrackingService {
             companyId, projectId: session.projectId, taskId, userId,
             type: ActivityType.TASK_COMPLETED, content: 'Task tracking completed.'
         });
+        signalTimer(companyId, userId, taskId, session.projectId, MonitoringEventType.TASK_COMPLETED, 'finished a task');
 
         // Advance task to completed stage and set completedDate
         const completedStage = await Stage.findOne({ 
@@ -415,6 +460,7 @@ export class TaskTrackingService {
             type: ActivityType.TASK_HELD,
             content: `Task placed on hold by admin on behalf of member. Reason: ${reason.trim()}`
         });
+        LiveSignal.employeeChanged(companyId, String((updated as any).userId || targetUserId || ''));
 
         return updated;
     }

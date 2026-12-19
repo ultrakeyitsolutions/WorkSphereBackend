@@ -1,6 +1,6 @@
 import { requireModuleAccess } from '../middleware/module-access.middleware';
 import { authenticate } from '../middleware/auth.middleware';
-import { Router, Request, Response } from 'express';
+import { Router } from 'express';
 import authRoutes from '../modules/auth/auth.routes';
 import superAdminRoutes from '../modules/super-admin/super-admin.routes';
 import companyAdminRoutes from '../modules/companyadmin/company-admin.routes';
@@ -15,17 +15,12 @@ import callRoutes from '../modules/calls/call.routes';
 import notificationRoutes from '../modules/notifications/notification.routes';
 import notificationPreferenceRoutes from '../modules/notifications/notification-preference.routes';
 import { env } from '../config/env';
+import { healthHandler } from '../utils/health';
 
 const router = Router();
 
-// Health endpoint
-router.get('/health', (req: Request, res: Response) => {
-    res.status(200).json({
-        success: true,
-        message: 'WorkSphere API is running',
-        environment: env.NODE_ENV,
-    });
-});
+// Health endpoint (same as GET /health): status, uptime, MongoDB connection state
+router.get('/health', healthHandler);
 
 // ── Public Modules ────────────────────────────────────────────────────────────
 router.use('/auth', authRoutes);
@@ -63,11 +58,17 @@ router.use('/invitations', publicInvitationRoutes);
 // GET  /api/v1/public/branding/resolve
 // GET  /api/v1/public/branding
 import publicBrandingRoutes from '../modules/super-admin/white-label/public-branding.routes';
+import publicTenantRoutes from '../modules/super-admin/white-label/public-tenant.routes';
+import publicCompanyRoutes from '../modules/super-admin/companies/public-company.routes';
 import { companyBrandingRouter } from '../modules/super-admin/white-label/white-label.routes';
 import { WhiteLabelController } from '../modules/super-admin/white-label/white-label.controller';
 
+router.use('/v1/public/companies', publicCompanyRoutes);
+router.use('/public/companies', publicCompanyRoutes);
 router.use('/v1/public/branding', publicBrandingRoutes);
+router.use('/v1/public/tenant', publicTenantRoutes);
 router.use('/public/branding', publicBrandingRoutes);
+router.use('/public/tenant', publicTenantRoutes);
 router.use('/v1/branding', publicBrandingRoutes);
 router.use('/branding', publicBrandingRoutes);
 router.use('/v1/company/branding', companyBrandingRouter);

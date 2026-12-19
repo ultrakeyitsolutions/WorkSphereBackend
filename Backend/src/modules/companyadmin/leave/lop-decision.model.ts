@@ -95,7 +95,7 @@ const lopDecisionSchema = new Schema<ILopDecisionDocument>(
         },
         status: {
             type: String,
-            enum: ['PROPOSED', 'APPROVED', 'REJECTED', 'ADJUSTED'],
+            enum: ['PROPOSED', 'APPROVED', 'REJECTED', 'ADJUSTED', 'CANCELLED'],
             default: 'PROPOSED',
             index: true,
         },

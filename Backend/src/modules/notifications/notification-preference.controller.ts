@@ -59,3 +59,30 @@ export const updateCompanyNotificationPreference = async (req: AuthenticatedRequ
         return res.status(400).json({ success: false, message: err.message || 'Failed to update notification preference' });
     }
 };
+
+/**
+ * PATCH /api/v1/company/notification-preferences/bulk
+ * Body: { types: string[], enabled?: boolean, inApp?: boolean, push?: boolean, email?: boolean }.
+ * Turns those types on/off and/or any of their channels, at once.
+ */
+export const bulkUpdateCompanyNotificationPreferences = async (req: AuthenticatedRequest, res: Response) => {
+    try {
+        const companyId = req.user?.companyId;
+        const userId = req.user?.userId;
+        const { types, enabled, inApp, push, email } = req.body ?? {};
+
+        if (!companyId || !userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const badFlag = (v: unknown) => v !== undefined && typeof v !== 'boolean';
+        const flags = [enabled, inApp, push, email];
+        if (!Array.isArray(types) || types.length === 0 || types.length > 500 || flags.some(badFlag) || flags.every((f) => f === undefined)) {
+            return res.status(400).json({ success: false, message: 'Choose which notifications to change.' });
+        }
+
+        const updated = await prefService.setForTypes(companyId, types.map(String), { enabled, inApp, push, email }, userId);
+        return res.status(200).json({ success: true, message: 'Notification settings saved', data: { updated } });
+    } catch (err: any) {
+        return res.status(400).json({ success: false, message: err.message || 'Failed to update notifications' });
+    }
+};

@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { buildSearchRegex } from '../../../utils/regex';
 import { AppError } from '../../../utils/AppError';
 import { ManagerAccessScope, TeamAccessService } from './team-access.service';
 import { Team } from '../../teams/team.model';
@@ -8,13 +8,21 @@ import { Project, ProjectTeamMember, ProjectInCharge } from '../../companyadmin/
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
 import { Task } from '../../tasks/task.model';
 import { TaskActivity } from '../../task-activities/task-activity.model';
-import { Attendance, AttendanceStatus } from '../../attendance/attendance.model';
+import { Attendance } from '../../attendance/attendance.model';
 import { LeaveRequest } from '../../attendance/leave.model';
 import { EscalationCase } from '../../escalation/models/EscalationCase';
 import { EscalationCaseStatus } from '../../escalation/constants/escalation.constants';
 import { TimeTracking } from '../../task-tracking/time-tracking.model';
 import { PresenceService } from '../../../sockets/presence.service';
 import '../../companyadmin/invitations/designation/designation.model';
+import {
+    buildManagerAnalyticsContext,
+    loadScopedTasks,
+    aggregateTasks,
+    classifyWorkload,
+    groupBy,
+    uniqueIds,
+} from './manager-analytics.context';
 
 export class ManagerInspectionService {
     // ═══════════════════════════════════════════════════════════════════════════
@@ -35,18 +43,55 @@ export class ManagerInspectionService {
             .populate('departmentId', 'name')
             .lean();
 
-        return teams.map((t: any) => ({
-            id: t._id,
-            name: t.name,
-            code: t.code,
-            description: t.description,
-            isPrimary: scope.primaryTeamIds.some((pId) => pId.equals(t._id)),
-            department: t.departmentId ? { id: t.departmentId._id, name: t.departmentId.name } : null,
-            lead: t.leadId ? { id: t.leadId._id, name: t.leadId.name, email: t.leadId.email, avatar: t.leadId.avatar } : null,
-            membersCount: (t.memberIds || []).length,
-            projectsCount: (t.projectIds || []).length,
-            createdAt: t.createdAt,
-        }));
+        if (teams.length === 0) return [];
+
+        // Per-team delivery metrics, using the same definitions as the dashboard.
+        const ctx = await buildManagerAnalyticsContext(scope, {});
+        const tasks = await loadScopedTasks(ctx);
+        const todayAttendance = await Attendance.find({
+            companyId: scope.companyId,
+            employeeId: { $in: ctx.employeeIds },
+            date: ctx.todayYmd,
+        })
+            .select('employeeId status actual')
+            .lean();
+        const checkedIn = new Set(
+            (todayAttendance as any[])
+                .filter((a) => a.actual?.firstCheckIn || ['PRESENT', 'HALF_DAY', 'CHECKED_IN', 'CHECKED_OUT'].includes(a.status))
+                .map((a) => String(a.employeeId))
+        );
+
+        return teams.map((t: any) => {
+            const members = uniqueIds([t.leadId?._id || t.leadId, ...(t.memberIds || [])]).map(String);
+            const memberSet = new Set(members);
+            const projectSet = new Set(((t.projectIds || []) as any[]).map(String));
+            const teamTasks = tasks.filter(
+                (c) =>
+                    (c.task.assignedToId && memberSet.has(String(c.task.assignedToId))) ||
+                    (c.task.projectId && projectSet.has(String(c.task.projectId)))
+            );
+            const agg = aggregateTasks(teamTasks, ctx);
+            return {
+                id: t._id,
+                name: t.name,
+                code: t.code,
+                description: t.description,
+                isPrimary: scope.primaryTeamIds.some((pId) => pId.equals(t._id)),
+                department: t.departmentId ? { id: t.departmentId._id, name: t.departmentId.name } : null,
+                lead: t.leadId ? { id: t.leadId._id, name: t.leadId.name, email: t.leadId.email, avatar: t.leadId.avatar } : null,
+                membersCount: members.length,
+                projectsCount: projectSet.size,
+                onlineCount: members.filter((id) => PresenceService.isUserOnline(id)).length,
+                checkedInToday: members.filter((id) => checkedIn.has(id)).length,
+                totalTasks: agg.total,
+                openTasks: agg.open,
+                completedTasks: agg.completed,
+                overdueTasks: agg.overdue,
+                blockedTasks: agg.blocked,
+                completionRate: agg.completionRate,
+                createdAt: t.createdAt,
+            };
+        });
     }
 
     /**
@@ -127,49 +172,36 @@ export class ManagerInspectionService {
         const team = await Team.findOne({ _id: teamIdStr, companyId: scope.companyId }).lean();
         if (!team) throw AppError.notFound('Team not found');
 
-        const memberIds = (team.memberIds || []).map((id) => new Types.ObjectId(id));
-        const projectIds = (team.projectIds || []).map((id) => new Types.ObjectId(id));
-
-        const [tasks, activeProjectsCount, presentTodayCount] = await Promise.all([
-            Task.find({
-                companyId: scope.companyId,
-                $or: [{ projectId: { $in: projectIds } }, { assignedToId: { $in: memberIds } }],
-            })
-                .populate('statusId', 'isCompleted')
-                .select('statusId priority dueDate deliveryDate progress')
+        const ctx = await buildManagerAnalyticsContext(scope, { teamId: teamIdStr });
+        const [tasks, activeProjectsCount, todayAttendance] = await Promise.all([
+            loadScopedTasks(ctx),
+            Project.countDocuments({ _id: { $in: ctx.projectIds }, status: ProjectStatus.ACTIVE, deletedAt: null }),
+            Attendance.find({ companyId: scope.companyId, employeeId: { $in: ctx.employeeIds }, date: ctx.todayYmd })
+                .select('status actual')
                 .lean(),
-            Project.countDocuments({ _id: { $in: projectIds }, status: ProjectStatus.ACTIVE, deletedAt: null }),
-            Attendance.countDocuments({
-                companyId: scope.companyId,
-                employeeId: { $in: memberIds },
-                date: new Date().toISOString().split('T')[0],
-                status: { $in: [AttendanceStatus.PRESENT, AttendanceStatus.HALF_DAY] },
-            }),
         ]);
-
-        const totalTasks = tasks.length;
-        let completedTasks = 0;
-        let overdueTasks = 0;
-        const now = new Date();
-
-        for (const t of tasks as any[]) {
-            const isCompleted = t.progress === 100 || t.statusId?.isCompleted === true;
-            if (isCompleted) completedTasks++;
-            else if (t.dueDate && new Date(t.dueDate) < now) overdueTasks++;
-        }
+        const agg = aggregateTasks(tasks, ctx);
+        const presentTodayCount = (todayAttendance as any[]).filter(
+            (a) => a.actual?.firstCheckIn || ['PRESENT', 'HALF_DAY', 'CHECKED_IN', 'CHECKED_OUT'].includes(a.status)
+        ).length;
 
         return {
             team: { id: team._id, name: team.name, code: team.code },
-            membersCount: memberIds.length,
+            membersCount: ctx.employeeIds.length,
             presentTodayCount,
-            projectsCount: projectIds.length,
+            onlineCount: ctx.employeeIds.filter((id) => PresenceService.isUserOnline(String(id))).length,
+            projectsCount: ctx.projectIds.length,
             activeProjectsCount,
             tasksSummary: {
-                totalTasks,
-                completedTasks,
-                pendingTasks: totalTasks - completedTasks,
-                overdueTasks,
-                completionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0,
+                totalTasks: agg.total,
+                openTasks: agg.open,
+                completedTasks: agg.completed,
+                pendingTasks: agg.open,
+                inProgressTasks: agg.inProgress,
+                blockedTasks: agg.blocked,
+                overdueTasks: agg.overdue,
+                dueNext7Days: agg.dueNext7Days,
+                completionRate: agg.completionRate,
             },
         };
     }
@@ -219,37 +251,34 @@ export class ManagerInspectionService {
             .lean();
         if (!team) throw AppError.notFound('Team not found');
 
-        const members = team.memberIds || [];
-        const memberIds = members.map((m: any) => m._id);
-
-        const tasks = await Task.find({
-            companyId: scope.companyId,
-            assignedToId: { $in: memberIds },
-        })
-            .populate('statusId', 'isCompleted')
-            .select('assignedToId progress statusId dueDate deliveryDate')
-            .lean();
+        const ctx = await buildManagerAnalyticsContext(scope, { teamId: teamIdStr, period: 'last_30_days' });
+        const allowed = new Set(ctx.employeeIds.map(String));
+        const members = ((team.memberIds || []) as any[]).filter((m) => m && allowed.has(String(m._id)));
+        const tasks = await loadScopedTasks(ctx, { assignedToId: { $in: members.map((m) => m._id) } });
+        const byMember = groupBy(tasks, (t) => (t.task.assignedToId ? String(t.task.assignedToId) : null));
 
         const memberStats = members.map((m: any) => {
-            const mIdStr = String(m._id);
-            const mTasks = tasks.filter((t: any) => String(t.assignedToId) === mIdStr);
-            const total = mTasks.length;
-            const completed = mTasks.filter((t: any) => t.progress === 100 || t.statusId?.isCompleted === true).length;
-            const now = new Date();
-            const overdue = mTasks.filter((t: any) => !(t.progress === 100 || t.statusId?.isCompleted === true) && t.dueDate && new Date(t.dueDate) < now).length;
-
+            const list = byMember.get(String(m._id)) || [];
+            const agg = aggregateTasks(list, ctx);
             return {
                 employee: { id: m._id, name: m.name, email: m.email, avatar: m.avatar },
-                totalTasks: total,
-                completedTasks: completed,
-                overdueTasks: overdue,
-                completionRate: total > 0 ? Math.round((completed / total) * 100) : 0,
+                totalTasks: agg.total,
+                openTasks: agg.open,
+                completedTasks: agg.completed,
+                overdueTasks: agg.overdue,
+                blockedTasks: agg.blocked,
+                completedLast30Days: agg.completedInPeriod,
+                onTimeRate: agg.onTimeRate,
+                completionRate: agg.completionRate,
+                workloadStatus: classifyWorkload(agg.open, agg.overdue),
+                isOnline: PresenceService.isUserOnline(String(m._id)),
             };
         });
 
         return {
             teamId: team._id,
             teamName: team.name,
+            period: ctx.reportingPeriod,
             membersPerformance: memberStats,
         };
     }
@@ -276,7 +305,7 @@ export class ManagerInspectionService {
         };
 
         if (query.search && query.search.trim()) {
-            const regex = new RegExp(query.search.trim(), 'i');
+            const regex = buildSearchRegex(query.search);
             const matchingUsers = await User.find({
                 _id: { $in: scope.allAccessibleEmployeeIds },
                 $or: [{ name: regex }, { email: regex }],
@@ -488,10 +517,9 @@ export class ManagerInspectionService {
     public static async getEmployeePerformance(scope: ManagerAccessScope, employeeIdStr: string) {
         await TeamAccessService.assertEmployeeAccess(scope.companyId.toString(), scope.managerId.toString(), employeeIdStr);
 
+        const ctx = await buildManagerAnalyticsContext(scope, { employeeId: employeeIdStr, period: 'last_30_days' });
         const [tasks, attendanceRecords, openEscalationsCount] = await Promise.all([
-            Task.find({ companyId: scope.companyId, assignedToId: employeeIdStr })
-                .populate('statusId', 'isCompleted')
-                .lean(),
+            loadScopedTasks(ctx),
             Attendance.find({ companyId: scope.companyId, employeeId: employeeIdStr })
                 .sort({ date: -1 })
                 .limit(30)
@@ -503,31 +531,20 @@ export class ManagerInspectionService {
             }),
         ]);
 
-        const totalTasks = tasks.length;
-        let completedTasks = 0;
-        let overdueTasks = 0;
-        let onTimeCompletedCount = 0;
-        const now = new Date();
-
-        for (const t of tasks as any[]) {
-            const isCompleted = t.progress === 100 || t.statusId?.isCompleted === true;
-            if (isCompleted) {
-                completedTasks++;
-                if (!t.dueDate || (t.deliveryDate && new Date(t.deliveryDate) <= new Date(t.dueDate))) {
-                    onTimeCompletedCount++;
-                }
-            } else if (t.dueDate && new Date(t.dueDate) < now) {
-                overdueTasks++;
-            }
-        }
+        const agg = aggregateTasks(tasks, ctx);
+        const totalTasks = agg.total;
+        const completedTasks = agg.completed;
+        const overdueTasks = agg.overdue;
 
         let presentDays = 0;
         let lateDays = 0;
         let totalWorkedMinutes = 0;
 
         for (const a of attendanceRecords as any[]) {
-            if (['PRESENT', 'LATE', 'HALF_DAY'].includes(a.status)) presentDays++;
-            if (a.metrics?.lateMinutes > 0 || a.punchStatus === 'LATE') lateDays++;
+            const worked = ['PRESENT', 'HALF_DAY', 'CHECKED_IN', 'CHECKED_OUT'].includes(a.status) || !!a.actual?.firstCheckIn;
+            if (!worked) continue;
+            presentDays++;
+            if ((a.metrics?.lateMinutes ?? 0) > 0 || a.punchStatus === 'LATE') lateDays++;
             totalWorkedMinutes += a.actual?.workedMinutes || 0;
         }
 
@@ -536,10 +553,12 @@ export class ManagerInspectionService {
             taskMetrics: {
                 totalTasks,
                 completedTasks,
-                pendingTasks: totalTasks - completedTasks,
+                pendingTasks: agg.open,
                 overdueTasks,
-                completionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0,
-                onTimeDeliveryRate: completedTasks > 0 ? Math.round((onTimeCompletedCount / completedTasks) * 100) : 100,
+                blockedTasks: agg.blocked,
+                completionRate: agg.completionRate,
+                completedLast30Days: agg.completedInPeriod,
+                onTimeDeliveryRate: agg.onTimeRate,
             },
             attendanceMetrics: {
                 evaluatedDays: attendanceRecords.length,

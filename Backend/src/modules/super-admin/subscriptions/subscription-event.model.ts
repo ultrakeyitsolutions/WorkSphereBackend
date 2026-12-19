@@ -1,4 +1,5 @@
-import { Schema, model } from 'mongoose';
+import mongoose, { Schema, model } from 'mongoose';
+import { ProductAnalytics } from '../../../services/product-analytics.service';
 import { ISubscriptionEventDocument, SubscriptionEventType } from './subscription-event.types';
 import { SubscriptionStatus } from './subscription.types';
 
@@ -55,6 +56,31 @@ const subscriptionEventSchema = new Schema<ISubscriptionEventDocument>(
 subscriptionEventSchema.index({ subscriptionId: 1 });
 subscriptionEventSchema.index({ companyId: 1 });
 subscriptionEventSchema.index({ type: 1 });
+
+// Product analytics: every subscription change (created, upgraded, paused, cancelled,
+// expired, renewed…) is recorded through this model, so one hook covers them all.
+// Fire-and-forget: never delays or fails the save.
+subscriptionEventSchema.post('save', function (doc: any) {
+    void (async () => {
+        try {
+            const Plan: any = mongoose.models.Plan;
+            const plan = doc.toPlanId && Plan ? await Plan.findById(doc.toPlanId, 'name code', { lean: true }) : null;
+            ProductAnalytics.capture({
+                event: 'subscription_changed',
+                userId: doc.performedBy ? String(doc.performedBy) : null,
+                companyId: String(doc.companyId),
+                properties: {
+                    change: String(doc.type || '').toLowerCase(),
+                    from_status: doc.fromStatus,
+                    to_status: doc.toStatus,
+                    plan: plan?.code || plan?.name,
+                },
+            });
+        } catch {
+            /* ignore */
+        }
+    })();
+});
 
 export const SubscriptionEvent = model<ISubscriptionEventDocument>('SubscriptionEvent', subscriptionEventSchema);
 export default SubscriptionEvent;

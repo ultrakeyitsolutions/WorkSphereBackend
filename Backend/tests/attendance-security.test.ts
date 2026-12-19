@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import { app } from '../src/app';
 import { Attendance } from '../src/modules/attendance/attendance.model';
+import { AttendanceAdjustment } from '../src/modules/attendance/attendance-adjustment.model';
 import { Holiday } from '../src/modules/attendance/holiday.model';
 import { LeaveRequest } from '../src/modules/attendance/leave.model';
 import { Shift } from '../src/modules/shifts/shift.model';
@@ -77,6 +78,16 @@ describe('Attendance System - Security & Access Control Tests', () => {
             lean: vi.fn().mockResolvedValue([]),
         } as any);
 
+        vi.spyOn(AttendanceAdjustment, 'find').mockReturnValue({
+            populate: vi.fn().mockReturnValue({
+                populate: vi.fn().mockReturnValue({
+                    sort: vi.fn().mockReturnValue({
+                        lean: vi.fn().mockResolvedValue([]),
+                    }),
+                }),
+            }),
+        } as any);
+
         vi.spyOn(LeaveRequest, 'find').mockReturnValue({
             lean: vi.fn().mockResolvedValue([]),
         } as any);
@@ -85,6 +96,15 @@ describe('Attendance System - Security & Access Control Tests', () => {
             populate: vi.fn().mockReturnValue({
                 sort: vi.fn().mockReturnValue({
                     lean: vi.fn().mockResolvedValue(null),
+                }),
+            }),
+        } as any);
+
+        // The calendar resolves the shift of every day in one query
+        vi.spyOn(EmployeeShiftAssignment, 'find').mockReturnValue({
+            populate: vi.fn().mockReturnValue({
+                sort: vi.fn().mockReturnValue({
+                    lean: vi.fn().mockResolvedValue([]),
                 }),
             }),
         } as any);

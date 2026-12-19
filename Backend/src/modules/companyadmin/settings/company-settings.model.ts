@@ -29,6 +29,8 @@ export const DEFAULT_ATTENDANCE_POLICIES = {
     autoCheckOutTime: '20:00',
     overtimeThresholdMinutes: 480, // 8 hours
     halfDayThresholdMinutes: 240,   // 4 hours
+    compOffEnabled: true,           // working a holiday / week-off earns a comp-off (after approval)
+    compOffExpiryDays: 90,          // unspent comp-off lapses this many days after the day worked
 };
 
 export const DEFAULT_SECURITY_POLICIES = {
@@ -89,6 +91,8 @@ const attendancePoliciesSchema = new Schema(
         autoCheckOutTime: { type: String, default: DEFAULT_ATTENDANCE_POLICIES.autoCheckOutTime },
         overtimeThresholdMinutes: { type: Number, default: DEFAULT_ATTENDANCE_POLICIES.overtimeThresholdMinutes },
         halfDayThresholdMinutes: { type: Number, default: DEFAULT_ATTENDANCE_POLICIES.halfDayThresholdMinutes },
+        compOffEnabled: { type: Boolean, default: DEFAULT_ATTENDANCE_POLICIES.compOffEnabled },
+        compOffExpiryDays: { type: Number, default: DEFAULT_ATTENDANCE_POLICIES.compOffExpiryDays, min: 0, max: 730 },
     },
     { _id: false }
 );
@@ -147,9 +151,24 @@ const paletteSubSchema = new Schema(
     { _id: false }
 );
 
+/**
+ * The company's raw brand colours (what an admin picked). Accessible light/dark tokens are generated
+ * from these at runtime by the frontend theme engine, so improving the rules updates every company.
+ */
+const brandSubSchema = new Schema(
+    {
+        primary: { type: String, trim: true, maxlength: 9 },
+        secondary: { type: String, trim: true, maxlength: 9 },
+        text: { type: String, trim: true, maxlength: 9, default: null },
+        textSecondary: { type: String, trim: true, maxlength: 9, default: null },
+    },
+    { _id: false }
+);
+
 const themeSchema = new Schema(
     {
         version: { type: Number, default: 1 },
+        brand: { type: brandSubSchema, default: null },
         light: {
             type: paletteSubSchema,
             default: () => ({ ...DEFAULT_LIGHT_PALETTE }),

@@ -51,6 +51,15 @@ const impersonationSessionSchema = new Schema<IImpersonationSessionDocument>(
             type: String,
             default: null,
         },
+        reason: {
+            type: String,
+            default: null,
+            maxlength: 500,
+        },
+        readOnly: {
+            type: Boolean,
+            default: false,
+        },
     },
     {
         timestamps: true,

@@ -1,6 +1,8 @@
 import { Types } from 'mongoose';
 import { User } from '../users/user.model';
+import { Company } from '../super-admin/companies/company.model';
 import { CompanyMember } from '../companyadmin/invitations/company-member.model';
+import { TeamAccessService } from '../manager/services/team-access.service';
 import { DateRangeUtil } from './utils/date-range.util';
 import { PerformanceRepository } from './repositories/performance.repository';
 import { ProductivityService } from './services/productivity.service';
@@ -14,327 +16,256 @@ import {
     DailyTrendItemDto,
     PerformanceDailyResponse,
     PerformanceMeetingsResponse,
+    PerformancePeriod,
     PerformanceSummaryResponse,
     PerformanceTasksResponse,
     PerformanceTimelineResponse,
 } from './performance.types';
 
+const ADMIN_ROLES = ['COMPANY_ADMIN', 'ADMIN'];
+
+type PagedQuery = DateRangeQuery & { page?: number; limit?: number };
+
+interface AccessContext {
+    companyId: string;
+    targetUser: any;
+    membership: any;
+    period: PerformancePeriod;
+}
+
 export class PerformanceService {
     /**
-     * Resolves complete performance overview summary for a user.
+     * Authorises the request and resolves the company + period.
+     *
+     * Rules:
+     *  - Data is always read from the requester's company (never the target's "home" company).
+     *  - The target must belong to that company (CompanyMember or primary companyId); otherwise 404,
+     *    so the existence of users in other organisations is not revealed.
+     *  - Self: allowed. SUPER_ADMIN / COMPANY_ADMIN / Admin: allowed within the company.
+     *  - Anyone else (managers): allowed only for employees in their active manager scope
+     *    (teams, individual employees, projects, departments) via TeamAccessService.
      */
-    public static async getPerformanceSummary(
+    public static async resolveAccess(
         requester: TokenPayload,
         targetUserId: string,
-        query: DateRangeQuery
-    ): Promise<PerformanceSummaryResponse> {
-        // 1. Verify User & Tenant Access Control
-        const targetUser = await this.verifyAndFetchUser(requester, targetUserId);
-        const companyId = targetUser.companyId ? targetUser.companyId.toString() : (requester.companyId || '');
-        if (!companyId) {
-            throw AppError.badRequest('Missing company context');
+        query: DateRangeQuery,
+        now: Date = new Date()
+    ): Promise<AccessContext> {
+        if (!Types.ObjectId.isValid(targetUserId)) {
+            throw AppError.badRequest('Invalid user ID parameter');
         }
 
-        // 2. Resolve Date Boundaries
-        const period = DateRangeUtil.resolvePeriod(query);
+        const role = (requester.role || '').toUpperCase();
+        const isSuperAdmin = role === 'SUPER_ADMIN';
+        const isSelf = String(requester.userId) === targetUserId;
 
-        // 3. Parallel Aggregation Queries via Promise.all()
-        const [
-            attendanceRes,
-            trackingRes,
-            taskMetrics,
-            projectMetrics,
-            meetingRes,
-        ] = await Promise.all([
-            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getTaskMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getProjectMetrics(companyId, targetUserId),
-            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period.from, period.to),
-        ]);
+        const targetUser: any = await User.findById(targetUserId)
+            .select('name email avatar avatarUrl companyId role createdAt')
+            .populate('role', 'name')
+            .lean();
+        if (!targetUser) throw AppError.notFound('User not found');
 
-        // 4. Deterministic Productivity Score Calculation
-        const productivity = ProductivityService.calculateScore(
-            attendanceRes.metrics,
-            trackingRes.metrics,
-            taskMetrics
-        );
+        const companyId = requester.companyId
+            ? String(requester.companyId)
+            : isSuperAdmin && targetUser.companyId
+                ? String(targetUser.companyId)
+                : '';
+        if (!companyId || !Types.ObjectId.isValid(companyId)) {
+            throw AppError.forbidden('Missing organization context');
+        }
 
-        // 5. Fetch Role and Designation
-        const companyMember = await CompanyMember.findOne({
+        const membership: any = await CompanyMember.findOne({
             companyId: new Types.ObjectId(companyId),
             userId: new Types.ObjectId(targetUserId),
         })
             .populate('roleId', 'name')
-            .populate('designationId', 'title name')
+            .populate('designationId', 'name')
             .lean();
 
-        const role = (companyMember?.roleId as any)?.name || (targetUser as any).role?.name || requester.role || 'Member';
-        const designation = (companyMember?.designationId as any)?.title || (companyMember?.designationId as any)?.name || null;
+        const belongs = !!membership || String(targetUser.companyId || '') === companyId;
+        if (!belongs) throw AppError.notFound('User not found in this organization');
 
-        // 6. Audit Log Fire-and-Forget
-        try {
-            AuditLogService.log({
-                companyId: new Types.ObjectId(companyId),
-                userId: new Types.ObjectId(requester.userId),
-                action: AuditAction.USER_PERFORMANCE_VIEW,
-                module: 'PERFORMANCE',
-                details: `Viewed performance review for user ${targetUser.name} (${targetUserId})`,
-                metadata: { targetUserId, range: period.range, score: productivity.score },
-            } as any).catch(() => { });
-        } catch {
-            // Non-blocking audit log catch
+        if (!isSelf && !isSuperAdmin && !ADMIN_ROLES.includes(role)) {
+            let allowed = false;
+            try {
+                allowed = await TeamAccessService.canAccessEmployee(companyId, String(requester.userId), targetUserId);
+            } catch {
+                allowed = false;
+            }
+            if (!allowed) {
+                throw AppError.forbidden('You are not authorized to view performance details of this member');
+            }
         }
+
+        const company: any = await Company.findById(companyId).select('timezone').lean();
+        const period = DateRangeUtil.resolvePeriod(query, company?.timezone, now);
+
+        return { companyId, targetUser, membership, period };
+    }
+
+    public static async getPerformanceSummary(
+        requester: TokenPayload,
+        targetUserId: string,
+        query: DateRangeQuery,
+        now: Date = new Date()
+    ): Promise<PerformanceSummaryResponse> {
+        const { companyId, targetUser, membership, period } = await this.resolveAccess(requester, targetUserId, query, now);
+
+        const [attendanceRes, trackingRes, taskRes, projectMetrics, meetingRes] = await Promise.all([
+            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTaskMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getProjectMetrics(companyId, targetUserId),
+            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period),
+        ]);
+
+        const productivity = ProductivityService.calculateScore(
+            attendanceRes.metrics,
+            trackingRes.metrics,
+            taskRes.metrics
+        );
+
+        AuditLogService.log({
+            companyId: new Types.ObjectId(companyId),
+            userId: new Types.ObjectId(String(requester.userId)),
+            action: AuditAction.USER_PERFORMANCE_VIEW,
+            module: 'PERFORMANCE',
+            details: `Viewed performance review for user ${targetUser.name} (${targetUserId})`,
+            metadata: { targetUserId, range: period.range, from: period.fromDate, to: period.toDate, score: productivity.score },
+        } as any).catch(() => { });
 
         return {
             user: {
-                id: targetUser._id.toString(),
+                id: String(targetUser._id),
                 name: targetUser.name || '',
                 email: targetUser.email,
-                avatar: (targetUser as any).avatar || null,
-                role,
-                designation,
-                joinDate: targetUser.createdAt,
+                avatar: targetUser.avatarUrl || targetUser.avatar || null,
+                role: membership?.roleId?.name || targetUser.role?.name || null,
+                designation: membership?.designationId?.name || null,
+                joinDate: membership?.joinedAt || targetUser.createdAt,
             },
-            period: {
-                range: period.range,
-                from: period.from.toISOString(),
-                to: period.to.toISOString(),
-                timezone: period.timezone,
-            },
+            period: DateRangeUtil.toPeriodDto(period),
             productivity,
             attendance: attendanceRes.metrics,
             timeTracking: trackingRes.metrics,
-            tasks: taskMetrics,
+            tasks: taskRes.metrics,
             projects: projectMetrics,
             meetings: meetingRes.metrics,
         };
     }
 
-    /**
-     * Retrieves paginated chronological timeline of employee activities.
-     */
     public static async getTimeline(
         requester: TokenPayload,
         targetUserId: string,
-        query: DateRangeQuery & { page?: number; limit?: number }
+        query: PagedQuery,
+        now: Date = new Date()
     ): Promise<PerformanceTimelineResponse> {
-        const targetUser = await this.verifyAndFetchUser(requester, targetUserId);
-        const companyId = targetUser.companyId ? targetUser.companyId.toString() : (requester.companyId || '');
-        if (!companyId) throw AppError.badRequest('Missing company context');
-
-        const period = DateRangeUtil.resolvePeriod(query);
+        const { companyId, targetUser, period } = await this.resolveAccess(requester, targetUserId, query, now);
         const page = Math.max(1, query.page || 1);
         const limit = Math.min(100, Math.max(1, query.limit || 25));
 
         const [attendanceRes, trackingRes, taskActivities, meetingRes] = await Promise.all([
-            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getTaskActivities(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period.from, period.to),
+            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTaskActivities(companyId, targetUserId, period),
+            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period),
         ]);
 
-        const allTimelineEvents = TimelineService.buildTimeline(
+        const events = TimelineService.buildTimeline(
             attendanceRes.rawLogs,
             trackingRes.rawLogs,
             taskActivities,
-            meetingRes.rawLogs
+            meetingRes.rawLogs,
+            { from: period.from, to: period.effectiveTo, userId: targetUserId }
         );
 
-        const total = allTimelineEvents.length;
-        const pages = Math.ceil(total / limit) || 1;
-        const startIndex = (page - 1) * limit;
-        const paginatedEvents = allTimelineEvents.slice(startIndex, startIndex + limit);
-
+        const total = events.length;
         return {
-            user: { id: targetUser._id.toString(), name: targetUser.name || '' },
-            period: { from: period.from.toISOString(), to: period.to.toISOString() },
-            timeline: paginatedEvents,
-            pagination: {
-                page,
-                limit,
-                total,
-                pages,
-            },
+            user: { id: String(targetUser._id), name: targetUser.name || '' },
+            period: DateRangeUtil.toPeriodDto(period),
+            timeline: events.slice((page - 1) * limit, page * limit),
+            pagination: { page, limit, total, pages: Math.max(1, Math.ceil(total / limit)) },
         };
     }
 
-    /**
-     * Retrieves paginated task breakdown list.
-     */
     public static async getTasks(
         requester: TokenPayload,
         targetUserId: string,
-        query: DateRangeQuery & { page?: number; limit?: number }
+        query: PagedQuery,
+        now: Date = new Date()
     ): Promise<PerformanceTasksResponse> {
-        const targetUser = await this.verifyAndFetchUser(requester, targetUserId);
-        const companyId = targetUser.companyId ? targetUser.companyId.toString() : (requester.companyId || '');
-        if (!companyId) throw AppError.badRequest('Missing company context');
+        const { companyId, targetUser, period } = await this.resolveAccess(requester, targetUserId, query, now);
 
-        const period = DateRangeUtil.resolvePeriod(query);
-
-        const [metrics, detailed] = await Promise.all([
-            PerformanceRepository.getTaskMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getDetailedTasks(companyId, targetUserId, period.from, period.to, query.page, query.limit),
+        const [taskRes, detailed] = await Promise.all([
+            PerformanceRepository.getTaskMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getDetailedTasks(companyId, targetUserId, period, query.page, query.limit),
         ]);
 
         return {
-            user: { id: targetUser._id.toString(), name: targetUser.name || '' },
-            metrics,
+            user: { id: String(targetUser._id), name: targetUser.name || '' },
+            period: DateRangeUtil.toPeriodDto(period),
+            metrics: taskRes.metrics,
             tasks: detailed.tasks,
-            pagination: {
-                page: detailed.page,
-                limit: query.limit || 25,
-                total: detailed.total,
-                pages: detailed.pages,
-            },
+            pagination: { page: detailed.page, limit: detailed.limit, total: detailed.total, pages: detailed.pages },
         };
     }
 
-    /**
-     * Retrieves paginated meeting attendance list.
-     */
     public static async getMeetings(
         requester: TokenPayload,
         targetUserId: string,
-        query: DateRangeQuery & { page?: number; limit?: number }
+        query: PagedQuery,
+        now: Date = new Date()
     ): Promise<PerformanceMeetingsResponse> {
-        const targetUser = await this.verifyAndFetchUser(requester, targetUserId);
-        const companyId = targetUser.companyId ? targetUser.companyId.toString() : (requester.companyId || '');
-        if (!companyId) throw AppError.badRequest('Missing company context');
-
-        const period = DateRangeUtil.resolvePeriod(query);
+        const { companyId, targetUser, period } = await this.resolveAccess(requester, targetUserId, query, now);
 
         const [meetingRes, detailed] = await Promise.all([
-            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getDetailedMeetings(companyId, targetUserId, period.from, period.to, query.page, query.limit),
+            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period),
+            PerformanceRepository.getDetailedMeetings(companyId, targetUserId, period, query.page, query.limit),
         ]);
 
         return {
-            user: { id: targetUser._id.toString(), name: targetUser.name || '' },
+            user: { id: String(targetUser._id), name: targetUser.name || '' },
+            period: DateRangeUtil.toPeriodDto(period),
             metrics: meetingRes.metrics,
             meetings: detailed.meetings,
-            pagination: {
-                page: detailed.page,
-                limit: query.limit || 25,
-                total: detailed.total,
-                pages: detailed.pages,
-            },
+            pagination: { page: detailed.page, limit: detailed.limit, total: detailed.total, pages: detailed.pages },
         };
     }
 
     /**
-     * Retrieves day-by-day trend metrics across the selected date range.
+     * One row per elapsed day of the period (period timezone). Each column sums exactly to the
+     * matching summary total: checkedInMinutes → attendance.totalCheckedInMinutes,
+     * trackedMinutes → timeTracking.workMinutes, completedTasksCount → tasks.completed,
+     * meetingsCount → meetings.totalMeetings.
      */
     public static async getDailyTrends(
         requester: TokenPayload,
         targetUserId: string,
-        query: DateRangeQuery
+        query: DateRangeQuery,
+        now: Date = new Date()
     ): Promise<PerformanceDailyResponse> {
-        const targetUser = await this.verifyAndFetchUser(requester, targetUserId);
-        const companyId = targetUser.companyId ? targetUser.companyId.toString() : (requester.companyId || '');
-        if (!companyId) throw AppError.badRequest('Missing company context');
+        const { companyId, targetUser, period } = await this.resolveAccess(requester, targetUserId, query, now);
 
-        const period = DateRangeUtil.resolvePeriod(query);
-
-        const [attendanceRes, trackingRes, meetingRes] = await Promise.all([
-            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period.from, period.to),
-            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period.from, period.to),
+        const [attendanceRes, trackingRes, taskRes, meetingRes] = await Promise.all([
+            PerformanceRepository.getAttendanceMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTimeTrackingMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getTaskMetrics(companyId, targetUserId, period, now),
+            PerformanceRepository.getMeetingMetrics(companyId, targetUserId, period),
         ]);
 
-        const dailyMap = new Map<string, DailyTrendItemDto>();
-
-        // Initialize dates in range
-        const curr = new Date(period.from);
-        while (curr.getTime() <= period.to.getTime()) {
-            const dateStr = curr.toISOString().split('T')[0];
-            dailyMap.set(dateStr, {
-                date: dateStr,
-                checkedInMinutes: 0,
-                trackedMinutes: 0,
-                completedTasksCount: 0,
-                meetingsCount: 0,
-            });
-            curr.setDate(curr.getDate() + 1);
-        }
-
-        // Map attendance minutes per day
-        for (const log of attendanceRes.rawLogs) {
-            const dateStr = log.checkInTime.toISOString().split('T')[0];
-            const item = dailyMap.get(dateStr);
-            if (item) {
-                const end = log.checkOutTime || new Date();
-                const mins = Math.round((end.getTime() - log.checkInTime.getTime()) / (1000 * 60));
-                item.checkedInMinutes += mins;
-            }
-        }
-
-        // Map tracked minutes per day
-        for (const session of trackingRes.rawLogs) {
-            if (session.startedAt) {
-                const dateStr = session.startedAt.toISOString().split('T')[0];
-                const item = dailyMap.get(dateStr);
-                if (item) {
-                    item.trackedMinutes += Math.round((session.workedSeconds || 0) / 60);
-                }
-            }
-        }
-
-        // Map meeting counts per day
-        for (const m of meetingRes.rawLogs) {
-            if (m.startTime) {
-                const dateStr = new Date(m.startTime).toISOString().split('T')[0];
-                const item = dailyMap.get(dateStr);
-                if (item) {
-                    item.meetingsCount += 1;
-                }
-            }
-        }
-
-        const dailyTrends = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+        const attendanceByDay = new Map(attendanceRes.days.map((d) => [d.date, d.minutes]));
+        const dailyTrends: DailyTrendItemDto[] = DateRangeUtil.elapsedDates(period).map((date) => ({
+            date,
+            checkedInMinutes: attendanceByDay.get(date) || 0,
+            trackedMinutes: trackingRes.workMinutesByDay.get(date) || 0,
+            completedTasksCount: taskRes.completedByDay.get(date) || 0,
+            meetingsCount: meetingRes.meetingsByDay.get(date) || 0,
+        }));
 
         return {
-            user: { id: targetUser._id.toString(), name: targetUser.name || '' },
-            period: { from: period.from.toISOString(), to: period.to.toISOString() },
+            user: { id: String(targetUser._id), name: targetUser.name || '' },
+            period: DateRangeUtil.toPeriodDto(period),
             dailyTrends,
         };
-    }
-
-    /**
-     * Private helper to verify target user existence and multi-tenant authorization boundaries.
-     */
-    private static async verifyAndFetchUser(requester: TokenPayload, targetUserId: string) {
-        if (!Types.ObjectId.isValid(targetUserId)) {
-            throw AppError.badRequest('Invalid user ID parameter');
-        }
-
-        const targetUser = await User.findById(targetUserId).lean();
-        if (!targetUser) {
-            throw AppError.notFound('User not found');
-        }
-
-        const isSuperAdmin = requester.role === 'SUPER_ADMIN';
-        const isSameUser = requester.userId === targetUserId;
-        const isAdmin = ['COMPANY_ADMIN', 'ADMIN'].includes((requester.role || '').toUpperCase());
-
-        if (isSuperAdmin) {
-            return targetUser;
-        }
-
-        if (isAdmin) {
-            // Enforce company tenant isolation
-            if (targetUser.companyId && targetUser.companyId.toString() !== requester.companyId) {
-                throw AppError.forbidden('Forbidden: User belongs to a different organization');
-            }
-            return targetUser;
-        }
-
-        // Regular Member: can only view their own performance
-        if (!isSameUser) {
-            throw AppError.forbidden('Forbidden: You are not authorized to view performance details of other members');
-        }
-
-        return targetUser;
     }
 }

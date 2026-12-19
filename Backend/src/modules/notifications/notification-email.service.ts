@@ -1,5 +1,5 @@
 import mongoose, { Types } from 'mongoose';
-import { getMailTransporter, mailDefaults } from '../../config/mail';
+import { deliverMail } from '../companyadmin/settings/company-mail-delivery.service';
 import { env } from '../../config/env';
 import { INotification } from './notification.model';
 
@@ -64,9 +64,10 @@ export class EmailNotificationChannel {
 </html>
 `;
 
-            const transporter = getMailTransporter();
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                companyId: notification.companyId ? String(notification.companyId) : null,
+                resolveCompanyFromRecipient: true,
+                category: 'notification',
                 to: user.email,
                 subject: `[WorkSphere] ${title}`,
                 html,

@@ -25,6 +25,8 @@ export const createReleaseSchema = z.object({
             status: z.nativeEnum(ReleaseStatus).optional().default(ReleaseStatus.PLANNED),
             releaseNotes: z.string().trim().max(10000).optional().nullable(),
             sprintIds: z.array(idSchema).optional(),
+            // Tasks to put in this release right away (each task's Release field is set to it).
+            taskIds: z.array(idSchema).max(1000, 'You can add at most 1,000 tasks at once').optional(),
         })
         .refine(
             (data) => {

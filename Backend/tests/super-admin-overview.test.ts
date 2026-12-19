@@ -9,6 +9,11 @@ import { Subscription } from '../src/modules/super-admin/subscriptions/subscript
 import superAdminRouter from '../src/modules/super-admin';
 
 // Mock mongoose models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
     Company: {
         countDocuments: vi.fn(),

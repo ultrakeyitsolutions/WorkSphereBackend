@@ -345,6 +345,20 @@ export class LeaveAdminController {
         }
     }
 
+        static async resubmitLeave(req: AuthenticatedRequest, res: Response): Promise<Response> {
+        try {
+            const companyId = req.user?.companyId;
+            const userId = req.user?.userId;
+            const id = String(req.params.id);
+            if (!companyId || !userId) return sendError(res, 'Unauthorized', 401);
+            const leave = await LeaveService.resubmitLeave(companyId, id, userId, req.body);
+            return sendSuccess(res, 'Leave request updated and sent for approval', { leave }, 200);
+        } catch (err: any) {
+            if (err instanceof AppError) return sendError(res, err.message, err.statusCode);
+            return sendError(res, err.message || 'Failed to update leave request', 500);
+        }
+    }
+
     static async cancelLeave(req: AuthenticatedRequest, res: Response): Promise<Response> {
         try {
             const companyId = req.user?.companyId;

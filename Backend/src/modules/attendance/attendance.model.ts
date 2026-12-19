@@ -68,6 +68,11 @@ const attendanceSchema = new Schema<IAttendanceDocument>(
         holiday: {
             holidayId: { type: Schema.Types.ObjectId, ref: 'Holiday', default: null },
             holidayName: { type: String, default: null },
+            isHalfDay: { type: Boolean, default: false },
+        },
+        offDayWork: {
+            kind: { type: String, enum: ['HOLIDAY', 'WEEK_OFF', null], default: null },
+            holidayName: { type: String, default: null },
         },
         source: {
             type: String,

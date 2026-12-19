@@ -7,6 +7,11 @@ import { AuditLog } from '../src/modules/audit-logs/audit-log.model';
 import { User } from '../src/modules/users/user.model';
 import superAdminRouter from '../src/modules/super-admin';
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/auth/session/auth-session.model', () => ({
     AuthSession: {
         find: vi.fn(),

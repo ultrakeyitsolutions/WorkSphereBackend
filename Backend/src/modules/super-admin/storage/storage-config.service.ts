@@ -8,7 +8,7 @@ import {
 import { StorageProviderFactory } from '../../../infrastructure/storage/storage-provider.factory';
 import { CloudinaryStorageProvider } from '../../../infrastructure/storage/providers/cloudinary-storage.provider';
 import { env } from '../../../config/env';
-import { getRedisClient } from '../../../config/redis';
+import { getRedisClient, createSubscriberConnection } from '../../../config/redis';
 
 export class StorageConfigurationService {
     // In-memory cache for ultra-fast access on file uploads
@@ -33,7 +33,7 @@ export class StorageConfigurationService {
         try {
             const redis = getRedisClient();
             if (redis) {
-                const sub = redis.duplicate();
+                const sub = createSubscriberConnection('StorageConfig');
                 sub.subscribe('worksphere:storage_config_invalidated', (err) => {
                     if (err) {
                         console.warn('[StorageConfig] Failed to subscribe to Redis storage invalidation channel:', err.message);

@@ -9,7 +9,8 @@ import {
     setEmployeeLopOverrideSchema,
     leavePreviewSchema,
     approveLeaveWithBreakdownSchema,
-    requestLeaveRevisionSchema,
+        requestLeaveRevisionSchema,
+    resubmitLeaveSchema,
     approveLopDecisionSchema,
 } from './leave-admin.validator';
 
@@ -20,6 +21,8 @@ router.get('/my-balances', LeaveAdminController.getMyBalances);
 router.get('/my-lop-decisions', LeaveAdminController.getMyLopDecisions);
 router.get('/preview', validateRequest(leavePreviewSchema), LeaveAdminController.previewLeave);
 router.patch('/requests/:id/cancel', LeaveAdminController.cancelLeave);
+// Change a request the admin sent back (or a still-pending one) and send it again
+router.patch('/requests/:id', validateRequest(resubmitLeaveSchema), LeaveAdminController.resubmitLeave);
 
 // ─── Leave Policy Management (Admin Only) ──────────────────────────────────────
 router.get(

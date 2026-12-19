@@ -18,6 +18,15 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
     /**
      * Join conversation room after strictly verifying company, project, and participant access.
      */
+    /** Participant of a conversation that belongs to this user's company? */
+    const canUseConversation = async (conversationId: string): Promise<boolean> => {
+        const [conversation, participant] = await Promise.all([
+            Conversation.exists({ _id: conversationId, companyId: user.companyId }),
+            ConversationParticipant.exists({ conversationId, userId: user.userId }),
+        ]);
+        return !!conversation && !!participant;
+    };
+
     socket.on('join_conversation', async (data: { conversationId: string }, callback?: (response: any) => void) => {
         try {
             const chatAccess = await FeatureAccessService.checkAccess(user.companyId, 'enableChat');
@@ -79,6 +88,8 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
                 clientMessageId?: string;
                 text?: string;
                 fileId?: string;
+                replyToId?: string | null;
+                forwarded?: boolean;
                 audioMetadata?: {
                     duration?: number;
                     mimeType?: string;
@@ -98,7 +109,7 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
             callback?: (response: any) => void
         ) => {
             try {
-                const { conversationId, messageType, clientMessageId, text, fileId, audioMetadata, videoMetadata } = data;
+                const { conversationId, messageType, clientMessageId, text, fileId, replyToId, forwarded, audioMetadata, videoMetadata } = data;
 
                 const chatAccess = await FeatureAccessService.checkAccess(user.companyId, 'enableChat');
                 if (!chatAccess.allowed) {
@@ -120,6 +131,8 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
                     clientMessageId,
                     text,
                     fileId,
+                    replyToId,
+                    forwarded,
                     audioMetadata,
                     videoMetadata,
                 });
@@ -265,11 +278,14 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
             const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
             if (!isChatEnabled) return;
 
-            const { messageId, conversationId } = data;
+            const { messageId, conversationId } = data || ({} as any);
             if (!messageId || !Types.ObjectId.isValid(messageId)) return;
+            if (!conversationId || !Types.ObjectId.isValid(conversationId)) return;
+            // Only participants of a conversation in their own company may acknowledge it.
+            if (!(await canUseConversation(conversationId))) return;
 
-            const message = await Message.findById(messageId);
-            if (message && !message.deliveredAt) {
+            const message = await Message.findOne({ _id: messageId, conversationId });
+            if (message && !message.deliveredAt && String(message.senderId) !== String(user.userId)) {
                 message.deliveredAt = new Date();
                 await message.save();
 
@@ -292,8 +308,9 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
             const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
             if (!isChatEnabled) return;
 
-            const { conversationId } = data;
+            const { conversationId } = data || ({} as any);
             if (!conversationId || !Types.ObjectId.isValid(conversationId)) return;
+            if (!(await canUseConversation(conversationId))) return;
 
             const now = new Date();
 
@@ -335,22 +352,26 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
      */
     socket.on('sync_messages', async (data: { conversationId: string; since: string }, callback?: (res: any) => void) => {
         try {
-            const { conversationId, since } = data;
-            if (!conversationId || !since) {
+            const { conversationId, since } = data || ({} as any);
+            // Strings only: an object here would be read by MongoDB as a query
+            // operator (e.g. {"$ne":null}) and match every conversation.
+            if (typeof conversationId !== 'string' || !Types.ObjectId.isValid(conversationId) || typeof since !== 'string') {
                 if (callback) callback({ success: false, message: 'Missing parameters' });
                 return;
             }
+            const sinceDate = new Date(since);
+            if (Number.isNaN(sinceDate.getTime())) {
+                if (callback) callback({ success: false, message: 'Invalid date' });
+                return;
+            }
 
-            const isParticipant = await ConversationParticipant.exists({
-                conversationId,
-                userId: user.userId,
-            });
-            if (!isParticipant) {
+            // Same check as the other chat events: the conversation must belong
+            // to this user's company and the user must be a participant.
+            if (!(await canUseConversation(conversationId))) {
                 if (callback) callback({ success: false, message: 'Unauthorized' });
                 return;
             }
 
-            const sinceDate = new Date(since);
             const missedMessages = await Message.find({
                 conversationId,
                 createdAt: { $gt: sinceDate },

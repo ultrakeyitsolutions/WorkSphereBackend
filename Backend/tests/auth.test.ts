@@ -90,14 +90,18 @@ describe('Authentication & Health API tests', () => {
     });
 
     describe('GET /health', () => {
-        it('should return 200 with api status details', async () => {
+        it('should return 200 without revealing the environment', async () => {
             const res = await request(app).get('/health');
             expect(res.status).toBe(200);
-            expect(res.body).toEqual({
+            expect(res.body).toMatchObject({
                 success: true,
                 message: 'WorkSphere API is running',
-                environment: 'test',
             });
+            expect(['ok', 'degraded']).toContain(res.body.status);
+            expect(typeof res.body.uptime).toBe('number');
+            expect(['connected', 'connecting', 'disconnected', 'disconnecting', 'unknown']).toContain(res.body.database);
+            // Only these fields: no environment, version or host details
+            expect(Object.keys(res.body).sort()).toEqual(['database', 'message', 'status', 'success', 'uptime']);
         });
     });
 
@@ -132,6 +136,26 @@ describe('Authentication & Health API tests', () => {
             expect(res.status).toBe(201);
             expect(res.body.success).toBe(true);
             expect(res.body.data.email).toBe('newuser@example.com');
+        });
+
+        it('ignores a client-supplied roleName (cannot self-register as SUPER_ADMIN)', async () => {
+            const mockQueryFindOne = { populate: vi.fn().mockReturnThis(), then: function(resolve: any) { return Promise.resolve(null).then(resolve); } };
+            (User.findOne as any).mockReturnValue(mockQueryFindOne);
+            (Role.findOne as any).mockClear();
+            (Role.findOne as any).mockResolvedValue({ _id: 'role_123', name: 'User' });
+            const mockQueryFindById = { populate: vi.fn().mockReturnThis(), then: function(resolve: any) { return Promise.resolve({
+                    _id: 'user_456', name: 'Evil', email: 'evil@example.com', isActive: true,
+                    role: { _id: 'role_123', name: 'User', permissions: [] },
+                }).then(resolve); } };
+            (User.findById as any).mockReturnValue(mockQueryFindById);
+
+            const res = await request(app)
+                .post('/api/auth/register')
+                .send({ name: 'Evil', email: 'evil@example.com', password: 'password123', roleName: 'SUPER_ADMIN' });
+
+            expect(res.status).toBe(201);
+            expect(Role.findOne).toHaveBeenCalledWith({ name: 'User' });
+            expect(Role.findOne).not.toHaveBeenCalledWith({ name: 'SUPER_ADMIN' });
         });
 
         it('should fail registration if email is already taken', async () => {

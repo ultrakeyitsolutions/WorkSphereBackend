@@ -5,6 +5,11 @@ import { generateAccessToken } from '../src/utils/tokens';
 import { NotificationSoundService } from '../src/modules/notification-sounds/notification-sound.service';
 
 // Mock StorageConfigurationService
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/storage/storage-config.service', () => ({
     StorageConfigurationService: {
         getActiveConfiguration: vi.fn().mockResolvedValue({

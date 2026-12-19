@@ -77,9 +77,23 @@ export const modePaletteSchema = z
  * { light?: { ... }, dark?: { ... } }
  * or { theme: { light?: { ... }, dark?: { ... } } }
  */
+/** "#RGB" or "#RRGGBB". Brand colours are never judged on contrast here: the theme engine corrects them. */
+const HEX_REGEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const hexSchema = z.string().trim().regex(HEX_REGEX, 'Use a colour code like #2563EB.');
+
+export const brandSchema = z
+    .object({
+        primary: hexSchema,
+        secondary: hexSchema,
+        text: hexSchema.nullable().optional(),
+        textSecondary: hexSchema.nullable().optional(),
+    })
+    .strip();
+
 export const updateCompanyThemeSchema = z.object({
     body: z
         .object({
+            brand: brandSchema.optional(),
             light: modePaletteSchema.optional(),
             dark: modePaletteSchema.optional(),
             theme: z
@@ -100,11 +114,12 @@ export const updateCompanyThemeSchema = z.object({
         .strip()
         .refine(
             (data) => {
+                const hasBrand = Boolean(data.brand);
                 const hasDirect = Boolean(data.light || data.dark);
                 const hasNested = Boolean(data.theme && (data.theme.light || data.theme.dark));
-                return hasDirect || hasNested;
+                return hasBrand || hasDirect || hasNested;
             },
-            { message: 'Request must include at least one mode palette to update (light or dark).' }
+            { message: 'Send the brand colours to save (or a light/dark palette).' }
         ),
 });
 

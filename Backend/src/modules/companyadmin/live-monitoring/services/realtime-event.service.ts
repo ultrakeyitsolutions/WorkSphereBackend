@@ -192,7 +192,9 @@ export class RealtimeEventService {
         eventType: string,
         data: T
     ): Promise<IMonitoringEventEnvelope<T>> {
-        const sequence = await this.getNextSequence(companyId);
+        // Not stored, so it must not consume a sequence number: resume replays stored
+        // activity by sequence, and burnt numbers looked like missed events.
+        const sequence = await this.getCurrentSequence(companyId);
         const eventId = `ev_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
         const envelope: IMonitoringEventEnvelope<T> = {

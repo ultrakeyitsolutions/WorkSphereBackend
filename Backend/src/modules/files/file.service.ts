@@ -21,6 +21,10 @@ export interface UploadOptions {
     folder?: string;
 }
 
+/** Types a browser may display inline from our origin without running code. */
+const INLINE_SAFE_MIME = /^(image\/(png|jpe?g|gif|webp|avif|bmp|heic|heif)|video\/[\w.+-]+|audio\/[\w.+-]+|application\/pdf)(;.*)?$/i;
+export const isInlineSafeMime = (mime?: string | null): boolean => !!mime && INLINE_SAFE_MIME.test(String(mime).trim());
+
 export class FileService {
     /**
      * Upload a file using the dynamically resolved active storage provider.
@@ -167,10 +171,10 @@ export class FileService {
         if (file.contextType === 'CHAT' || file.contextType === 'MESSAGE') {
             // Requester must be an active participant of the conversation
             if (file.contextId) {
-                const isParticipant = await ChatService.isParticipant(
-                    file.contextId.toString(),
-                    user.userId
-                );
+                const isParticipant =
+                    (await ChatService.isParticipant(file.contextId.toString(), user.userId)) ||
+                    // forwarded into one of the user's chats
+                    (await ChatService.canAccessChatFile(file._id.toString(), user.userId));
                 if (!isParticipant) {
                     throw new Error('FORBIDDEN_CONVERSATION');
                 }
@@ -184,6 +188,24 @@ export class FileService {
                 );
                 if (!canAccess) {
                     throw new Error('FORBIDDEN_PROJECT');
+                }
+            }
+        } else if (file.contextType === 'DOCUMENT' && file.contextId && Types.ObjectId.isValid(String(file.contextId))) {
+            // Escalation evidence is HR material: only the employee it concerns,
+            // the uploader, company admins and managers may open it.
+            const { EscalationCase } = await import('../escalation/models/EscalationCase.js');
+            const escalation: any = await EscalationCase.findOne(
+                { _id: file.contextId, companyId: file.companyId },
+                'employeeId',
+                { lean: true }
+            );
+            if (escalation) {
+                const isPrivileged = ['COMPANY_ADMIN', 'Admin', 'MANAGER'].includes(user.role);
+                const isOwner =
+                    String(escalation.employeeId) === String(user.userId) ||
+                    String(file.uploadedBy) === String(user.userId);
+                if (!isPrivileged && !isOwner) {
+                    throw new Error('FORBIDDEN_ESCALATION_EVIDENCE');
                 }
             }
         }
@@ -266,14 +288,26 @@ export class FileService {
     ): Promise<void> {
         const file = await this.getAuthorizedFile(fileId, user);
 
-        const mimeType = file.mimeType || 'video/mp4';
         const fileName = file.originalName || 'video.mp4';
         const totalSize = file.size;
+        // The stored MIME type came from the uploader's browser. Only plain
+        // media types and PDF may be shown inline; anything else (HTML, SVG,
+        // XML, scripts…) is sent as an opaque download so it can never run as a
+        // page on the API's origin.
+        const inlineSafe = isInlineSafeMime(file.mimeType);
+        const mimeType = inlineSafe ? String(file.mimeType || 'video/mp4') : 'application/octet-stream';
+        const effectiveDisposition = inlineSafe ? disposition : 'attachment';
 
         // Base response headers for all media streaming responses
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Content-Type', mimeType);
-        res.setHeader('Content-Disposition', `${disposition}; filename="${encodeURIComponent(fileName)}"`);
+        res.setHeader('Content-Disposition', `${effectiveDisposition}; filename="${encodeURIComponent(fileName)}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        // Even if a browser rendered it, the file gets no scripts, forms or same-origin access.
+        // (Not for PDFs: Chrome's PDF viewer refuses to open inside a sandbox.)
+        if (!/^application\/pdf/i.test(mimeType)) {
+            res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'");
+        }
         res.setHeader('Cache-Control', 'private, max-age=3600');
 
         if (isHead) {
@@ -344,7 +378,9 @@ export class FileService {
             res.status(response.status);
             const contentRange = response.headers.get('content-range');
             const contentLength = response.headers.get('content-length');
-            const resolvedType = response.headers.get('content-type') || mimeType;
+            // Keep our safe type: a storage provider's content-type (e.g. text/html) must not override it.
+            const providerType = response.headers.get('content-type') || '';
+            const resolvedType = inlineSafe && isInlineSafeMime(providerType) ? providerType : mimeType;
 
             res.setHeader('Content-Type', resolvedType);
             if (contentRange) res.setHeader('Content-Range', contentRange);

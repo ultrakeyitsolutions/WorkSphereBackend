@@ -140,9 +140,11 @@ export class LeaveBalanceService {
     static async releasePendingBalance(
         companyId: string,
         employeeId: string,
-        leaveType: LeaveType,
-        monthBreakdown: ILeaveMonthAllocation[]
+                leaveType: LeaveType,
+        monthBreakdown: ILeaveMonthAllocation[],
+        options: { countAsCancelled?: boolean } = {}
     ) {
+        const countAsCancelled = options.countAsCancelled ?? true;
         for (const allocation of monthBreakdown) {
             const balance = await EmployeeMonthlyLeaveBalance.findOne({
                 companyId: new Types.ObjectId(companyId),
@@ -150,13 +152,15 @@ export class LeaveBalanceService {
                 month: allocation.month,
                 leaveType,
             });
-
             if (balance) {
                 balance.pendingPaidDays = Math.max(
                     0,
-                    balance.pendingPaidDays - (allocation.eligiblePaidDays || 0)
+                                        balance.pendingPaidDays - (allocation.eligiblePaidDays || 0)
                 );
-                balance.rejectedCancelledDays += allocation.totalDays;
+                // A changed (resubmitted) request is not a cancellation: just undo its "requested" days.
+                if (countAsCancelled) balance.rejectedCancelledDays += allocation.totalDays;
+                // (reservePendingBalance only counted months with paid days)
+                else if ((allocation.eligiblePaidDays || 0) > 0) balance.requestedDays = Math.max(0, balance.requestedDays - allocation.totalDays);
                 balance.availablePaidBalance = Math.max(
                     0,
                     balance.totalEligiblePaidDays - balance.approvedPaidDays - balance.pendingPaidDays
@@ -220,9 +224,12 @@ export class LeaveBalanceService {
     static async commitApprovedBalance(
         companyId: string,
         employeeId: string,
-        leaveType: LeaveType,
-        monthBreakdown: ILeaveMonthAllocation[]
+                leaveType: LeaveType,
+        monthBreakdown: ILeaveMonthAllocation[],
+        /** What was reserved while pending, when the admin changed the split on approval. */
+        reservedBreakdown: ILeaveMonthAllocation[] = monthBreakdown
     ) {
+        const reservedByMonth = new Map(reservedBreakdown.map((m) => [m.month, m.eligiblePaidDays || 0]));
         for (const allocation of monthBreakdown) {
             const balance = await this.getOrInitMonthlyBalance(
                 companyId,
@@ -230,11 +237,10 @@ export class LeaveBalanceService {
                 allocation.month,
                 leaveType
             );
-
             // Deduct from pending reservation
             balance.pendingPaidDays = Math.max(
                 0,
-                balance.pendingPaidDays - (allocation.eligiblePaidDays || 0)
+                balance.pendingPaidDays - (reservedByMonth.get(allocation.month) ?? 0)
             );
             balance.approvedPaidDays += allocation.eligiblePaidDays;
             balance.unpaidLeaveDays += allocation.unpaidDays || 0;

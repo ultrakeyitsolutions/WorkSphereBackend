@@ -175,7 +175,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
     });
 
     describe('1. Global Settings & Metadata', () => {
-        it('should initialize and return all 10 supported modules enabled by default', async () => {
+        it('should initialize with only the core modules enabled by default', async () => {
             const result = await ModuleAccessService.getGlobalModuleAccess(mockCompanyId);
 
             expect(result.companyId).toBe(mockCompanyId);
@@ -188,7 +188,11 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             expect(result.globalSettings.meetings).toBe(true);
             expect(result.globalSettings.timesheet).toBe(true);
             expect(result.globalSettings.calendar).toBe(true);
-            expect(result.globalSettings.shifts).toBe(true);
+            expect(result.globalSettings.leave).toBe(true);
+            expect(result.globalSettings.shifts).toBe(false);
+            expect(result.globalSettings.reports).toBe(false);
+            expect(result.globalSettings['live-monitoring']).toBe(false);
+            expect(result.globalSettings.manager).toBe(false);
             expect(result.modules.length).toBe(SUPPORTED_MODULES.length);
             expect(result.summary.totalEmployees).toBe(2);
         });
@@ -207,7 +211,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
     });
 
     describe('2. Individual Employee Overrides & 3-State Model', () => {
-        it('should set an individual override to DISABLED for employee 1 while an ungranted employee is denied', async () => {
+        it('should set an individual override to DISABLED for employee 1 while employee 2 inherits the company default', async () => {
             // Global projects is enabled
             await ModuleAccessService.updateGlobalModuleAccess(
                 mockCompanyId,
@@ -233,7 +237,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             );
 
             expect(emp1Access.effectiveModules.projects).toBe(false);
-            expect(emp2Access.effectiveModules.projects).toBe(false);
+            expect(emp2Access.effectiveModules.projects).toBe(true);
         });
 
         it('should allow employee ENABLED override when globally disabled (if permitted by company/plan)', async () => {
@@ -281,7 +285,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             expect(details.employeeId).toBe(mockEmployee1Id);
             expect(['DENY', 'DISABLED']).toContain(details.overrides.dropbox);
             expect(details.effectiveAccess.dropbox).toBe(false);
-            expect(details.effectiveAccess.dashboard).toBe(false);
+            expect(details.effectiveAccess.dashboard).toBe(true); // inherits company default
             expect(details.overrideCount).toBe(1);
         });
 
@@ -307,8 +311,8 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
                 mockEmployee1Id
             );
 
-            // INHERIT is a denial; the global chat setting alone never grants access
-            expect(emp1Access.effectiveModules.chat).toBe(false);
+            // INHERIT follows the company default (chat is on by default)
+            expect(emp1Access.effectiveModules.chat).toBe(true);
         });
     });
 
@@ -426,7 +430,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
 
             expect(listResult.employees.length).toBe(2);
             expect(listResult.total).toBe(2);
-            expect(listResult.employees[0].effectiveAccess.dashboard).toBe(false);
+            expect(listResult.employees[0].effectiveAccess.dashboard).toBe(true); // company default
         });
     });
 
@@ -488,10 +492,10 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             expect(result.aggregate.leave.enabledCount).toBe(0);
             expect(result.aggregate.leave.disabledCount).toBe(2);
 
-            // Dashboard: Neither member has an explicit grant -> ALL_DISABLED
-            expect(result.aggregate.dashboard.state).toBe('ALL_DISABLED');
-            expect(result.aggregate.dashboard.enabledCount).toBe(0);
-            expect(result.aggregate.dashboard.disabledCount).toBe(2);
+            // Dashboard: neither member has an override -> both inherit the default (ON)
+            expect(result.aggregate.dashboard.state).toBe('ALL_ENABLED');
+            expect(result.aggregate.dashboard.enabledCount).toBe(2);
+            expect(result.aggregate.dashboard.disabledCount).toBe(0);
         });
 
         it('should reject selection containing members from another organization', async () => {
@@ -592,7 +596,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
     });
 
     describe('10. Core Precedence Rules & Explicit False Preservation', () => {
-        it('1. Global enabled with no member override -> Disabled (explicit grant required)', async () => {
+        it('1. Global enabled with no member override -> Enabled (inherits company default)', async () => {
             await ModuleAccessService.updateGlobalModuleAccess(
                 mockCompanyId,
                 { modules: { attendance: true } },
@@ -603,7 +607,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
                 mockCompanyId,
                 mockEmployee1Id
             );
-            expect(access.effectiveModules.attendance).toBe(false);
+            expect(access.effectiveModules.attendance).toBe(true);
         });
 
         it('2. Global disabled with no member override -> Disabled', async () => {
@@ -710,7 +714,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
                 { overrides: { dropbox: 'DISABLED' } },
                 mockAdminId
             );
-            // Employee 2: no explicit grant
+            // Employee 2: no override -> inherits the company default
             const emp1 = await ModuleAccessService.getEffectiveMemberModuleAccess(
                 mockCompanyId,
                 mockEmployee1Id
@@ -721,7 +725,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             );
 
             expect(emp1.effectiveModules.dropbox).toBe(false);
-            expect(emp2.effectiveModules.dropbox).toBe(false);
+            expect(emp2.effectiveModules.dropbox).toBe(true);
         });
 
         describe('Manager module individual override precedence', () => {
@@ -883,7 +887,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
             );
 
             expect(emp1.effectiveModules.calendar).toBe(false);
-            expect(emp2.effectiveModules.calendar).toBe(false);
+            expect(emp2.effectiveModules.calendar).toBe(true); // still inherits the default
         });
 
         it('9. Invalidate member access cache is called on global and member updates', async () => {
@@ -891,7 +895,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
 
             await ModuleAccessService.updateGlobalModuleAccess(
                 mockCompanyId,
-                { modules: { shifts: false } },
+                { modules: { shifts: true } },
                 mockAdminId
             );
             expect(invalidateSpy).toHaveBeenCalledWith(mockCompanyId);
@@ -976,7 +980,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
                 mockEmployee2Id
             );
 
-            expect(emp1.effectiveModules['detailed-monitoring']).toBe(false);
+            expect(emp1.effectiveModules['detailed-monitoring']).toBe(true); // inherits default
             expect(emp2.effectiveModules['detailed-monitoring']).toBe(false);
         });
 
@@ -991,7 +995,7 @@ describe('WorkSphere Dynamic Sidebar & Module Access Engine', () => {
                 mockCompanyId,
                 mockEmployee1Id
             );
-            expect(defaultAccess.effectiveModules['user-reviews']).toBe(false);
+            expect(defaultAccess.effectiveModules['user-reviews']).toBe(true); // inherits default
 
             // Explicit disable override
             await ModuleAccessService.updateEmployeeModuleAccess(

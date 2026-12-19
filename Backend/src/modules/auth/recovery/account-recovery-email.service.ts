@@ -1,4 +1,4 @@
-import { getMailTransporter, mailDefaults } from '../../../config/mail';
+import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.service';
 
 export class AccountRecoveryEmailService {
     /**
@@ -10,7 +10,6 @@ export class AccountRecoveryEmailService {
         userName?: string
     ): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Account Recovery Request Received';
             const name = userName || 'User';
 
@@ -58,8 +57,9 @@ export class AccountRecoveryEmailService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account-recovery',
                 to: toEmail,
                 subject,
                 html,
@@ -83,7 +83,6 @@ export class AccountRecoveryEmailService {
         userName?: string
     ): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Your Account Recovery Has Been Approved';
             const name = userName || 'User';
             const expiresFormatted = expiresAt.toUTCString();
@@ -140,8 +139,9 @@ export class AccountRecoveryEmailService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account-recovery',
                 to: toEmail,
                 subject,
                 html,
@@ -164,7 +164,6 @@ export class AccountRecoveryEmailService {
         userName?: string
     ): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Update on Your Account Recovery Request';
             const name = userName || 'User';
 
@@ -210,8 +209,9 @@ export class AccountRecoveryEmailService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account-recovery',
                 to: toEmail,
                 subject,
                 html,
@@ -229,7 +229,6 @@ export class AccountRecoveryEmailService {
      */
     static async sendRestoredEmail(toEmail: string, userName?: string): Promise<boolean> {
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Your Account Has Been Restored';
             const name = userName || 'User';
 
@@ -274,8 +273,9 @@ export class AccountRecoveryEmailService {
 </html>
             `;
 
-            await transporter.sendMail({
-                from: mailDefaults.from,
+            await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account-recovery',
                 to: toEmail,
                 subject,
                 html,

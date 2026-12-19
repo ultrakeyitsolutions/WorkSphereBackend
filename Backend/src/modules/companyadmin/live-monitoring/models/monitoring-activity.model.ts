@@ -129,8 +129,9 @@ monitoringActivitySchema.index({ companyId: 1, eventType: 1, occurredAt: -1 });
 monitoringActivitySchema.index({ companyId: 1, projectId: 1, occurredAt: -1 });
 monitoringActivitySchema.index({ companyId: 1, employeeId: 1, occurredAt: -1 });
 
-// TTL retention index: 90 days
-monitoringActivitySchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 });
+// No TTL: activity is kept for the whole time a person works at the company,
+// so reports can cover joining date → leaving date. The old 90-day TTL index
+// (`createdAt_1`) is dropped at startup by dropRetiredIndexes().
 
 export const MonitoringActivity = model<IMonitoringActivityDocument>(
     'MonitoringActivity',

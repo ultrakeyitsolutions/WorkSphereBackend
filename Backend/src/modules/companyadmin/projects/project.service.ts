@@ -1,3 +1,4 @@
+﻿import { buildSearchRegex } from '../../../utils/regex';
 import mongoose, { Types } from 'mongoose';
 import { Project, ProjectSettings, ProjectInCharge, ProjectTeamMember, ProjectClient } from './project.model';
 import { ProjectStatus } from './project.types';
@@ -6,9 +7,12 @@ import { Company } from '../../super-admin/companies/company.model';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import { UserService } from '../../users/user.service';
+import { TeamAccessService } from '../../manager/services/team-access.service';
 import { NotificationEventBus } from '../../notifications/notification.event-bus';
 import { CreateProjectBody } from './project.validator';
 import { AppError } from '../../../utils/AppError';
+import { Task } from '../../tasks/task.model';
+import { DeletionLogService, isCompanyAdminRole, requireDeleteReason } from '../../deletion-log/deletion-log.service';
 import { SubscriptionQuotaService } from '../../../services/subscription-quota.service';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -41,6 +45,7 @@ interface ProjectSettingsOutput {
     allowExplanation: boolean;
     deliveryDateMandatory: boolean;
     isConfidential: boolean;
+    isVisibleToAll: boolean;
     enableTemplateHierarchy: boolean;
 }
 
@@ -87,6 +92,9 @@ export interface ListProjectItem {
     };
     canEdit: boolean;
     isEdit: boolean;
+    /** Creator or company admin — same rule the DELETE endpoint enforces. */
+    canDelete: boolean;
+    createdById: string | null;
     createdAt: Date;
 }
 
@@ -170,36 +178,40 @@ export class ProjectService {
 
     /**
      * Determines which project IDs a user can access.
-     * Returns `null` if the user has global access (e.g. PROJECT_READ permission).
-     * Otherwise returns an array of `Types.ObjectId` representing assigned projects.
+     * Returns `null` for company admins (they see every project).
+     * Everyone else sees only the projects they were added to: as creator, project
+     * manager, team member or client, or through a team linked to the project.
+     * The PROJECT_READ permission only opens the Projects module; it never widens
+     * which projects a member can see.
      */
     static async getAccessibleProjectIds(companyId: string, userId: string): Promise<Types.ObjectId[] | null> {
-        // If user has explicit PROJECT_READ, they can access all company projects
-        const hasGlobalRead = await UserService.hasPermission(userId, 'PROJECT_READ');
-        if (hasGlobalRead) return null;
+        if (await this.isCompanyAdminUser(userId)) return null;
 
         const uId = new Types.ObjectId(userId);
-        
+        const companyOid = new Types.ObjectId(companyId);
+
         const { Team } = await import('../../teams/team.model.js');
-        const [created, managed, team, clients, userTeams] = await Promise.all([
-            Project.find({ companyId, createdById: uId }).select('_id').lean(),
-            ProjectInCharge.find({ userId: uId }).select('projectId').lean(),
-            ProjectTeamMember.find({ userId: uId }).select('projectId').lean(),
-            ProjectClient.find({ userId: uId }).select('projectId').lean(),
+        const [direct, confidential, visibleToAll, userTeams] = await Promise.all([
+            this.getDirectProjectIds(companyId, uId),
+            this.getConfidentialProjectIds(companyId),
+            this.getVisibleToAllProjectIds(companyId),
             Team.find({
-                companyId: new Types.ObjectId(companyId),
+                companyId: companyOid,
                 $or: [{ memberIds: uId }, { leadId: uId }, { managerIds: uId }],
                 isArchived: false,
             }).select('projectIds').lean(),
         ]);
 
-        const projectIds = new Set<string>();
-        created.forEach(p => projectIds.add(String(p._id)));
-        managed.forEach(p => projectIds.add(String(p.projectId)));
-        team.forEach(p => projectIds.add(String(p.projectId)));
-        clients.forEach(p => projectIds.add(String(p.projectId)));
+        // A team link or "visible to all" never opens a confidential project; only direct membership does.
+        const projectIds = new Set<string>(direct);
+        visibleToAll.forEach((id) => {
+            if (!confidential.has(id)) projectIds.add(id);
+        });
         userTeams.forEach((t: any) => {
-            (t.projectIds || []).forEach((pId: any) => projectIds.add(String(pId)));
+            (t.projectIds || []).forEach((pId: any) => {
+                const id = String(pId);
+                if (!confidential.has(id)) projectIds.add(id);
+            });
         });
 
         return Array.from(projectIds).map(id => new Types.ObjectId(id));
@@ -207,12 +219,88 @@ export class ProjectService {
 
     /**
      * Reusable helper to check if a user can access a specific project.
+     * Checks only this one project (cheaper than building the full accessible list).
      */
     static async canAccessProject(companyId: string, userId: string, projectId: string | Types.ObjectId): Promise<boolean> {
-        const accessibleIds = await this.getAccessibleProjectIds(companyId, userId);
-        if (accessibleIds === null) return true; // unrestricted access
-        
-        return accessibleIds.some(id => String(id) === String(projectId));
+        if (!Types.ObjectId.isValid(String(projectId)) || !Types.ObjectId.isValid(userId)) return false;
+        if (await this.isCompanyAdminUser(userId)) return true;
+
+        const pId = new Types.ObjectId(String(projectId));
+        const uId = new Types.ObjectId(userId);
+        const companyOid = new Types.ObjectId(companyId);
+
+        const project = await Project.findOne({ _id: pId, companyId: companyOid }).select('_id createdById').lean();
+        if (!project) return false;
+
+        // Direct members always have access (confidential or not).
+        if (String(project.createdById) === userId) return true;
+        const [inCharge, member, client] = await Promise.all([
+            ProjectInCharge.exists({ projectId: pId, userId: uId }),
+            ProjectTeamMember.exists({ projectId: pId, userId: uId }),
+            ProjectClient.exists({ projectId: pId, userId: uId }),
+        ]);
+        if (inCharge || member || client) return true;
+
+        // Confidential projects are closed to everyone else.
+        const settings = await ProjectSettings.findOne({ projectId: pId }).select('isConfidential isVisibleToAll').lean();
+        if (settings?.isConfidential) return false;
+
+        // "Visible to all": every member of the company can open it.
+        if (settings?.isVisibleToAll) return true;
+
+        const { Team } = await import('../../teams/team.model.js');
+        return !!(await Team.exists({
+            companyId: companyOid,
+            projectIds: pId,
+            isArchived: false,
+            $or: [{ memberIds: uId }, { leadId: uId }, { managerIds: uId }],
+        }));
+    }
+
+    /** True for COMPANY_ADMIN / ADMIN / SUPER_ADMIN users. */
+    static async isCompanyAdminUser(userId: string): Promise<boolean> {
+        const user: any = await UserService.findById(userId);
+        if (!user) return false;
+        const role = user.role as any;
+        return this.isAdminRole(typeof role === 'string' ? role : role?.name);
+    }
+
+    /** Projects the user created, manages, works on, or is a client of. */
+    private static async getDirectProjectIds(companyId: string, uId: Types.ObjectId): Promise<Set<string>> {
+        const [created, managed, team, clients] = await Promise.all([
+            Project.find({ companyId, createdById: uId }).select('_id').lean(),
+            ProjectInCharge.find({ userId: uId }).select('projectId').lean(),
+            ProjectTeamMember.find({ userId: uId }).select('projectId').lean(),
+            ProjectClient.find({ userId: uId }).select('projectId').lean(),
+        ]);
+        const ids = new Set<string>();
+        created.forEach(p => ids.add(String(p._id)));
+        managed.forEach(p => ids.add(String(p.projectId)));
+        team.forEach(p => ids.add(String(p.projectId)));
+        clients.forEach(p => ids.add(String(p.projectId)));
+        return ids;
+    }
+
+    /** Ids of this company's projects marked "Visible to all". */
+    private static async getVisibleToAllProjectIds(companyId: string): Promise<Set<string>> {
+        const flagged = await ProjectSettings.find({ isVisibleToAll: true }).select('projectId').lean();
+        if (flagged.length === 0) return new Set();
+        const inCompany = await Project.find({
+            companyId: new Types.ObjectId(companyId),
+            _id: { $in: flagged.map((s: any) => s.projectId) },
+        }).select('_id').lean();
+        return new Set(inCompany.map((p) => String(p._id)));
+    }
+
+    /** Ids of this company's projects marked "Confidential". */
+    private static async getConfidentialProjectIds(companyId: string): Promise<Set<string>> {
+        const flagged = await ProjectSettings.find({ isConfidential: true }).select('projectId').lean();
+        if (flagged.length === 0) return new Set();
+        const inCompany = await Project.find({
+            companyId: new Types.ObjectId(companyId),
+            _id: { $in: flagged.map((s: any) => s.projectId) },
+        }).select('_id').lean();
+        return new Set(inCompany.map((p) => String(p._id)));
     }
 
     /**
@@ -384,6 +472,7 @@ export class ProjectService {
                 allowExplanation: settingsInput['allowExplanation'] ?? true,
                 deliveryDateMandatory: settingsInput['deliveryDateMandatory'] ?? false,
                 isConfidential: settingsInput['isConfidential'] ?? false,
+                isVisibleToAll: settingsInput['isVisibleToAll'] ?? false,
                 enableTemplateHierarchy: settingsInput['enableTemplateHierarchy'] ?? false,
             });
             await settingsDoc.save({ session });
@@ -428,6 +517,9 @@ export class ProjectService {
         } finally {
             session.endSession();
         }
+
+        // The new project manager must see this project in their manager dashboard right away.
+        await TeamAccessService.invalidateScopeCache(companyId, input.projectManagerId).catch(() => {});
 
         // ── 10. Fire audit event (fire-and-forget, outside transaction) ───────
         AuditLogService.log({
@@ -491,6 +583,7 @@ export class ProjectService {
             allowExplanation: (settingsInput['allowExplanation'] as boolean) ?? true,
             deliveryDateMandatory: (settingsInput['deliveryDateMandatory'] as boolean) ?? false,
             isConfidential: (settingsInput['isConfidential'] as boolean) ?? false,
+            isVisibleToAll: (settingsInput['isVisibleToAll'] as boolean) ?? false,
             enableTemplateHierarchy: (settingsInput['enableTemplateHierarchy'] as boolean) ?? false,
         };
 
@@ -595,7 +688,7 @@ export class ProjectService {
             filter['isPinned'] = query.isPinned === true || query.isPinned === 'true';
         }
         if (query.search) {
-            filter['name'] = { $regex: query.search, $options: 'i' };
+            filter['name'] = buildSearchRegex(query.search);
         }
 
         const [projects, total] = await Promise.all([
@@ -637,7 +730,16 @@ export class ProjectService {
             memberCountMap.set(String(mc._id), mc.count);
         }
 
+        // Real task counts (this used to be hard-coded to 0). Deleted tasks are
+        // excluded automatically by the soft-delete plugin.
+        const taskCounts = await Task.aggregate([
+            { $match: { companyId: new Types.ObjectId(companyId), projectId: { $in: projects.map((p) => p._id) }, isArchived: { $ne: true } } },
+            { $group: { _id: '$projectId', count: { $sum: 1 } } },
+        ]);
+        const taskCountMap = new Map<string, number>(taskCounts.map((t: any) => [String(t._id), t.count]));
+
         const isAdmin = this.isAdminRole(userRole);
+        const canDeleteAny = isCompanyAdminRole(userRole);
         const data: ListProjectItem[] = await Promise.all(projects.map(async (p) => {
             const canEdit = isAdmin ? true : await this.canUserEditProject(companyId, userId, p._id as Types.ObjectId, userRole);
             return {
@@ -651,10 +753,12 @@ export class ProjectService {
                 projectManager: managerByProjectId.get(String(p._id)) ?? null,
                 stats: {
                     teamMembers: memberCountMap.get(String(p._id)) ?? 0,
-                    tasks: 0,
+                    tasks: taskCountMap.get(String(p._id)) ?? 0,
                 },
                 canEdit,
                 isEdit: canEdit,
+                canDelete: canDeleteAny || String(p.createdById) === String(userId),
+                createdById: p.createdById ? String(p.createdById) : null,
                 createdAt: (p as any).createdAt as Date,
             };
         }));
@@ -780,6 +884,7 @@ export class ProjectService {
                 allowExplanation: settings?.allowExplanation ?? true,
                 deliveryDateMandatory: settings?.deliveryDateMandatory ?? false,
                 isConfidential: settings?.isConfidential ?? false,
+                isVisibleToAll: settings?.isVisibleToAll ?? false,
                 enableTemplateHierarchy: settings?.enableTemplateHierarchy ?? false,
             },
             stats: {
@@ -860,6 +965,12 @@ export class ProjectService {
             } else if (input.status === 'Archived') {
                 projectUpdate.isArchived = true;
             }
+            // Record when the project was actually delivered (used by dashboard delivery metrics).
+            if (input.status === 'Completed' && project.status !== 'Completed') {
+                projectUpdate.actualEndDate = new Date();
+            } else if (input.status !== 'Completed' && input.status !== 'Archived' && project.status === 'Completed') {
+                projectUpdate.actualEndDate = null;
+            }
         }
         if (input.startDate) projectUpdate.startDate = new Date(input.startDate);
         if (input.endDate) projectUpdate.endDate = new Date(input.endDate);
@@ -895,9 +1006,10 @@ export class ProjectService {
         }
 
         // Pre-fetch existing members to detect additions & removals for notifications
-        const [existingTeamMembers, existingInCharges] = await Promise.all([
+        const [existingTeamMembers, existingInCharges, existingSettings] = await Promise.all([
             ProjectTeamMember.find({ projectId: new Types.ObjectId(projectId) }).lean(),
             ProjectInCharge.find({ projectId: new Types.ObjectId(projectId) }).lean(),
+            ProjectSettings.findOne({ projectId: new Types.ObjectId(projectId) }).select('allowTeamMembersToCreateTasks').lean(),
         ]);
         const previousMemberIds = new Set([
             ...existingTeamMembers.map(m => String(m.userId)),
@@ -921,15 +1033,24 @@ export class ProjectService {
                 const settingsUpdate: Record<string, boolean> = {};
                 const boolFields = [
                     'allowTeamMembersToCreateTasks', 'showTaskItemNumber', 'allowExplanation',
-                    'deliveryDateMandatory', 'isConfidential', 'enableTemplateHierarchy',
+                    'deliveryDateMandatory', 'isConfidential', 'isVisibleToAll', 'enableTemplateHierarchy',
                 ] as const;
                 for (const key of boolFields) {
                     if (s[key] !== undefined) settingsUpdate[key] = s[key] as boolean;
                 }
                 if (Object.keys(settingsUpdate).length > 0) {
+                    // upsert: older projects may have no settings record yet.
                     await ProjectSettings.updateOne(
                         { projectId: new Types.ObjectId(projectId) },
                         { $set: settingsUpdate },
+                        { session, upsert: true }
+                    );
+                }
+                // Keep every member's own flag in step with the project setting.
+                if (s.allowTeamMembersToCreateTasks !== undefined && input.teamMemberIds === undefined) {
+                    await ProjectTeamMember.updateMany(
+                        { projectId: new Types.ObjectId(projectId) },
+                        { $set: { canCreateTasks: s.allowTeamMembersToCreateTasks } },
                         { session }
                     );
                 }
@@ -963,7 +1084,7 @@ export class ProjectService {
                         projectId: new Types.ObjectId(projectId),
                         userId: new Types.ObjectId(memberId),
                         addedById: new Types.ObjectId(actorId),
-                        canCreateTasks: input.settings?.allowTeamMembersToCreateTasks ?? true,
+                        canCreateTasks: input.settings?.allowTeamMembersToCreateTasks ?? existingSettings?.allowTeamMembersToCreateTasks ?? true,
                         addedAt: now,
                     });
                     await teamMemberDoc.save({ session });
@@ -993,6 +1114,14 @@ export class ProjectService {
             throw err;
         } finally {
             session.endSession();
+        }
+
+        // Manager dashboards: old and new project managers must see the change right away.
+        if (input.projectManagerId) {
+            const affected = new Set<string>([input.projectManagerId, ...existingInCharges.map((ic) => String(ic.userId))]);
+            await Promise.all(
+                [...affected].map((id) => TeamAccessService.invalidateScopeCache(companyId, id).catch(() => {}))
+            );
         }
 
         AuditLogService.log({
@@ -1193,19 +1322,26 @@ export class ProjectService {
 
     /**
      * DELETE /api/v1/company/projects/:projectId
-     * Soft-deletes by setting deletedAt. All relations are preserved for audit.
-     * Hard data purge can be done separately as a scheduled job.
+     * Soft delete: only the project's creator or a company admin may delete, and
+     * a reason is required. Members, settings and tasks are kept so a company
+     * admin can restore the project from Settings → Deleted Items. The project
+     * (and its tasks, via the project lookup) disappear from every list.
      */
-    static async permanentDeleteProject(
+    static async deleteProject(
         projectId: string,
         companyId: string,
         actorId: string,
         actorEmail: string,
-        actorRole: string
+        actorRole: string,
+        rawReason: unknown
     ): Promise<{ message: string }> {
+        const reason = requireDeleteReason(rawReason);
         const project = await ProjectService.resolveProject(projectId, companyId);
 
-        // Collect recipient user IDs before relationship records are deleted
+        if (!isCompanyAdminRole(actorRole) && String(project.createdById) !== actorId) {
+            throw AppError.forbidden('Only the person who created this project or a company admin can delete it.');
+        }
+
         const [teamMembers, inCharges] = await Promise.all([
             ProjectTeamMember.find({ projectId: new Types.ObjectId(projectId) }).lean(),
             ProjectInCharge.find({ projectId: new Types.ObjectId(projectId) }).lean(),
@@ -1214,36 +1350,36 @@ export class ProjectService {
         if (project.createdById) recipientUserIds.add(String(project.createdById));
         teamMembers.forEach(m => recipientUserIds.add(String(m.userId)));
         inCharges.forEach(ic => recipientUserIds.add(String(ic.userId)));
+        recipientUserIds.delete(actorId);
 
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const now = new Date();
-            await Project.updateOne(
-                { _id: new Types.ObjectId(projectId) },
-                { $set: { deletedAt: now, isActive: false } },
-                { session }
-            );
-            // Also clean up all relationship collections
-            await Promise.all([
-                ProjectSettings.deleteOne({ projectId: new Types.ObjectId(projectId) }, { session }),
-                ProjectInCharge.deleteMany({ projectId: new Types.ObjectId(projectId) }, { session }),
-                ProjectTeamMember.deleteMany({ projectId: new Types.ObjectId(projectId) }, { session }),
-                ProjectClient.deleteMany({ projectId: new Types.ObjectId(projectId) }, { session }),
-            ]);
-            await session.commitTransaction();
-        } catch (err) {
-            await session.abortTransaction();
-            throw err;
-        } finally {
-            session.endSession();
-        }
+        // The project's tasks are hidden with the same timestamp, so restoring the
+        // project brings back exactly these tasks (not ones deleted separately).
+        const deletedAt = new Date();
+        await Project.updateOne(
+            { _id: new Types.ObjectId(projectId), companyId: new Types.ObjectId(companyId) },
+            { $set: { deletedAt, deletedById: new Types.ObjectId(actorId), deleteReason: reason, isActive: false } }
+        );
+        await Task.updateMany(
+            { companyId: new Types.ObjectId(companyId), projectId: new Types.ObjectId(projectId), deletedAt: null },
+            { $set: { deletedAt, deletedById: new Types.ObjectId(actorId), deleteReason: `Project deleted: ${reason}`.slice(0, 500) } }
+        );
+
+        await DeletionLogService.record({
+            companyId,
+            entityType: 'PROJECT',
+            entityId: projectId,
+            entityName: project.name,
+            projectId,
+            projectName: project.name,
+            actor: { userId: actorId, role: actorRole },
+            reason,
+        });
 
         AuditLogService.log({
             action: AuditAction.PROJECT_DELETED,
             actorId, actorEmail, actorRole, companyId,
-            metadata: { projectId, projectName: project.name },
-            description: `Project "${project.name}" permanently deleted`,
+            metadata: { projectId, projectName: project.name, reason },
+            description: `Project "${project.name}" deleted (restorable). Reason: ${reason}`,
             success: true,
         });
 
@@ -1260,7 +1396,7 @@ export class ProjectService {
             },
         });
 
-        return { message: 'Project permanently deleted' };
+        return { message: 'Project deleted. A company admin can restore it from Settings → Deleted Items.' };
     }
 
     // ─── Pin Project ──────────────────────────────────────────────────────────

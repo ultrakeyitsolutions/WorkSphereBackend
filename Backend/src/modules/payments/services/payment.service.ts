@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../../utils/regex';
 import crypto from 'crypto';
 import { Types } from 'mongoose';
 import { PaymentAttempt } from '../models/payment-attempt.model';
@@ -25,6 +26,7 @@ import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../../su
 import { AppError } from '../../../utils/AppError';
 import { SubscriptionEntitlementSyncService } from '../../../services/subscription-entitlement-sync.service';
 import { SuperAdminNotificationService } from '../../super-admin/notifications/super-admin-notification.service';
+import { ProductAnalytics } from '../../../services/product-analytics.service';
 
 export interface CreatePaymentAttemptDTO {
     companyId: string;
@@ -95,6 +97,17 @@ export class PaymentService {
             throw AppError.badRequest('Cannot create payment attempt for inactive or archived plan');
         }
 
+        // A cheaper plan can't be bought while a paid plan is still running: it is scheduled to start after it
+        // (POST /company/billing/schedule-change), and paid for then.
+        const running = await SubscriptionService.getRunningPaidPlan(companyId);
+        if (running && SubscriptionService.classifyPlanChange(running.plan, plan) === 'DOWNGRADE') {
+            const ends = new Date(running.sub.currentPeriodEnd).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+            throw AppError.conflict(
+                `You're on ${running.plan.name} until ${ends}, so you can't move to a cheaper plan yet. Schedule ${plan.name} to start after your current plan ends.`,
+                { code: 'DOWNGRADE_SCHEDULE_REQUIRED' }
+            );
+        }
+
         const billingCycle = dto.billingCycle || (plan.billingCycle as any) || 'MONTHLY';
         // Normalize billing policy (accept 'STANDARD' as alias for 'FULL_PRICE')
         let billingPolicy = dto.billingPolicy || 'FULL_PRICE';
@@ -111,6 +124,9 @@ export class PaymentService {
         }
 
         let amountInMinorUnits = Math.round(basePrice * 100);
+        // Credit given for the unused part of the current plan (0 = none). Activation uses it: a credited
+        // upgrade starts today instead of being added on top of the old end date (that gave the time twice).
+        let prorationCredit = 0;
 
         // Check if SuperAdmin enabled proration for this company (default true)
         const prorationEnabled = company.billingProrationEnabled !== false;
@@ -151,6 +167,7 @@ export class PaymentService {
                             const remainingRatio = Math.min(1, Math.max(0, remainingMs / totalPeriodMs));
                             // Round unused credit to two decimal places (cents)
                             const unusedCredit = Math.round(effectiveBasePrice * remainingRatio * 100) / 100;
+                            prorationCredit = unusedCredit;
                             const netUpgradePrice = Math.max(0, Math.round((basePrice - unusedCredit) * 100) / 100);
                             amountInMinorUnits = Math.round(netUpgradePrice * 100);
                         }
@@ -298,10 +315,12 @@ export class PaymentService {
                 },
                 state: PaymentAttemptState.INITIATED,
                 attemptCount: 1,
-                metadata: dto.metadata || {},
+                metadata: { ...(dto.metadata || {}), prorationCredit },
             });
         } catch (dbErr: any) {
-            if (dbErr.code === 11000) {
+            // Only a clash on the idempotency key is a concurrent retry; any other duplicate is a real error.
+            const isIdempotencyKeyClash = dbErr.code === 11000 && Boolean(dbErr.keyPattern?.idempotencyKey ?? dbErr.keyValue?.idempotencyKey);
+            if (isIdempotencyKeyClash) {
                 // Concurrent race won by another process for the same idempotency key
                 const raced = await PaymentAttempt.findOne({
                     companyId: new Types.ObjectId(companyId),
@@ -336,7 +355,7 @@ export class PaymentService {
                         },
                         state: PaymentAttemptState.INITIATED,
                         attemptCount: 1,
-                        metadata: dto.metadata || {},
+                        metadata: { ...(dto.metadata || {}), prorationCredit },
                     });
                 } else {
                     throw AppError.conflict('Idempotency conflict on concurrent creation', 'IDEMPOTENCY_CONFLICT');
@@ -727,6 +746,21 @@ export class PaymentService {
         const plan = await Plan.findById(updated.planId);
         const planName = plan?.name || 'Selected Plan';
 
+        // Product analytics (PostHog): once per attempt — this point is reached only by the
+        // request that won the atomic SUCCEEDED transition above. Never blocks or throws.
+        ProductAnalytics.capture({
+            event: 'payment_succeeded',
+            userId: updated.actorId ? String(updated.actorId) : null,
+            companyId: String(updated.companyId),
+            properties: {
+                amount: updated.amount / 100,
+                currency: updated.currency,
+                plan: (plan as any)?.code || plan?.name,
+                billing_cycle: updated.billingCycle,
+                provider: updated.provider,
+            },
+        });
+
         await PaymentOutboxService.enqueueJob({
             type: 'PAYMENT_NOTIFICATION',
             companyId: updated.companyId,
@@ -827,10 +861,15 @@ export class PaymentService {
         let prevPlanId: any = null;
         let isUpgrade = false;
 
+        const samePlan = Boolean(existingSub) && String(existingSub!.planId) === String(attempt.planId);
+        const creditApplied = (Number((attempt.metadata as any)?.prorationCredit) || 0) > 0;
         if (existingSub && existingSub.status === SubscriptionStatus.ACTIVE && existingSub.currentPeriodEnd > now) {
-            // Extend from existing currentPeriodEnd
-            periodStart = existingSub.currentPeriodStart;
-            periodEnd = new Date(existingSub.currentPeriodEnd);
+            if (samePlan || !creditApplied) {
+                // Renewal (or a change paid at full price): add the new period after the time already paid for
+                periodStart = existingSub.currentPeriodStart;
+                periodEnd = new Date(existingSub.currentPeriodEnd);
+            }
+            // Otherwise the unused days were already refunded as credit in the price: the new plan starts today.
         }
 
         // Add duration according to plan billing cycle (supports yearly and annual variants)
@@ -885,7 +924,7 @@ export class PaymentService {
             existingSub.currentPeriodStart = periodStart;
             existingSub.currentPeriodEnd = periodEnd;
             existingSub.cancelAtPeriodEnd = false;
-            existingSub.scheduledPlanId = undefined;
+            SubscriptionService.clearScheduledChange(existingSub);
             existingSub.isComplimentary = false;
             existingSub.complimentaryReason = null;
             existingSub.complimentaryGrantedBy = null;
@@ -1073,7 +1112,7 @@ export class PaymentService {
             existingSub.currentPeriodStart = now;
             existingSub.currentPeriodEnd = periodEnd;
             existingSub.cancelAtPeriodEnd = false;
-            existingSub.scheduledPlanId = undefined;
+            SubscriptionService.clearScheduledChange(existingSub);
             existingSub.isComplimentary = true;
             existingSub.complimentaryReason = reason.trim();
             existingSub.complimentaryGrantedBy = new Types.ObjectId(superAdminId);
@@ -1281,20 +1320,20 @@ export class PaymentService {
         }
 
         if (filters.search && filters.search.trim()) {
-            const term = filters.search.trim();
+            const term = buildSearchRegex(filters.search);
             // Check if search matches company name
             const matchingCompanies = await Company.find({
-                name: { $regex: term, $options: 'i' },
+                name: term,
             }).select('_id');
             const matchingCompanyIds = matchingCompanies.map((c) => c._id);
 
             query.$or = [
-                { attemptId: { $regex: term, $options: 'i' } },
-                { providerOrderId: { $regex: term, $options: 'i' } },
-                { providerPaymentId: { $regex: term, $options: 'i' } },
-                { billingObligationId: { $regex: term, $options: 'i' } },
-                { idempotencyKey: { $regex: term, $options: 'i' } },
-                { refundId: { $regex: term, $options: 'i' } },
+                { attemptId: term },
+                { providerOrderId: term },
+                { providerPaymentId: term },
+                { billingObligationId: term },
+                { idempotencyKey: term },
+                { refundId: term },
                 ...(matchingCompanyIds.length > 0 ? [{ companyId: { $in: matchingCompanyIds } }] : []),
             ];
         }
@@ -1668,13 +1707,38 @@ export class PaymentService {
                 ? Math.round(effectiveBasePrice * remainingRatio * 100) / 100
                 : 0;
 
+        // A paid plan still running: cheaper plans can only be scheduled for after it ends.
+        const isRunningPaidPlan = Boolean(
+            subscription &&
+                subscription.status === SubscriptionStatus.ACTIVE &&
+                !subscription.isComplimentary &&
+                subscription.currentPeriodEnd &&
+                new Date(subscription.currentPeriodEnd).getTime() > now &&
+                (currentPlan?.price || 0) > 0
+        );
+        const scheduledPlanDoc: any = (subscription as any)?.scheduledPlanId || null;
+        const scheduledPlanIdStr = scheduledPlanDoc ? String(scheduledPlanDoc._id || scheduledPlanDoc) : null;
+
         const availableUpgrades = activePlans.map((plan: any) => {
             const discountedPrice = applyDiscount(plan.price || 0);
             const isCurrent = currentPlan && String(currentPlan._id) === String(plan._id);
+            const changeType = isCurrent ? 'CURRENT' : SubscriptionService.classifyPlanChange(currentPlan, plan);
+            const mustSchedule = isRunningPaidPlan && changeType === 'DOWNGRADE';
+            const isScheduled = scheduledPlanIdStr === String(plan._id);
+            // A scheduled downgrade gets no credit: it starts after the current plan and is paid in full then.
             const proratedPrice = isCurrent
                 ? 0
-                : Math.max(0, Math.round((discountedPrice - billableUnusedCredit) * 100) / 100);
+                : mustSchedule
+                  ? discountedPrice
+                  : Math.max(0, Math.round((discountedPrice - billableUnusedCredit) * 100) / 100);
             return {
+                /** CURRENT | UPGRADE | DOWNGRADE — what choosing this plan means. */
+                changeType,
+                /** false: a cheaper plan while a paid one runs; it can only be scheduled (startsAt). */
+                canPayNow: !isCurrent && !mustSchedule,
+                canSchedule: mustSchedule && !isScheduled,
+                isScheduled,
+                startsAt: mustSchedule || isScheduled ? subscription?.currentPeriodEnd ?? null : null,
                 id: plan._id,
                 name: plan.name,
                 code: plan.code,
@@ -1684,15 +1748,19 @@ export class PaymentService {
                 currency: plan.currency,
                 billingCycle: plan.billingCycle,
                 isCurrent,
-                proratedCredit: billableUnusedCredit,
+                proratedCredit: mustSchedule ? 0 : billableUnusedCredit,
                 estimatedPayable: isCurrent ? 0 : proratedPrice,
                 proratedUpgradePrice: proratedPrice,
-                savingsFromCurrentPlan: billableUnusedCredit,
+                savingsFromCurrentPlan: mustSchedule ? 0 : billableUnusedCredit,
                 discountApplied: discountEnabled && discountPercentage > 0 ? discountPercentage : 0,
                 // Net payable after applying prorated credit (never below zero)
-                netPayableToday: isCurrent ? 0 : Math.max(0, Math.round((discountedPrice - billableUnusedCredit) * 100) / 100),
+                netPayableToday: isCurrent || mustSchedule ? 0 : Math.max(0, Math.round((discountedPrice - billableUnusedCredit) * 100) / 100),
             };
         });
+
+        const planChangeRequests: any[] = await import('../../super-admin/subscriptions/plan-change-request.service.js')
+            .then(({ PlanChangeRequestService }) => PlanChangeRequestService.getForCompany(companyId))
+            .catch(() => []);
 
         const formattedSub = subscription
             ? {
@@ -1700,6 +1768,25 @@ export class PaymentService {
                   status: subscription.status,
                   currentPlan,
                   scheduledPlan: subscription.scheduledPlanId,
+                  /** A pending plan change, if any (shown on the billing page and to super admin). */
+                  scheduledChange: scheduledPlanDoc
+                      ? {
+                            plan: {
+                                id: scheduledPlanIdStr,
+                                name: scheduledPlanDoc.name,
+                                price: scheduledPlanDoc.price,
+                                discountedPrice: applyDiscount(scheduledPlanDoc.price || 0),
+                                currency: scheduledPlanDoc.currency || 'INR',
+                                billingCycle: scheduledPlanDoc.billingCycle,
+                            },
+                            startsAt: subscription.currentPeriodEnd,
+                            source: (subscription as any).scheduledChangeSource || 'SUPER_ADMIN',
+                            requiresPayment: Boolean((subscription as any).scheduledChangeRequiresPayment),
+                            requestedAt: (subscription as any).scheduledChangeRequestedAt || null,
+                            /** true once the current period has ended: pay now to start the scheduled plan. */
+                            isDue: Boolean(subscription.currentPeriodEnd) && new Date(subscription.currentPeriodEnd).getTime() <= now,
+                        }
+                      : null,
                   startedAt: subscription.startedAt,
                   currentPeriodStart: subscription.currentPeriodStart,
                   currentPeriodEnd: subscription.currentPeriodEnd,
@@ -1735,6 +1822,19 @@ export class PaymentService {
             currentPlan: formattedPlan,
             subscription: formattedSub,
             availableUpgrades,
+            /** "Downgrade now" requests sent to super admin (newest first): pending one + recent decisions. */
+            planChangeRequests: planChangeRequests.map((r: any) => ({
+                id: String(r._id),
+                status: r.status,
+                resolution: r.resolution || null,
+                reason: r.message || '',
+                reviewNote: r.reviewNote || r.rejectionReason || null,
+                targetPlan: r.targetPlanId ? { id: String(r.targetPlanId._id || r.targetPlanId), name: r.targetPlanId.name } : null,
+                currentPlan: r.currentPlanId ? { id: String(r.currentPlanId._id || r.currentPlanId), name: r.currentPlanId.name } : null,
+                reviewedBy: r.reviewedBy?.name || null,
+                createdAt: r.createdAt,
+                reviewedAt: r.reviewedAt || null,
+            })),
             recentPayments: recentPayments.map((p: any) => ({
                 id: p._id,
                 attemptId: p.attemptId,
@@ -1816,12 +1916,12 @@ export class PaymentService {
         }
 
         if (filters.search && filters.search.trim()) {
-            const term = filters.search.trim();
+            const term = buildSearchRegex(filters.search);
             query.$or = [
-                { attemptId: { $regex: term, $options: 'i' } },
-                { providerOrderId: { $regex: term, $options: 'i' } },
-                { providerPaymentId: { $regex: term, $options: 'i' } },
-                { billingObligationId: { $regex: term, $options: 'i' } },
+                { attemptId: term },
+                { providerOrderId: term },
+                { providerPaymentId: term },
+                { billingObligationId: term },
             ];
         }
 

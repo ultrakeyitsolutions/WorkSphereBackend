@@ -13,6 +13,10 @@ import {
     rejectRecoverySchema,
 } from '../src/modules/auth/recovery/account-recovery.validator';
 
+/** Emails are sent in the background (utils/background.ts); wait for them. */
+const flushBackground = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+
 // Mock Email Service
 vi.mock('../src/modules/auth/recovery/account-recovery-email.service', () => ({
     AccountRecoveryEmailService: {
@@ -300,6 +304,7 @@ describe('Account Deletion & Recovery Workflow (Backend)', () => {
         const stored = mockRequestsStore.find((r) => r.requestId === requestId);
         expect(stored.status).toBe('REJECTED');
         expect(mockUser.accountStatus).toBe('RECOVERY_REJECTED');
+        await flushBackground();
         expect(AccountRecoveryEmailService.sendRejectionEmail).toHaveBeenCalled();
     });
 

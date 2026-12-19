@@ -1,501 +1,362 @@
-import {
-    PresenceStatus,
-    EmployeeWorkStatus,
-    IMonitoringAlertDto,
-} from '../live-monitoring/live-monitoring.types';
+/**
+ * Detailed Monitoring: one employee's work, time, tasks, meetings, activity and alerts.
+ *
+ * Every number comes from recorded data. When there is nothing to measure a rate is
+ * `null` (shown as "—"), never a made-up default.
+ */
+import { EmployeeWorkStatus, PresenceStatus, IMonitoringAlertDto } from '../live-monitoring/live-monitoring.types';
 
-// ─── Date Range Filter Types ─────────────────────────────────────────────────
 export type DetailedDateRangePreset =
     | 'TODAY'
     | 'YESTERDAY'
     | 'LAST_7_DAYS'
     | 'LAST_30_DAYS'
     | 'THIS_MONTH'
+    | 'LAST_MONTH'
     | 'LAST_3_MONTHS'
+    | 'EMPLOYMENT' // joining date → leaving date (or today while still employed)
     | 'CUSTOM';
 
-// ─── Directory Item DTO ──────────────────────────────────────────────────────
-export interface IDetailedEmployeeDirectoryItem {
-    employeeId: string;
-    userId: string;
-    name: string;
-    email: string;
-    avatar?: string | null;
-    employeeCode?: string | null;
-    designationId?: string | null;
-    designationName?: string | null;
-    department?: string | null;
-    roleId?: string | null;
-    roleName?: string | null;
-    manager?: {
-        id: string;
-        name: string;
-        email?: string;
-        avatar?: string | null;
-    } | null;
-    presenceStatus: PresenceStatus;
-    workStatus: EmployeeWorkStatus;
-    attendanceStatus: string;
-    currentProject?: {
-        id: string;
-        name: string;
-    } | null;
-    currentTask?: {
-        id?: string;
-        taskId?: string;
-        title?: string;
-        taskTitle?: string;
-        taskNumber?: string;
-        status?: string;
-        taskStatus?: string;
-        priority?: string;
-        progress?: number | null;
-    } | null;
-    lastActivityTime?: string | Date | null;
-    unresolvedAlertsCount: number;
-    joinedAt?: string | Date | null;
-    status: string;
+export type DetailedReportType = 'SUMMARY' | 'ATTENDANCE' | 'TIME_TRACKING' | 'TASKS' | 'PROJECTS' | 'MEETINGS' | 'ACTIVITY';
+
+export type TaskGroup = 'open' | 'in_progress' | 'review' | 'blocked' | 'overdue' | 'done' | 'all';
+
+export interface IResolvedRange {
+    preset: DetailedDateRangePreset;
+    startDate: string;
+    endDate: string;
+    timezone: string;
+    today: string;
+    days: string[];
+    start: Date;
+    end: Date;
 }
 
-// ─── Individual Employee Profile Header DTO ──────────────────────────────────
-export interface IDetailedEmployeeProfile {
+export interface IRangeDto {
+    preset: DetailedDateRangePreset;
+    startDate: string;
+    endDate: string;
+    timezone: string;
+    days: number;
+}
+
+export interface IPersonRef {
+    id: string;
+    name: string;
+    avatar: string | null;
+}
+
+export interface ICurrentTaskDto {
+    id: string;
+    title: string;
+    taskNumber: string | null;
+    status: string | null;
+    projectId: string | null;
+    projectName: string | null;
+}
+
+/** What the person is doing right now (company timezone "today"). */
+export interface ILiveStateDto {
+    presence: PresenceStatus;
+    workStatus: EmployeeWorkStatus;
+    attendanceStatus: string;
+    checkInTime: string | null;
+    checkOutTime: string | null;
+    workedMinutesToday: number;
+    breakMinutesToday: number;
+    isLate: boolean;
+    lateMinutes: number;
+    currentTask: ICurrentTaskDto | null;
+    timerStartedAt: string | null;
+    lastSeenAt: string | null;
+}
+
+// ── Directory ────────────────────────────────────────────────────────────────
+
+export interface IDirectoryItem extends ILiveStateDto {
     employeeId: string;
-    userId: string;
     name: string;
     email: string;
-    avatar?: string | null;
-    phone?: string | null;
-    employeeCode?: string | null;
-    designation?: {
-        id: string;
-        name: string;
-        department?: string | null;
-    } | null;
-    department?: string | null;
-    role?: {
-        id: string;
-        name: string;
-    } | null;
+    avatar: string | null;
+    designation: string | null;
+    designationId: string | null;
+    department: string | null;
+    role: string | null;
+    openAlerts: number;
+}
+
+export interface IDirectorySummary {
+    total: number;
+    online: number;
+    checkedIn: number;
+    working: number;
+    onBreak: number;
+    inMeeting: number;
+    idle: number;
+    checkedOut: number;
+    notIn: number;
+    onLeave: number;
+    late: number;
+    openAlerts: number;
+}
+
+export interface IDirectoryResponse {
+    employees: IDirectoryItem[];
+    total: number;
+    page: number;
+    limit: number;
+    summary: IDirectorySummary;
+    designations: { id: string; name: string }[];
+    timezone: string;
+    generatedAt: string;
+}
+
+// ── Profile ──────────────────────────────────────────────────────────────────
+
+export interface IProfileDto {
+    employeeId: string;
+    name: string;
+    email: string;
+    avatar: string | null;
+    phone: string | null;
+    employeeCode: string | null;
+    designation: string | null;
+    department: string | null;
+    role: string | null;
     memberType: string;
-    employmentStatus: string;
-    joinedAt: string | Date | null;
-    biometricId?: string | null;
-    manager?: {
-        id: string;
-        name: string;
-        email?: string;
-        avatar?: string | null;
-    } | null;
-
-    // Independent Status Dimensions
-    presenceStatus: PresenceStatus;
-    attendanceStatus: string;
-    workStatus: EmployeeWorkStatus;
-    isOnline: boolean;
-    isCheckedIn: boolean;
-    isOnBreak: boolean;
-    isInMeeting: boolean;
-    isOnLeave: boolean;
-
-    // Current Work Context
-    currentProject?: {
-        id: string;
-        name: string;
-    } | null;
-    currentTask?: {
-        id?: string;
-        taskId?: string;
-        title?: string;
-        taskTitle?: string;
-        taskNumber?: string;
-        status?: string;
-        taskStatus?: string;
-        priority?: string;
-        progress?: number | null;
-    } | null;
-
-    // Timestamps & Metrics
-    lastSeenAt?: string | Date | null;
-    lastHeartbeatAt?: string | Date | null;
-    todayWorkMinutes: number;
-    todayBreakMinutes: number;
-    unresolvedAlertsCount: number;
+    memberStatus: string;
+    joinedAt: string | null;
+    /** Set once the person has left (status no longer ACTIVE). */
+    leftAt: string | null;
+    /** Whole time at the company, as calendar dates in the company timezone. */
+    employment: { startDate: string; endDate: string; ongoing: boolean; days: number };
+    managers: IPersonRef[];
+    timezone: string;
+    live: ILiveStateDto;
+    openAlerts: number;
 }
 
-// ─── Employee Overview Summary DTO ───────────────────────────────────────────
-export interface IDetailedEmployeeOverview {
+// ── Overview (summary + charts for a period) ─────────────────────────────────
+
+export interface IDailyPointDto {
+    date: string;
+    status: string | null;
+    workedMinutes: number;
+    breakMinutes: number;
+    trackedMinutes: number;
+    overtimeMinutes: number;
+    tasksCompleted: number;
+}
+
+export interface IAttendanceStatsDto {
+    recordedDays: number;
+    presentDays: number;
+    absentDays: number;
+    lateDays: number;
+    halfDays: number;
+    leaveDays: number;
+    holidayDays: number;
+    missingCheckouts: number;
+    attendanceRate: number | null;
+}
+
+export interface IOverviewDto {
     employeeId: string;
-    dateRange: {
-        preset: DetailedDateRangePreset;
-        startDate: string;
-        endDate: string;
+    range: IRangeDto;
+    time: {
+        workedMinutes: number;
+        scheduledMinutes: number;
+        breakMinutes: number;
+        overtimeMinutes: number;
+        trackedMinutes: number;
+        averageWorkedMinutesPerDay: number;
     };
-    metrics: {
-        activeAssignedProjectsCount: number;
-        totalOpenTasksCount: number;
-        tasksInProgressCount: number;
-        completedTasksCount: number; // in selected period
-        overdueTasksCount: number;
-        blockedTasksCount: number;
-        tasksAwaitingReviewCount: number;
-        todayWorkingDurationMinutes: number;
-        todayBreakDurationMinutes: number;
-        periodWorkingDurationMinutes: number;
-        periodBreakDurationMinutes: number;
-        meetingsAttendedCount: number;
-        unresolvedAlertsCount: number;
-        productivityScore: number; // 0-100 calculated metric
+    attendance: IAttendanceStatsDto;
+    tasks: {
+        open: number;
+        inProgress: number;
+        inReview: number;
+        blocked: number;
+        overdue: number;
+        completedInPeriod: number;
+        completedOnTime: number;
+        onTimeRate: number | null;
     };
-    attendanceSummary: {
-        totalDays: number;
-        presentDays: number;
-        absentDays: number;
-        lateDays: number;
-        halfDays: number;
-        leaveDays: number;
-        holidayDays: number;
-    };
-    recentActivities: Array<{
-        id: string;
-        eventType: string;
-        summary: string;
-        occurredAt: string;
-        projectName?: string;
-        taskTitle?: string;
-    }>;
-    activeAlerts: IMonitoringAlertDto[];
+    projects: { active: number };
+    meetings: { invited: number; attended: number; minutes: number };
+    daily: IDailyPointDto[];
+    projectTime: { projectId: string; projectName: string; trackedMinutes: number; percent: number }[];
+    openAlerts: IMonitoringAlertDto[];
+    recentActivity: ITimelineEntryDto[];
 }
 
-// ─── Attendance & Time-Tracking History DTOs ─────────────────────────────────
-export interface IAttendanceBreakRecord {
-    startTime: string | Date;
-    endTime?: string | Date | null;
-    durationMinutes: number;
-    reason?: string | null;
+// ── Attendance ───────────────────────────────────────────────────────────────
+
+export interface IWorkSessionDto {
+    id: string;
+    startedAt: string;
+    endedAt: string | null;
+    minutes: number;
+    isRunning: boolean;
+    taskId: string | null;
+    taskTitle: string | null;
+    taskNumber: string | null;
+    projectName: string | null;
 }
 
-export interface IWorkSessionRecord {
-    sessionId?: string;
-    startTime: string | Date;
-    endTime?: string | Date | null;
-    durationMinutes: number;
-    taskId?: string;
-    taskTitle?: string;
-    taskNumber?: string;
-    projectId?: string;
-    projectName?: string;
-}
-
-export interface IAttendanceAdjustmentSummary {
-    adjustmentId: string;
+export interface IAttendanceDayDto {
+    attendanceId: string;
     date: string;
     status: string;
-    reason: string;
-    requestedValues: {
-        status?: string;
-        firstCheckIn?: Date | string | null;
-        lastCheckOut?: Date | string | null;
-        workedMinutes?: number;
-    };
-    approvedBy?: {
-        id: string;
-        name: string;
-    } | null;
-    approvedAt?: Date | string | null;
-    rejectionReason?: string | null;
-}
-
-export interface IDetailedAttendanceDayRecord {
-    date: string; // YYYY-MM-DD
-    status: string;
-    punchStatus: string;
-    checkInTime?: string | Date | null;
-    checkOutTime?: string | Date | null;
-    scheduled: {
-        startTime?: string | Date | null;
-        endTime?: string | Date | null;
-        workingMinutes: number;
-    };
-    actual: {
-        firstCheckIn?: string | Date | null;
-        lastCheckOut?: string | Date | null;
-        workedMinutes: number;
-    };
-    metrics: {
-        lateMinutes: number;
-        earlyLeaveMinutes: number;
-        overtimeMinutes: number;
-    };
-    breakDurationMinutes: number;
-    breaks: IAttendanceBreakRecord[];
-    workSessions: IWorkSessionRecord[];
+    checkInTime: string | null;
+    checkOutTime: string | null;
+    scheduledMinutes: number;
+    workedMinutes: number;
+    breakMinutes: number;
+    breakCount: number;
+    lateMinutes: number;
+    earlyLeaveMinutes: number;
+    overtimeMinutes: number;
     isLate: boolean;
-    isEarlyLeave: boolean;
-    isOvertime: boolean;
     isMissingCheckOut: boolean;
-    shift?: {
-        id: string;
-        name: string;
-        startTime?: string;
-        endTime?: string;
-    } | null;
-    leave?: {
-        leaveId: string;
-        leaveType: string;
-        durationType: string;
-    } | null;
-    holiday?: {
-        holidayId: string;
-        holidayName: string;
-    } | null;
-    adjustments: IAttendanceAdjustmentSummary[];
+    isEdited: boolean;
+    shift: { name: string; startTime: string | null; endTime: string | null } | null;
+    leave: { leaveType: string; durationType: string } | null;
+    holidayName: string | null;
+    adjustments: { id: string; status: string; reason: string; createdAt: string; reviewedBy: string | null; rejectionReason: string | null }[];
+    sessions: IWorkSessionDto[];
+    trackedMinutes: number;
 }
 
-export interface IDetailedAttendanceHistoryResponse {
-    records: IDetailedAttendanceDayRecord[];
-    summary: {
-        totalScheduledHours: number;
-        totalWorkedHours: number;
-        totalBreakHours: number;
-        totalOvertimeHours: number;
-        totalLateMinutes: number;
-        presentDays: number;
-        absentDays: number;
-        lateDays: number;
-        halfDays: number;
-        leaveDays: number;
-        holidayDays: number;
-        missingCheckoutsCount: number;
-        averageDailyWorkedHours: number;
+export interface IAttendanceResponse {
+    range: IRangeDto;
+    records: IAttendanceDayDto[];
+    summary: IAttendanceStatsDto & {
+        workedMinutes: number;
+        scheduledMinutes: number;
+        breakMinutes: number;
+        overtimeMinutes: number;
+        lateMinutes: number;
+        trackedMinutes: number;
+        averageWorkedMinutesPerDay: number;
     };
     total: number;
     page: number;
     limit: number;
 }
 
-// ─── Assigned Projects DTO ───────────────────────────────────────────────────
-export interface IDetailedEmployeeProjectItem {
+// ── Projects ─────────────────────────────────────────────────────────────────
+
+export interface IProjectDto {
     projectId: string;
     name: string;
-    description?: string | null;
-    type: string;
-    priority: string;
     status: string;
-    startDate?: string | Date | null;
-    endDate?: string | Date | null;
-    actualEndDate?: string | Date | null;
-    manager?: {
-        id: string;
-        name: string;
-        email?: string;
-        avatar?: string | null;
-    } | null;
-    employeeRole: 'IN_CHARGE' | 'TEAM_MEMBER' | 'LEAD';
-    assignedDate?: string | Date | null;
-    recordedProgress: number;
-    totalTasks: number;
-    completedTasks: number;
-    inProgressTasks: number;
-    blockedTasks: number;
-    overdueTasks: number;
-    trackedTimeSeconds: number;
-    estimatedHours: number;
-    recentActivity?: Array<{
-        summary: string;
-        occurredAt: string;
-    }>;
+    priority: string | null;
+    startDate: string | null;
+    endDate: string | null;
+    role: 'LEAD' | 'MEMBER';
+    leads: IPersonRef[];
+    tasks: { total: number; done: number; open: number; overdue: number; blocked: number };
+    progress: number | null;
+    trackedMinutes: number;
+    estimatedMinutes: number;
+    lastWorkedAt: string | null;
 }
 
-// ─── Assigned Tasks & Task History DTO ───────────────────────────────────────
-export interface IDetailedEmployeeTaskItem {
+export interface IProjectsResponse {
+    projects: IProjectDto[];
+    total: number;
+    counts: { all: number; active: number; onHold: number; completed: number; closed: number };
+}
+
+// ── Tasks ────────────────────────────────────────────────────────────────────
+
+export type TaskStatusGroup = 'open' | 'in_progress' | 'review' | 'blocked' | 'done' | 'cancelled';
+
+export interface ITaskDto {
     taskId: string;
-    taskNumber?: string;
-    itemNumber?: number;
+    taskNumber: string | null;
     title: string;
-    notes?: string[];
-    project: {
-        id: string;
-        name: string;
-    };
-    sprint?: {
-        id: string;
-        name: string;
-    } | null;
-    release?: {
-        id: string;
-        name: string;
-    } | null;
+    project: { id: string; name: string };
+    sprint: string | null;
+    status: { name: string; color: string; group: TaskStatusGroup };
     priority: string;
-    status: string;
-    statusColor?: string;
-    stage?: string | null;
-    criticality: string;
-    startDate?: string | Date | null;
-    endDate?: string | Date | null;
-    dueDate?: string | Date | null;
-    deliveryDate?: string | Date | null;
-    completedDate?: string | Date | null;
+    dueDate: string | null;
+    completedDate: string | null;
+    createdAt: string | null;
     isOverdue: boolean;
+    daysOverdue: number;
     progress: number;
-    estimatedTime: {
-        hours: number;
-        minutes: number;
-    };
-    actualHours: number;
-    actualTrackedSeconds: number;
-    isBlocked: boolean;
-    blockerReason?: string | null;
-    reviewStatus: string;
-    commentsCount: number;
-    attachmentsCount: number;
-    checklistProgress: {
-        total: number;
-        completed: number;
-    };
-    reopenHistory?: {
-        isReopen: boolean;
-        reopenedFromTaskNumber?: string | null;
-        reopenReason?: string | null;
-    } | null;
-    activityTimeline?: Array<{
-        type: string;
-        content?: string;
-        createdAt: string;
-        userName?: string;
-    }>;
+    estimatedMinutes: number;
+    trackedMinutes: number;
+    checklist: { total: number; done: number };
+    isReopened: boolean;
+    reopenReason: string | null;
+    recentActivity: { type: string; text: string; by: string; at: string }[];
 }
 
-// ─── Meeting Participation DTO ──────────────────────────────────────────────
-export interface IDetailedMeetingItem {
+export interface ITasksResponse {
+    tasks: ITaskDto[];
+    total: number;
+    page: number;
+    limit: number;
+    counts: Record<TaskGroup, number>;
+}
+
+// ── Meetings ─────────────────────────────────────────────────────────────────
+
+export interface IMeetingDto {
     meetingId: string;
     title: string;
-    agenda: string;
-    description?: string | null;
-    meetingType: string;
-    meetingLink?: string | null;
-    organizer: {
-        id: string;
-        name: string;
-        avatar?: string | null;
-    };
-    project?: {
-        id: string;
-        name: string;
-    } | null;
-    task?: {
-        id: string;
-        title: string;
-    } | null;
-    scheduledStartAt: string | Date;
-    scheduledEndAt: string | Date;
-    durationMinutes: number;
-    actualStartAt?: string | Date | null;
-    actualEndAt?: string | Date | null;
-    invitationStatus: string;
-    participation: {
-        joinedAt?: string | Date | null;
-        leftAt?: string | Date | null;
-        durationMinutes: number;
-        didAttend: boolean;
-        rescheduleReason?: string | null;
-        declineReason?: string | null;
-    };
+    meetingType: string | null;
     status: string;
+    organizer: IPersonRef | null;
+    isOrganizer: boolean;
+    project: string | null;
+    scheduledStartAt: string | null;
+    scheduledEndAt: string | null;
+    plannedMinutes: number;
+    response: string;
+    joinedAt: string | null;
+    leftAt: string | null;
+    attendedMinutes: number | null;
+    attended: boolean;
+    declineReason: string | null;
 }
 
-// ─── Timeline Entry DTO ──────────────────────────────────────────────────────
-export interface IDetailedTimelineEntry {
+export interface IMeetingsResponse {
+    meetings: IMeetingDto[];
+    total: number;
+    page: number;
+    limit: number;
+    counts: { all: number; upcoming: number; attended: number; missed: number; declined: number };
+}
+
+// ── Timeline ─────────────────────────────────────────────────────────────────
+
+export interface ITimelineEntryDto {
     id: string;
-    eventId: string;
-    sequence?: number;
     eventType: string;
-    source: 'MONITORING_ACTIVITY' | 'TASK_ACTIVITY' | 'ATTENDANCE_EVENT' | 'TIME_TRACKING' | 'MEETING';
-    actor: {
-        userId?: string;
-        displayName: string;
-        avatar?: string;
-    };
     summary: string;
-    description?: string;
     occurredAt: string;
-    project?: {
-        id: string;
-        name: string;
-    } | null;
-    task?: {
-        id: string;
-        title: string;
-    } | null;
-    meeting?: {
-        id: string;
-        title: string;
-    } | null;
-    metadata?: Record<string, any>;
+    actorName: string;
+    isSelf: boolean;
+    project: { id: string; name: string } | null;
+    task: { id: string; title: string } | null;
 }
 
-// ─── Workload and Productivity Analytics DTO ────────────────────────────────
-export interface IDetailedEmployeeAnalytics {
-    employeeId: string;
-    dateRange: {
-        preset: DetailedDateRangePreset;
-        startDate: string;
-        endDate: string;
-    };
-    taskMetrics: {
-        assigned: number;
-        completed: number;
-        inProgress: number;
-        overdue: number;
-        blocked: number;
-        awaitingReview: number;
-        completionRate: number; // percentage
-        onTimeCompletionRate: number; // percentage
-    };
-    dailyTrends: Array<{
-        date: string;
-        tasksCompleted: number;
-        tasksAssigned: number;
-        trackedMinutes: number;
-        breakMinutes: number;
-        meetingMinutes: number;
-    }>;
-    projectWorkload: Array<{
-        projectId: string;
-        projectName: string;
-        tasksCount: number;
-        completedTasksCount: number;
-        trackedMinutes: number;
-        percentageOfTotalTime: number;
-    }>;
-    durationComparison: {
-        estimatedHoursTotal: number;
-        actualHoursTrackedTotal: number;
-        varianceHours: number; // actual - estimated
-    };
-    attendanceMetrics: {
-        totalDays: number;
-        presentDays: number;
-        absentDays: number;
-        lateDays: number;
-        halfDays: number;
-        leaveDays: number;
-        averageWorkHoursPerDay: number;
-        totalOvertimeHours: number;
-    };
-    meetingMetrics: {
-        totalScheduled: number;
-        totalAttended: number;
-        totalDurationMinutes: number;
-        attendanceRate: number; // percentage
-    };
+export interface ITimelineResponse {
+    items: ITimelineEntryDto[];
+    nextCursor: string | null;
+    hasMore: boolean;
 }
 
-// ─── Report Export Type ──────────────────────────────────────────────────────
-export type DetailedReportType =
-    | 'ATTENDANCE'
-    | 'TIME_TRACKING'
-    | 'PROJECTS'
-    | 'TASKS'
-    | 'MEETINGS'
-    | 'ACTIVITY'
-    | 'WORKLOAD_SUMMARY';
+// ── Alerts ───────────────────────────────────────────────────────────────────
+
+export interface IAlertsResponse {
+    alerts: IMonitoringAlertDto[];
+    total: number;
+    page: number;
+    limit: number;
+    counts: { all: number; active: number; acknowledged: number; resolved: number };
+}

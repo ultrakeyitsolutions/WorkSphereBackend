@@ -70,6 +70,29 @@ const messageSchema = new Schema<IMessageDocument>(
             default: null,
             index: true,
         },
+        // Quoted message this one replies to (same conversation).
+        replyTo: {
+            type: Schema.Types.ObjectId,
+            ref: 'Message',
+            default: null,
+        },
+        // True when the content was forwarded from another message.
+        forwarded: {
+            type: Boolean,
+            default: false,
+        },
+        // One emoji per user, WhatsApp-style.
+        reactions: {
+            type: [
+                {
+                    _id: false,
+                    userId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+                    emoji: { type: String, required: true, maxlength: 16 },
+                    createdAt: { type: Date, default: Date.now },
+                },
+            ],
+            default: [],
+        },
     },
     {
         timestamps: true,

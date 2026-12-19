@@ -16,6 +16,27 @@ import { hashPassword, comparePassword } from '../../../utils/password';
 import { generateAccessToken, generateRefreshToken } from '../../../utils/tokens';
 import { SubscriptionQuotaService } from '../../../services/subscription-quota.service';
 import { AppError } from '../../../utils/AppError';
+import { isEmailProviderQuotaError } from './invitation-rate-limit.service';
+import { buildTenantBaseUrl } from '../../../utils/tenant-url.util';
+
+/**
+ * An invitation opened on another company's subdomain must not be usable there.
+ * `requestWorkspace` is the slug of the subdomain the request came from (null on the central domain).
+ */
+function assertInvitationWorkspace(company: any, requestWorkspace?: string | null) {
+    if (requestWorkspace && company?.slug && String(company.slug).toLowerCase() !== requestWorkspace.toLowerCase()) {
+        throw new AppError('This invitation belongs to a different organization.', 403, { code: 'CROSS_TENANT_ACCESS_DENIED' });
+    }
+}
+
+/** JWT claims that bind the issued session to the inviting company (same shape as normal login). */
+function companySessionClaims(company: any) {
+    return {
+        companyId: String(company._id),
+        tenantId: company.tenantId || String(company._id),
+        tenantSlug: company.slug,
+    };
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -164,14 +185,19 @@ export class InvitationService {
             const memberStart = Date.now();
 
             try {
-                // ── Determine channel ──────────────────────────────────────
-                const channel = isEmail(emailOrPhone) ? 'EMAIL' : 'SMS';
-                const email = channel === 'EMAIL' ? emailOrPhone.toLowerCase().trim() : undefined;
-                const phone = channel === 'SMS' ? emailOrPhone.trim() : undefined;
+                // ── Determine channel (normalise BEFORE validating) ─────────
+                const raw = String(emailOrPhone || '').trim();
+                const channel = isEmail(raw) ? 'EMAIL' : 'SMS';
+                const email = channel === 'EMAIL' ? raw.toLowerCase() : undefined;
+                const phone = channel === 'SMS' ? raw.replace(/[\s()-]/g, '') : undefined;
 
-                // ── Validate email / phone format ─────────────────────────
-                if (channel === 'EMAIL' && !isEmail(emailOrPhone)) {
-                    throw new Error('Invalid email address');
+                if (channel === 'SMS' && !/^\+?\d{7,15}$/.test(phone || '')) {
+                    throw new Error('Enter a valid email address');
+                }
+                // No SMS provider is configured: phone invites used to be saved as
+                // "QUEUED" and never delivered. Refuse them clearly instead.
+                if (channel === 'SMS') {
+                    throw new Error('Invites by phone number are not available yet. Please use an email address.');
                 }
 
                 // ── Validate Role (from batch cache) ───────────────────────
@@ -184,11 +210,11 @@ export class InvitationService {
                 if (!designation) throw new Error(`Designation ${designationId} not found or does not belong to this company`);
                 if (!designation.isActive) throw new Error(`Designation "${designation.name}" is not active`);
 
-                // ── Check existing membership ──────────────────────────────
+                // ── Strict: already a member of THIS company? ──────────────
                 if (email) {
-                    const existingUser = await User.findOne({ email });
+                    const existingUser: any = await User.findOne({ email });
                     if (existingUser) {
-                        const existingMember = await CompanyMember.findOne({
+                        const existingMember: any = await CompanyMember.findOne({
                             companyId: companyObjId,
                             userId: existingUser._id,
                         });
@@ -196,28 +222,42 @@ export class InvitationService {
                             return {
                                 emailOrPhone,
                                 status: 'ALREADY_MEMBER',
+                                reason: existingMember.status === 'ACTIVE'
+                                    ? 'Already a member of this company'
+                                    : `Already a member of this company (status: ${String(existingMember.status).toLowerCase()})`,
+                                created: false,
+                            };
+                        }
+                        // Suspended by the platform (not just removed from a company) — do not invite.
+                        const suspended = existingUser.status === 'SUSPENDED' || existingUser.accountStatus === 'SUSPENDED';
+                        if (suspended && existingUser.deletionReason !== 'REMOVED_FROM_COMPANY') {
+                            return {
+                                emailOrPhone,
+                                status: 'FAILED',
+                                reason: 'This account is suspended on the platform and cannot be invited',
                                 created: false,
                             };
                         }
                     }
                 }
 
-                // ── Check existing PENDING invitation ──────────────────────
-                const pendingQuery: Record<string, unknown> = {
-                    companyId: companyObjId,
-                    status: 'PENDING',
-                    expiresAt: { $gt: new Date() },
-                };
+                // ── Strict: existing PENDING invitation? ───────────────────
+                const pendingQuery: Record<string, unknown> = { companyId: companyObjId, status: 'PENDING' };
                 if (email) pendingQuery.email = email;
                 else pendingQuery.phoneNumber = phone;
 
                 const existingPending = await Invitation.findOne(pendingQuery);
                 if (existingPending) {
-                    return {
-                        emailOrPhone,
-                        status: 'ALREADY_INVITED',
-                        created: false,
-                    };
+                    if (!existingPending.expiresAt || existingPending.expiresAt > new Date()) {
+                        return {
+                            emailOrPhone,
+                            status: 'ALREADY_INVITED',
+                            reason: 'An invitation is already pending for this contact. Use "Resend" in the invitation list instead.',
+                            created: false,
+                        };
+                    }
+                    // Stale pending invite — expire it so a fresh one can be issued.
+                    await Invitation.updateOne({ _id: existingPending._id, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
                 }
 
                 // ── Generate token ─────────────────────────────────────────
@@ -289,6 +329,15 @@ export class InvitationService {
                 };
 
             } catch (err: any) {
+                // Unique partial index hit: a concurrent request created the same pending invite.
+                if (err?.code === 11000) {
+                    return {
+                        emailOrPhone,
+                        status: 'ALREADY_INVITED',
+                        reason: 'An invitation is already pending for this contact.',
+                        created: false,
+                    };
+                }
                 return {
                     emailOrPhone,
                     status: 'FAILED',
@@ -342,7 +391,7 @@ export class InvitationService {
 
     // ── ② Validate invitation token (public) ──────────────────────────────────
 
-    static async validateToken(rawToken: string) {
+    static async validateToken(rawToken: string, requestWorkspace?: string | null) {
         const tokenHash = hashToken(rawToken);
         const invitation = await Invitation.findOne({ $or: [{ tokenHash }, { previousTokenHashes: tokenHash }] })
             .populate<{ roleId: { name: string } }>('roleId', 'name')
@@ -362,6 +411,7 @@ export class InvitationService {
         if (!company || company.status !== 'ACTIVE' || !company.isActive) {
             throw AppError.badRequest('Company is not active');
         }
+        assertInvitationWorkspace(company, requestWorkspace);
 
         const email = invitation.email ?? null;
         const userExists = email ? !!(await User.findOne({ email })) : false;
@@ -418,7 +468,7 @@ export class InvitationService {
 
     // ── ③ Accept invitation (existing user) ───────────────────────────────────
 
-    static async acceptInvitation(input: AcceptInvitationInput) {
+    static async acceptInvitation(input: AcceptInvitationInput, requestWorkspace?: string | null) {
         const tokenHash = hashToken(input.token);
 
         const session = await mongoose.startSession();
@@ -436,12 +486,13 @@ export class InvitationService {
             if (!company || company.status !== 'ACTIVE' || !company.isActive) {
                 throw AppError.badRequest('Company is not active');
             }
+            assertInvitationWorkspace(company, requestWorkspace);
 
             // Find user by email
             const email = invitation.email;
             if (!email) throw AppError.badRequest('Invitation has no email — use SMS flow');
 
-            const user = await User.findOne({ email }).session(session);
+            const user = await User.findOne({ email }, '+password').session(session);
             if (!user) throw AppError.notFound('No account found for this email. Please register instead.');
 
             // Verify password first before state assertions
@@ -456,7 +507,7 @@ export class InvitationService {
                 }).session(session);
                 if (existingMember) {
                     await session.commitTransaction();
-                    const payload = { userId: String(user._id), email: user.email, role: (user.role as any)?.name || 'User' };
+                    const payload = { userId: String(user._id), email: user.email, role: (user.role as any)?.name || 'User', ...companySessionClaims(company) };
                     const accessToken = generateAccessToken(payload);
                     const refreshToken = generateRefreshToken(payload);
                     return {
@@ -467,6 +518,7 @@ export class InvitationService {
                         refreshToken,
                         redirectTo: '/dashboard',
                         workspace: company.slug || company.name?.toLowerCase().replace(/\s+/g, '-'),
+                        workspaceUrl: buildTenantBaseUrl(company.slug),
                     };
                 }
                 throw new AppError('Invitation is accepted', 410);
@@ -484,6 +536,24 @@ export class InvitationService {
                 userId: user._id,
             }).session(session);
             if (existingMembership) throw AppError.conflict('User is already a member of this company');
+
+            // Account deactivated only because they were removed from a company →
+            // a new invitation legitimately brings them back. Any other suspension
+            // (platform/security) must NOT be lifted by an invitation.
+            const userSuspended = user.isActive === false || user.status === 'SUSPENDED' || (user as any).accountStatus === 'SUSPENDED';
+            if (userSuspended) {
+                if ((user as any).deletionReason !== 'REMOVED_FROM_COMPANY') {
+                    throw AppError.forbidden('This account is suspended. Please contact support.');
+                }
+                user.isActive = true;
+                user.status = 'ACTIVE' as any;
+                (user as any).accountStatus = 'ACTIVE';
+                (user as any).deletionReason = null;
+                (user as any).deletedBy = null;
+                (user as any).companyId = company._id;
+                await user.save({ session });
+            }
+
 
             // Create membership
             const roleObj = invitation.roleId as any;
@@ -516,7 +586,7 @@ export class InvitationService {
             await session.commitTransaction();
 
             // Generate tokens
-            const payload = { userId: String(user._id), email: user.email, role: (user.role as any)?.name || 'User' };
+            const payload = { userId: String(user._id), email: user.email, role: (user.role as any)?.name || 'User', ...companySessionClaims(company) };
             const accessToken = generateAccessToken(payload);
             const refreshToken = generateRefreshToken(payload);
 
@@ -528,6 +598,7 @@ export class InvitationService {
                 refreshToken,
                 redirectTo: '/dashboard',
                 workspace: company.slug || company.name?.toLowerCase().replace(/\s+/g, '-'),
+                workspaceUrl: buildTenantBaseUrl(company.slug),
             };
 
         } catch (err) {
@@ -540,7 +611,7 @@ export class InvitationService {
 
     // ── ④ Register via invitation (new user) ──────────────────────────────────
 
-    static async registerViaInvitation(input: RegisterViaInvitationInput) {
+    static async registerViaInvitation(input: RegisterViaInvitationInput, requestWorkspace?: string | null) {
         const tokenHash = hashToken(input.token);
 
         const session = await mongoose.startSession();
@@ -550,7 +621,7 @@ export class InvitationService {
             const invitation = await Invitation.findOne({ $or: [{ tokenHash }, { previousTokenHashes: tokenHash }] }).session(session)
                 .populate<{ roleId: { _id: Types.ObjectId; name: string } }>('roleId', '_id name')
                 .populate<{ designationId: { _id: Types.ObjectId; name: string } }>('designationId', '_id name')
-                .populate<{ companyId: { _id: Types.ObjectId; name: string; status: string; isActive: boolean } }>('companyId', '_id name status isActive');
+                .populate<{ companyId: { _id: Types.ObjectId; name: string; slug?: string; tenantId?: string; status: string; isActive: boolean } }>('companyId', '_id name slug tenantId status isActive');
 
             if (!invitation) throw new Error('Invalid invitation token');
             if (invitation.status !== 'PENDING') throw new Error(`Invitation is ${invitation.status.toLowerCase()}`);
@@ -563,6 +634,7 @@ export class InvitationService {
             if (!company || company.status !== 'ACTIVE' || !company.isActive) {
                 throw new Error('Company is not active');
             }
+            assertInvitationWorkspace(company, requestWorkspace);
 
             const email = invitation.email;
             if (!email) throw new Error('Invitation has no email — use SMS flow');
@@ -626,16 +698,18 @@ export class InvitationService {
 
             await session.commitTransaction();
 
-            const payload = { userId: String(newUser._id), email: newUser.email, role: 'User' };
+            const payload = { userId: String(newUser._id), email: newUser.email, role: 'User', ...companySessionClaims(company) };
             const accessToken = generateAccessToken(payload);
             const refreshToken = generateRefreshToken(payload);
 
             return {
                 user: { id: String(newUser._id), name: newUser.name, email: newUser.email },
-                company: { id: String(company._id), name: company.name },
+                company: { id: String(company._id), name: company.name, slug: company.slug },
                 membership: { roleId: String(roleObj._id), designationId: String(desgObj._id), status: membership.status },
                 accessToken,
                 refreshToken,
+                workspace: company.slug,
+                workspaceUrl: buildTenantBaseUrl(company.slug),
             };
 
         } catch (err) {
@@ -649,20 +723,120 @@ export class InvitationService {
     // ── ⑤ List invitations for a company ─────────────────────────────────────
 
     static async listByCompany(companyId: string) {
-        return Invitation.find({ companyId: new Types.ObjectId(companyId) })
+        const companyObjId = new Types.ObjectId(companyId);
+        const invitations = await Invitation.find({
+            companyId: companyObjId,
+            status: { $ne: 'REVOKED' },
+        })
+            .select('-tokenHash -previousTokenHashes')
             .populate('roleId', 'name')
             .populate('designationId', 'name')
             .populate('invitedByUserId', 'name email')
             .sort({ createdAt: -1 })
             .lean();
+
+        // Legacy data: members deleted before invitations were revoked on deletion
+        // still have ACCEPTED invitations. Hide those whose membership is gone.
+        const acceptedUserIds = invitations
+            .filter((i: any) => i.status === 'ACCEPTED' && i.acceptedUserId)
+            .map((i: any) => i.acceptedUserId);
+        const liveMembers = acceptedUserIds.length
+            ? await CompanyMember.find({ companyId: companyObjId, userId: { $in: acceptedUserIds } }).distinct('userId')
+            : [];
+        const live = new Set(liveMembers.map(String));
+
+        const now = new Date();
+        return invitations
+            .filter((i: any) => i.status !== 'ACCEPTED' || (i.acceptedUserId && live.has(String(i.acceptedUserId))))
+            .map((i: any) => (i.status === 'PENDING' && i.expiresAt && new Date(i.expiresAt) < now ? { ...i, status: 'EXPIRED' } : i));
+    }
+
+    /**
+     * One page of the invitation list, filtered and searched in the database.
+     * Same visibility rules as listByCompany: revoked invitations and accepted invitations whose
+     * member was removed are hidden; a PENDING invitation past its expiry counts as EXPIRED.
+     */
+    static async listByCompanyPaged(
+        companyId: string,
+        opts: { page: number; limit: number; status?: 'PENDING' | 'ACCEPTED' | 'EXPIRED' | 'CANCELLED'; search?: string }
+    ) {
+        const companyObjId = new Types.ObjectId(companyId);
+        const now = new Date();
+        const page = Math.max(1, Math.floor(opts.page));
+        const limit = Math.min(50, Math.max(1, Math.floor(opts.limit)));
+
+        const liveMemberIds = await CompanyMember.find({ companyId: companyObjId }).distinct('userId');
+        const visible = {
+            $or: [{ status: { $nin: ['ACCEPTED', 'REVOKED'] } }, { status: 'ACCEPTED', acceptedUserId: { $in: liveMemberIds } }],
+        };
+        const livePending: Record<string, any> = { status: 'PENDING', $or: [{ expiresAt: { $exists: false } }, { expiresAt: null }, { expiresAt: { $gte: now } }] };
+        const byStatus: Record<string, Record<string, unknown>> = {
+            PENDING: livePending,
+            ACCEPTED: { status: 'ACCEPTED' },
+            CANCELLED: { status: 'CANCELLED' },
+            EXPIRED: { $or: [{ status: 'EXPIRED' }, { status: 'PENDING', expiresAt: { $lt: now } }] },
+        };
+
+        const and: Record<string, unknown>[] = [{ companyId: companyObjId }, visible];
+        if (opts.status && byStatus[opts.status]) and.push(byStatus[opts.status]);
+
+        const search = (opts.search || '').trim().slice(0, 100);
+        if (search) {
+            const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            const [roleIds, designationIds] = await Promise.all([
+                CompanyRole.find({ companyId: companyObjId, name: rx }).distinct('_id'),
+                Designation.find({ companyId: companyObjId, name: rx }).distinct('_id'),
+            ]);
+            and.push({ $or: [{ email: rx }, { phoneNumber: rx }, { roleId: { $in: roleIds } }, { designationId: { $in: designationIds } }] });
+        }
+        const filter = { $and: and };
+
+        const [items, total, pendingCount] = await Promise.all([
+            Invitation.find(filter)
+                .select('-tokenHash -previousTokenHashes')
+                .populate('roleId', 'name')
+                .populate('designationId', 'name')
+                .populate('invitedByUserId', 'name email')
+                .sort({ createdAt: -1, _id: -1 })
+                .skip((page - 1) * limit)
+                .limit(limit)
+                .lean(),
+            Invitation.countDocuments(filter),
+            Invitation.countDocuments({ companyId: companyObjId, ...livePending }),
+        ]);
+
+        return {
+            items: items.map((i: any) => (i.status === 'PENDING' && i.expiresAt && new Date(i.expiresAt) < now ? { ...i, status: 'EXPIRED' } : i)),
+            pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+            pendingCount,
+        };
     }
 
     // ── ⑥ Resend / Cancel Invitation ──────────────────────────────────────────
 
     static async resendInvitation(companyId: string, invitationId: string, invitedByUserId: string) {
+        if (!Types.ObjectId.isValid(invitationId)) throw AppError.badRequest('Invalid invitation id');
         const invitation = await Invitation.findOne({ _id: invitationId, companyId });
-        if (!invitation) throw new Error('Invitation not found');
-        if (invitation.status !== 'PENDING') throw new Error('Can only resend pending invitations');
+        if (!invitation) throw AppError.notFound('Invitation not found');
+        if (invitation.status !== 'PENDING' && invitation.status !== 'EXPIRED') {
+            throw AppError.badRequest(`Cannot resend an invitation that is ${invitation.status.toLowerCase()}`);
+        }
+        if (invitation.email) {
+            const existingUser = await User.findOne({ email: invitation.email }).select('_id').lean();
+            if (existingUser && (await CompanyMember.exists({ companyId, userId: existingUser._id }))) {
+                throw AppError.conflict('This person is already a member of your company');
+            }
+        }
+        if (invitation.status === 'EXPIRED') {
+            const otherPending = await Invitation.exists({
+                _id: { $ne: invitation._id },
+                companyId,
+                status: 'PENDING',
+                ...(invitation.email ? { email: invitation.email } : { phoneNumber: invitation.phoneNumber }),
+            });
+            if (otherPending) throw AppError.conflict('A newer pending invitation already exists for this contact');
+            invitation.status = 'PENDING';
+        }
 
         // Refresh token & expiration
         const { rawToken, tokenHash } = generateToken();
@@ -718,6 +892,20 @@ export class InvitationService {
                     });
                 } catch (emailErr: any) {
                     console.error(`[InvitationService] Resend failed for ${invitation.email}:`, emailErr);
+
+                    if (isEmailProviderQuotaError(emailErr)) {
+                        const providerMsg = 'The email service provider (SMTP) has temporarily reached its sending quota. The invitation is saved in the system, but email delivery is throttled by your mail provider. Please check your provider sending limits or try again later.';
+                        await InvitationDelivery.findByIdAndUpdate(delivery._id, {
+                            status: 'FAILED',
+                            failureReason: `EMAIL_PROVIDER_QUOTA_EXCEEDED: ${emailErr?.message || 'Provider quota exceeded'}`,
+                            failedAt: new Date(),
+                        });
+                        throw new AppError(providerMsg, 503, {
+                            code: 'EMAIL_PROVIDER_QUOTA_EXCEEDED',
+                            providerMessage: emailErr?.message,
+                        });
+                    }
+
                     await InvitationDelivery.findByIdAndUpdate(delivery._id, {
                         status: 'FAILED',
                         failureReason: emailErr?.message ?? 'Unknown error',
@@ -732,9 +920,10 @@ export class InvitationService {
     }
 
     static async cancelInvitation(companyId: string, invitationId: string) {
+        if (!Types.ObjectId.isValid(invitationId)) throw AppError.badRequest('Invalid invitation id');
         const invitation = await Invitation.findOne({ _id: invitationId, companyId });
-        if (!invitation) throw new Error('Invitation not found');
-        if (invitation.status !== 'PENDING') throw new Error('Can only cancel pending invitations');
+        if (!invitation) throw AppError.notFound('Invitation not found');
+        if (invitation.status !== 'PENDING') throw AppError.badRequest('Can only cancel pending invitations');
 
         invitation.status = 'CANCELLED';
         invitation.cancelledAt = new Date();

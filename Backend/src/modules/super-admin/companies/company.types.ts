@@ -36,6 +36,7 @@ export interface ICompany {
 
     // Soft delete audit trail
     deletedAt?: Date;
+    purgedAt?: Date | null;
     deletedBy?: Schema.Types.ObjectId;
 
     // Activation audit trail

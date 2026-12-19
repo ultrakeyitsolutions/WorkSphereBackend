@@ -1,598 +1,431 @@
-import crypto from 'crypto';
 import mongoose, { Types, ClientSession } from 'mongoose';
-import { env } from '../../../config/env';
 import { Company } from '../../super-admin/companies/company.model';
-import { CompanyRole } from '../invitations/roles/company-role.model';
-import { Designation } from '../invitations/designation/designation.model';
 import CompanyMember from '../invitations/company-member.model';
 import { User } from '../../users/user.model';
 import { Invitation } from '../invitations/invitation.model';
 import { Project, ProjectTeamMember, ProjectInCharge } from '../projects/project.model';
-import { IProjectInCharge } from '../projects/project.types';
 import { Task } from '../../tasks/task.model';
-import { Status } from '../../tasks/status.model';
-import { Stage } from '../../tasks/stage.model';
+import { Team } from '../../teams/team.model';
+import { DeletionLogService, requireDeleteReason } from '../../deletion-log/deletion-log.service';
 import { Attendance } from '../../attendance/attendance.model';
+import { LeaveRequest } from '../../attendance/leave.model';
 import { SessionService } from '../../auth/session/session.service';
 import { getSocketServer } from '../../../sockets/socket-server';
 import { getRedisClient } from '../../../config/redis';
-import { SubscriptionQuotaService } from '../../../services/subscription-quota.service';
 import { AppError } from '../../../utils/AppError';
 import { v2 as cloudinary } from 'cloudinary';
 
-const ONE_DAY = 24 * 60 * 60 * 1000;
+/**
+ * Member deletion.
+ *
+ * MEMBER_ONLY ("Remove from company")
+ *   - Unlinks the member from THIS company (membership row deleted).
+ *   - Projects, tasks, attendance and leave history are preserved.
+ *   - Their pending/accepted invitations to this company are REVOKED, so they
+ *     disappear from the invitation list and old links stop working.
+ *   - The global user account is only deactivated when they belong to no other
+ *     company (users can be members of several companies).
+ *   - The email can be invited again later; accepting reactivates the account.
+ *
+ * ENTIRE_RECORD ("Delete permanently")
+ *   - Everything above, plus company-scoped data owned by the member is deleted:
+ *     projects they exclusively own (and those projects' tasks), their
+ *     attendance and leave records in this company.
+ *   - If they belong to no other company, the global account is anonymised
+ *     (email freed, name/password cleared) and their uploaded files are removed.
+ *
+ * Safety: an admin can never delete themselves or the company owner.
+ */
 
-// ─── Helper: Generate audit trail entry ──────────────────────────────────────
-function createAuditEntry(
-    action: string,
-    memberId: string,
-    companyId: string,
-    initiatedBy: Types.ObjectId,
-    deletionMode: string,
-    affectedRecords: any[],
-    preservedRecords: any[],
-    notes?: string
-) {
-    // Audit logging is handled by the caller; this function builds the entry
-    return {
-        action,
-        targetType: 'CompanyMember',
-        targetId: memberId,
-        companyId,
-        initiatedBy,
-        deletionMode,
-        affectedRecords,
-        preservedRecords,
-        notes,
-        timestamp: new Date(),
-    };
-}
+export type DeletionMode = 'MEMBER_ONLY' | 'ENTIRE_RECORD';
 
-// ─── Helper: Check if user is a Super Admin or Company Admin ──────────────────
-function isAuthorizedAdmin(initiatedBy: Types.ObjectId): boolean {
-    // This is validated in the route middleware; this helper exists for reuse
-    return true;
-}
-
-// ─── Helper: Resolve member details ───────────────────────────────────────────
 export interface MemberDetails {
     companyMember: any;
     user: any;
     company: any;
 }
 
+const REMOVED_FROM_COMPANY = 'REMOVED_FROM_COMPANY';
+const PURGED_BY_COMPANY_ADMIN = 'PURGED_BY_COMPANY_ADMIN';
+
+// ─── Lookups ─────────────────────────────────────────────────────────────────
+
 async function resolveMemberDetails(
     companyId: Types.ObjectId,
-    memberId: Types.ObjectId
+    memberId: Types.ObjectId,
+    session?: ClientSession
 ): Promise<MemberDetails> {
-    const companyMember = await CompanyMember.findOne({
-        _id: memberId,
-        companyId,
-    })
-        .populate('userId', 'name email status isActive accountStatus')
-        .populate('roleId', 'name')
-        .populate('designationId', 'name')
+    const companyMember = await CompanyMember.findOne({ _id: memberId, companyId })
+        .session(session ?? null)
         .lean();
+    if (!companyMember) throw AppError.notFound('Member not found');
 
-    if (!companyMember) {
-        throw new Error('Member not found');
-    }
+    const [user, company] = await Promise.all([
+        User.findById(companyMember.userId)
+            .select('name email status isActive accountStatus companyId')
+            .session(session ?? null)
+            .lean(),
+        Company.findById(companyId).select('name status isActive adminId').session(session ?? null).lean(),
+    ]);
 
-    const user = await User.findById(companyMember.userId)
-        .select('name email status isActive accountStatus')
-        .lean();
+    if (!user) throw AppError.notFound('User account for this member was not found');
+    if (!company) throw AppError.notFound('Company not found');
 
-    const company = await Company.findById(companyMember.companyId)
-        .select('name status isActive')
-        .lean();
-
-    return {
-        companyMember,
-        user: user!,
-        company,
-    };
+    return { companyMember, user, company };
 }
 
-// ─── Helper: Identify projects created by the member ──────────────────────────
-async function identifyMemberProjects(
-    companyId: Types.ObjectId,
-    memberId: Types.ObjectId
-): Promise<{
-    exclusivelyOwned: any[];
-    sharedOwned: any[];
-    withOtherInCharges: any[];
-    withTeamMembers: any[];
-}> {
-    const createdByProjects = await Project.find({
-        companyId,
-        createdById: memberId,
-        deletedAt: null,
-    }).lean();
+/**
+ * Projects in this company created by the user, split by whether anyone else
+ * is attached to them. Only `exclusivelyOwned` projects are deleted on purge.
+ * (Project.createdById references the User, not the CompanyMember row.)
+ */
+async function identifyMemberProjects(companyId: Types.ObjectId, userId: Types.ObjectId) {
+    const createdByProjects = await Project.find({ companyId, createdById: userId, deletedAt: null })
+        .select('_id name')
+        .lean();
 
     const exclusivelyOwned: any[] = [];
-    const sharedOwned: any[] = [];
-    const withOtherInCharges: any[] = [];
-    const withTeamMembers: any[] = [];
+    const shared: any[] = [];
+    if (createdByProjects.length === 0) return { exclusivelyOwned, shared };
 
-    for (const project of createdByProjects) {
-        // Check project in-charges
-        const inCharges = await ProjectInCharge.find({ projectId: project._id }).lean();
+    const projectIds = createdByProjects.map((p) => p._id);
+    const [inCharges, teamMembers] = await Promise.all([
+        ProjectInCharge.find({ projectId: { $in: projectIds } }).select('projectId userId').lean(),
+        ProjectTeamMember.find({ projectId: { $in: projectIds } }).select('projectId userId').lean(),
+    ]);
 
-        // Check project team members
-        const teamMembers = await ProjectTeamMember.find({ projectId: project._id })
-            .populate('userId', 'name email')
-            .lean();
-
-        const hasOtherInCharges = inCharges.some((ic: any) => String(ic.userId) !== String(memberId));
-        const hasTeamMembers = teamMembers.length > 0 && teamMembers.some((m: any) => String(m.userId) !== String(memberId));
-
-        if (hasOtherInCharges) {
-            sharedOwned.push(project);
-        } else if (hasTeamMembers) {
-            withTeamMembers.push(project);
-        } else {
-            exclusivelyOwned.push(project);
-        }
+    const othersByProject = new Set<string>();
+    for (const row of [...inCharges, ...teamMembers] as any[]) {
+        if (String(row.userId) !== String(userId)) othersByProject.add(String(row.projectId));
     }
 
-    return { exclusivelyOwned, sharedOwned, withOtherInCharges, withTeamMembers };
+    for (const project of createdByProjects) {
+        if (othersByProject.has(String(project._id))) shared.push(project);
+        else exclusivelyOwned.push(project);
+    }
+    return { exclusivelyOwned, shared };
 }
 
-// ─── Helper: Identify tasks created by the member ─────────────────────────────
-async function identifyMemberTasks(
-    companyId: Types.ObjectId,
-    memberId: Types.ObjectId
-) {
-    const createdTasks = await Task.find({
-        companyId,
-        createdBy: memberId,
-    }).lean();
-
-    return createdTasks.map(task => ({
-        ...task,
-        projectId: task.projectId?.toString(),
-    }));
+async function countTasksCreatedBy(companyId: Types.ObjectId, userId: Types.ObjectId) {
+    return Task.countDocuments({ companyId, createdBy: userId });
 }
 
-// ─── Helper: Check if project has other in-charges or team members ────────────
-async function checkProjectDependencies(
-    projectId: Types.ObjectId,
-    memberId?: Types.ObjectId
-): Promise<{ hasOtherInCharge: boolean; hasTeamMembers: boolean; otherInChargeCount: number }> {
-    const inCharges = await ProjectInCharge.find({ projectId }).lean();
-    const teamMembers = await ProjectTeamMember.find({ projectId })
-        .populate('userId', '_id')
-        .lean();
-
-    const otherInChargeCount = memberId
-        ? inCharges.filter((ic: any) => String(ic.userId) !== String(memberId)).length
-        : inCharges.length;
-    const hasOtherInCharge = otherInChargeCount > 0;
-    const hasTeamMembers = teamMembers.length > 0;
-
-    return { hasOtherInCharge, hasTeamMembers, otherInChargeCount: inCharges.length };
-}
-
-// ─── Helper: Find Cloudinary assets for a user ────────────────────────────────
-async function findUserCloudinaryAssets(userId: Types.ObjectId): Promise<Array<{ public_id: string; resource_type: string }>> {
-    // Cloudinary search by user ID tag
+async function findUserCloudinaryAssets(userId: Types.ObjectId) {
     const assets = await cloudinary.search
         .expression(`user_id:${userId.toString()}`)
-        .sort_by('created_at', 'desc')
         .max_results(500)
         .execute();
-
-    return assets.resources || [];
+    return (assets.resources || []) as Array<{ public_id: string; resource_type: string }>;
 }
 
-// ─── Helper: Delete Cloudinary assets ────────────────────────────────────────
-async function deleteCloudinaryAssets(assets: Array<{ public_id: string; resource_type: string }>):
-    Promise<void> {
-    if (assets.length === 0) return;
-
-    const deletePromises = assets.map(asset => {
-        const publicId = asset.public_id;
-        const resourceType = asset.resource_type;
-        return cloudinary.uploader.destroy(publicId, { resource_type: resourceType }).then(() => {}).catch(() => {});
-    });
-
-    await Promise.allSettled(deletePromises);
+async function clearUserCaches(companyId: Types.ObjectId, userId: Types.ObjectId) {
+    try {
+        const redis = getRedisClient();
+        if (redis) {
+            await redis.del(
+                `session:${userId}`,
+                `user:${userId}`,
+                `worksphere:cache:member:${String(companyId)}:${String(userId)}`,
+                `worksphere:cache:module_access:${String(companyId)}:${String(userId)}`
+            );
+        }
+    } catch {
+        /* cache cleanup is best-effort */
+    }
 }
 
-// ─── Main MemberDeletionService ───────────────────────────────────────────────
+// ─── Service ────────────────────────────────────────────────────────────────
+
 export class MemberDeletionService {
 
     static async resolveMemberDetails(companyId: Types.ObjectId, memberId: Types.ObjectId): Promise<MemberDetails> {
         return resolveMemberDetails(companyId, memberId);
     }
 
-    static async identifyMemberProjects(companyId: Types.ObjectId, memberId: Types.ObjectId) {
-        return identifyMemberProjects(companyId, memberId);
-    }
-
-    static async identifyMemberTasks(companyId: Types.ObjectId, memberId: Types.ObjectId) {
-        return identifyMemberTasks(companyId, memberId);
-    }
-
     /**
-     * Delete a company member with specified mode.
-     * Supports two modes:
-     *   - MEMBER_ONLY: Soft suspend member, preserve projects/tasks, cleanup member-specific records
-     *   - ENTIRE_RECORD: Hard delete with dependency-aware project/task cleanup
+     * Preview of what each deletion mode will do — shown in the delete dialog
+     * before the admin confirms.
      */
+    static async getDeletionPlan(companyId: Types.ObjectId, memberId: Types.ObjectId, initiatedBy?: Types.ObjectId) {
+        const { companyMember, user, company } = await resolveMemberDetails(companyId, memberId);
+        const userId = new Types.ObjectId(String(user._id));
+
+        const [{ exclusivelyOwned, shared }, tasksCreated, attendanceRecords, leaveRecords, otherMemberships] =
+            await Promise.all([
+                identifyMemberProjects(companyId, userId),
+                countTasksCreatedBy(companyId, userId),
+                Attendance.countDocuments({ companyId, employeeId: userId }),
+                LeaveRequest.countDocuments({ companyId, employeeId: userId }),
+                CompanyMember.countDocuments({ userId, companyId: { $ne: companyId } }),
+            ]);
+
+        const blockedReason = MemberDeletionService.getBlockedReason(company, user, initiatedBy);
+
+        return {
+            memberId: String(companyMember._id),
+            memberName: user.name,
+            memberEmail: user.email,
+            companyName: company.name,
+            canDelete: !blockedReason,
+            blockedReason,
+            belongsToOtherCompanies: otherMemberships > 0,
+            counts: {
+                projectsExclusivelyOwned: exclusivelyOwned.length,
+                projectsShared: shared.length,
+                tasksCreated,
+                attendanceRecords,
+                leaveRecords,
+            },
+        };
+    }
+
+    private static getBlockedReason(company: any, user: any, initiatedBy?: Types.ObjectId): string | null {
+        if (initiatedBy && String(user._id) === String(initiatedBy)) {
+            return 'You cannot delete your own account from the members list.';
+        }
+        if (company?.adminId && String(company.adminId) === String(user._id)) {
+            return 'The company owner cannot be deleted.';
+        }
+        return null;
+    }
+
     static async deleteMember(
         companyId: Types.ObjectId,
         memberId: Types.ObjectId,
-        deletionMode: 'MEMBER_ONLY' | 'ENTIRE_RECORD',
+        deletionMode: DeletionMode,
         initiatedBy: Types.ObjectId,
+        rawReason: unknown,
+        initiatorRole: string,
         confirmation?: boolean
     ) {
-        // ─── Begin MongoDB Session ──────────────────────────────────────────────
+        if (deletionMode === 'ENTIRE_RECORD' && !confirmation) {
+            throw AppError.badRequest('Confirmation required for entire record deletion');
+        }
+        const reason = requireDeleteReason(rawReason);
+
         const session = await mongoose.startSession();
-        session.startTransaction();
+        let result: any;
+        let purgeAssetsForUser: Types.ObjectId | null = null;
+        let userId: Types.ObjectId;
+        let memberName = '';
+        let softDeletedProjects: { _id: Types.ObjectId; name: string }[] = [];
 
         try {
-            // ─── 1. Validate permissions ─────────────────────────────────────────
-            const companyMember = await CompanyMember.findOne({ _id: memberId, companyId }).session(session);
-            if (!companyMember) {
-                await session.abortTransaction();
-                throw new Error('Member not found');
-            }
+            session.startTransaction();
 
-            // Verify member belongs to the same organization
-            if (String(companyMember.companyId) !== String(companyId)) {
-                await session.abortTransaction();
-                throw new Error('Member does not belong to this organization');
-            }
+            const { companyMember, user, company } = await resolveMemberDetails(companyId, memberId, session);
+            const blockedReason = MemberDeletionService.getBlockedReason(company, user, initiatedBy);
+            if (blockedReason) throw AppError.forbidden(blockedReason);
 
-            // Prevent deleting the last Company Admin
-            const adminCount = await CompanyMember.countDocuments({
-                companyId,
-                'roleId': { $elemMatch: { name: 'Company Admin' } }, // simplified check
-                status: 'ACTIVE',
-            }).session(session);
+            userId = new Types.ObjectId(String(user._id));
+            memberName = user.name;
 
-            // Get member details
-            const { companyMember: member, user: appUser, company } = await resolveMemberDetails(companyId, memberId);
+            const otherMemberships = await CompanyMember.find({ userId, companyId: { $ne: companyId } })
+                .select('companyId')
+                .session(session)
+                .lean();
 
-            // ─── 2. Pre-deletion validation ──────────────────────────────────────
-            const deletionPlan: any = {
-                mode: deletionMode,
-                memberId: String(memberId),
-                memberName: appUser.name,
-                memberEmail: appUser.email,
-                companyName: company.name,
-                initiatedBy: String(initiatedBy),
-                affectedRecords: {} as any,
-                preservedRecords: {} as any,
+            // ── Common to both modes: unlink + revoke invitations ─────────────
+            await CompanyMember.deleteOne({ _id: companyMember._id }, { session });
+
+            const revoked = await Invitation.updateMany(
+                {
+                    companyId,
+                    status: { $in: ['PENDING', 'ACCEPTED'] },
+                    $or: [{ acceptedUserId: userId }, ...(user.email ? [{ email: String(user.email).toLowerCase() }] : [])],
+                },
+                {
+                    $set: {
+                        status: 'REVOKED',
+                        revokedAt: new Date(),
+                        revokedReason: deletionMode === 'ENTIRE_RECORD' ? 'MEMBER_DELETED' : 'MEMBER_REMOVED',
+                    },
+                },
+                { session }
+            );
+
+            const affected: Record<string, number> = {
+                membership: 1,
+                invitationsRevoked: revoked.modifiedCount ?? 0,
             };
 
-            // ─── 3. Execute based on deletion mode ───────────────────────────────
-            if (deletionMode === 'MEMBER_ONLY') {
-                await this.deleteMemberOnly(session, member, appUser, deletionPlan);
-            } else if (deletionMode === 'ENTIRE_RECORD') {
-                if (!confirmation) {
-                    await session.abortTransaction();
-                    throw new Error('Confirmation required for entire record deletion');
+            // ── Both modes: take them out of every team, free their open tasks ─
+            const teamPull = await Team.updateMany(
+                { companyId, $or: [{ memberIds: userId }, { managerIds: userId }] },
+                { $pull: { memberIds: userId, managerIds: userId } },
+                { session }
+            );
+            await Team.updateMany({ companyId, leadId: userId }, { $set: { leadId: null } }, { session });
+            affected.teamsUpdated = teamPull.modifiedCount ?? 0;
+
+            const unassigned = await Task.updateMany(
+                { companyId, assignedToId: userId, completedDate: null, isArchived: { $ne: true } },
+                { $unset: { assignedToId: 1 } },
+                { session }
+            );
+            affected.openTasksUnassigned = unassigned.modifiedCount ?? 0;
+
+            // ── ENTIRE_RECORD: company-scoped data owned by the member ────────
+            // Projects only they worked on (and those projects' tasks) are soft
+            // deleted, so a company admin can still restore them.
+            if (deletionMode === 'ENTIRE_RECORD') {
+                const { exclusivelyOwned } = await identifyMemberProjects(companyId, userId);
+                const ownedIds = exclusivelyOwned.map((p) => p._id);
+                if (ownedIds.length > 0) {
+                    const now = new Date();
+                    const ownerReason = `Owner removed from company. ${reason}`.slice(0, 500);
+                    const tasks = await Task.updateMany(
+                        { companyId, projectId: { $in: ownedIds } },
+                        { $set: { deletedAt: now, deletedById: initiatedBy, deleteReason: ownerReason, isArchived: true, isActive: false } },
+                        { session }
+                    );
+                    const projects = await Project.updateMany(
+                        { _id: { $in: ownedIds }, companyId },
+                        { $set: { deletedAt: now, deletedById: initiatedBy, deleteReason: ownerReason, isActive: false } },
+                        { session }
+                    );
+                    softDeletedProjects = exclusivelyOwned.map((p: any) => ({ _id: p._id, name: p.name }));
+                    affected.projectsDeleted = projects.modifiedCount ?? 0;
+                    affected.tasksDeleted = tasks.modifiedCount ?? 0;
                 }
-                await this.deleteEntireRecord(session, member, appUser, deletionPlan);
+
+                // Detach from projects that are kept (other people work on them)
+                const companyProjectIds = await Project.find({ companyId }).distinct('_id').session(session);
+                await ProjectTeamMember.deleteMany({ userId, projectId: { $in: companyProjectIds } }, { session });
+                await ProjectInCharge.deleteMany({ userId, projectId: { $in: companyProjectIds } }, { session });
+
+                const att = await Attendance.deleteMany({ companyId, employeeId: userId }, { session });
+                const leaves = await LeaveRequest.deleteMany({ companyId, employeeId: userId }, { session });
+                affected.attendanceRecordsDeleted = att.deletedCount ?? 0;
+                affected.leaveRecordsDeleted = leaves.deletedCount ?? 0;
             }
 
-            // ─── 4. Commit transaction ──────────────────────────────────────────
+            // ── Global account handling ───────────────────────────────────────
+            if (otherMemberships.length > 0) {
+                // Still belongs elsewhere: never touch the global account,
+                // just move their default company off this one.
+                if (String(user.companyId) === String(companyId)) {
+                    await User.updateOne(
+                        { _id: userId },
+                        { $set: { companyId: otherMemberships[0].companyId } },
+                        { session }
+                    );
+                }
+            } else if (deletionMode === 'MEMBER_ONLY') {
+                // No other company: block login. Marked so a future invitation
+                // to any company can safely reactivate this exact account.
+                await User.updateOne(
+                    { _id: userId },
+                    {
+                        $set: {
+                            status: 'SUSPENDED',
+                            isActive: false,
+                            accountStatus: 'SUSPENDED',
+                            deletionReason: REMOVED_FROM_COMPANY,
+                            deletedBy: initiatedBy,
+                        },
+                    },
+                    { session }
+                );
+                affected.userAccountDeactivated = 1;
+            } else {
+                // Permanent: anonymise so the email is freed and no PII remains.
+                await User.updateOne(
+                    { _id: userId },
+                    {
+                        $set: {
+                            name: 'Deleted User',
+                            email: `deleted.${String(userId)}@deleted.invalid`,
+                            password: '',
+                            phoneNumber: null,
+                            avatar: null,
+                            status: 'DEACTIVATED',
+                            isActive: false,
+                            isDeleted: true,
+                            accountStatus: 'DELETED',
+                            deletedAt: new Date(),
+                            deletedBy: initiatedBy,
+                            deletionReason: PURGED_BY_COMPANY_ADMIN,
+                            companyId: null,
+                        },
+                    },
+                    { session }
+                );
+                affected.userAccountDeleted = 1;
+                purgeAssetsForUser = userId;
+            }
+
+            await SessionService.revokeAllUserSessions(String(userId), session);
+
             await session.commitTransaction();
 
-            // ─── 5. Emit socket events ──────────────────────────────────────────
-            const io = getSocketServer();
-            if (io) {
-                io.to(`company:${companyId}`).emit('company:member_deleted', {
-                    memberId: String(memberId),
-                    memberName: appUser.name,
-                    deletionMode,
-                    timestamp: Date.now(),
-                });
-                io.to(`user:${appUser._id}`).emit('user:member_deleted', {
-                    memberId: String(memberId),
-                    deletionMode,
-                    timestamp: Date.now(),
-                });
-            }
-
-            return {
-                success: true,
-                data: {
-                    memberId: String(memberId),
-                    deletionMode,
-                    memberName: appUser.name,
-                    memberEmail: appUser.email,
-                    companyName: company.name,
-                    affectedRecords: deletionPlan.affectedRecords,
-                    preservedRecords: deletionPlan.preservedRecords,
-                    status: 'COMPLETED',
-                },
-                message: 'Member deleted successfully',
+            result = {
+                memberId: String(memberId),
+                deletionMode,
+                memberName,
+                affectedRecords: affected,
+                status: 'COMPLETED',
             };
-        } catch (err: any) {
-            await session.abortTransaction();
+        } catch (err) {
+            if (session.inTransaction()) await session.abortTransaction();
             throw err;
         } finally {
             session.endSession();
         }
-    }
 
-    /**
-     * MEMBER_ONLY mode: Soft suspend member, preserve projects/tasks, cleanup member-specific records
-     */
-    private static async deleteMemberOnly(
-        session: ClientSession,
-        member: any,
-        user: any,
-        plan: any
-    ): Promise<void> {
-        const companyId = member.companyId;
+        // ── Side effects after a successful commit ───────────────────────────
+        await clearUserCaches(companyId, userId!);
 
-        // Step 1: Soft-suspend the CompanyMember record
-        member.status = 'SUSPENDED';
-        await member.save({ session });
+        // Deleted Items log (Settings) + admin notification with the reason.
+        const actor = { userId: String(initiatedBy), role: initiatorRole };
+        await DeletionLogService.record({
+            companyId: String(companyId),
+            entityType: 'MEMBER',
+            entityId: String(userId!),
+            entityName: memberName || 'Member',
+            actor,
+            reason,
+        });
+        for (const p of softDeletedProjects) {
+            await DeletionLogService.record({
+                companyId: String(companyId),
+                entityType: 'PROJECT',
+                entityId: String(p._id),
+                entityName: p.name,
+                projectId: String(p._id),
+                projectName: p.name,
+                actor,
+                reason: `Owner ${memberName || ''} removed from company. ${reason}`.slice(0, 500),
+            });
+        }
 
-        // Step 2: Soft-suspend the associated User account
-        await User.updateOne(
-            { _id: user._id },
-            {
-                $set: {
-                    status: 'SUSPENDED',
-                    isActive: false,
-                    accountStatus: 'SUSPENDED',
-                    deletedAt: new Date(),
-                },
-            },
-            { session }
-        );
-
-        // Step 3: Revoke all user sessions
-        await SessionService.revokeAllUserSessions(user._id.toString(), session);
-
-        // Step 4: Clear Redis cache for the user
-        try {
-            const redis = getRedisClient();
-            if (redis) {
-                await redis.del(
-                    `session:${user._id}`,
-                    `user:${user._id}`,
-                    `worksphere:cache:member:${String(companyId)}:${String(user._id)}`,
-                    `worksphere:cache:module_access:${String(companyId)}:${String(user._id)}`
-                );
-            }
-        } catch {}
-
-        // Step 5: Emit status update socket events
         const io = getSocketServer();
         if (io) {
-            io.to(`user:${user._id}`).emit('member:status_updated', {
-                companyId: String(companyId),
-                memberId: String(member._id),
-                userId: String(user._id),
-                status: 'SUSPENDED',
-                timestamp: Date.now(),
-            });
-            io.to(`company:${String(companyId)}`).emit('company:member_status_updated', {
-                companyId: String(companyId),
-                memberId: String(member._id),
-                userId: String(user._id),
-                status: 'SUSPENDED',
-                timestamp: Date.now(),
-            });
+            const payload = { memberId: String(memberId), userId: String(userId!), deletionMode, timestamp: Date.now() };
+            io.to(`company:${companyId}`).emit('company:member_deleted', { ...payload, memberName });
+            io.to(`user:${userId!}`).emit('user:member_deleted', payload);
         }
 
-        // Step 6: Delete member-specific notification records
-        await mongoose.connection.collections['notifications']?.deleteMany(
-            { userId: user._id, relatedType: 'member', _id: member._id },
-            { session }
-        ).catch(() => {});
-
-        // Step 7: Delete member-specific attendance records (retain company-wide attendance policy)
-        await mongoose.connection.collections['attendances']?.deleteMany(
-            { userId: user._id },
-            { session }
-        ).catch(() => {});
-
-        // Step 8: Delete member-specific leave records
-        // Assuming leave records are stored in a Leave model or similar
-        // For now, we'll mark them as cancelled or remove user-specific ones
-        try {
-            const Leave = mongoose.model('Leave'); // if exists, otherwise skip
-            await Leave.deleteMany({ userId: user._id }, { session }).catch(() => {});
-        } catch {}
-
-        // Step 9: Remove member from organization membership relationships
-        // Already done by setting status to SUSPENDED and updating user
-
-        // Step 10: Preserve projects and tasks created by this member
-        // No deletion of creator references - historical data preserved
-
-        plan.affectedRecords = {
-            companyMember: 1,
-            userAccount: 1,
-            notificationsDeleted: 0, // will be counted after
-            attendanceRecords: 0,
-        };
-
-        plan.preservedRecords = {
-            projects: 'all', // all projects preserved
-            tasks: 'all',    // all tasks preserved
-        };
-    }
-
-    /**
-     * ENTIRE_RECORD mode: Hard delete with dependency-aware project/task cleanup
-     */
-    private static async deleteEntireRecord(
-        session: ClientSession,
-        member: any,
-        user: any,
-        plan: any
-    ): Promise<void> {
-        const companyId = member.companyId;
-        const memberId = member._id;
-
-        // === STEP 1: Identify projects created by the member ===
-        const { exclusivelyOwned, sharedOwned, withOtherInCharges, withTeamMembers } = 
-            await identifyMemberProjects(companyId, memberId);
-
-        // === STEP 2: Identify tasks created by the member ===
-        const memberTasks = await identifyMemberTasks(companyId, memberId);
-
-        // === STEP 3: Count and process exclusively-owned projects ===
-        const exclusivelyOwnedProjectIds = exclusivelyOwned.map(p => p._id);
-
-        // === STEP 4: Process dependencies for shared projects ===
-        // For shared projects (has other in-charges or team members), 
-        // we preserve them but may need to clean up member-specific references
-
-        // === STEP 5: Delete exclusively-owned projects (and their tasks) ===
-        // For each exclusively-owned project, delete it and its associated tasks
-        if (exclusivelyOwnedProjectIds.length > 0) {
-            // Delete tasks belonging to exclusively-owned projects first
-            await Task.deleteMany(
-                { projectId: { $in: exclusivelyOwnedProjectIds }, companyId },
-                { session }
-            );
-
-            // Then delete the projects themselves
-            await Project.deleteMany(
-                { _id: { $in: exclusivelyOwnedProjectIds }, companyId, deletedAt: null },
-                { session }
-            );
-        }
-
-        // === STEP 6: Handle shared projects - preserve but clean member references ===
-        // For projects in sharedOwned/withOtherInCharges/withTeamMembers:
-        // - Remove creator reference if the member was the creator
-        // - Preserve the project itself
-        // - Delete tasks exclusively owned by the member within these projects
-
-        // === STEP 7: Delete tasks created by the member ===
-        // Delete tasks where createdBy == memberId, with dependency logic
-        for (const task of memberTasks) {
-            const taskProjectId = task.projectId;
-
-            // Check if the project is being preserved
-            const projectIsPreserved = !exclusivelyOwnedProjectIds.includes(new Types.ObjectId(task.projectId));
-
-            if (projectIsPreserved) {
-                // Project is preserved - check if this task should be deleted
-                // A task created by the member but in a project owned by another member → keep the task
-                // But remove/transfer the creator reference
-                await Task.updateOne(
-                    { _id: task._id },
-                    { $unset: { createdBy: '' } },  // clear creator reference
-                    { session }
+        if (purgeAssetsForUser) {
+            try {
+                const assets = await findUserCloudinaryAssets(purgeAssetsForUser);
+                await Promise.allSettled(
+                    assets.map((a) => cloudinary.uploader.destroy(a.public_id, { resource_type: a.resource_type }))
                 );
-                // Optionally: mark task as orphaned or reassign
-                await Task.updateOne(
-                    { _id: task._id },
-                    { $set: { notes: (task.notes || '') + '\n[Creator member deleted - creator reference removed]' } },
-                    { session }
-                );
-            } else {
-                // Project is being deleted (already handled in step 5)
-                // Task will be deleted along with the project
+            } catch {
+                /* asset cleanup is best-effort */
             }
         }
 
-        // Re-fetch tasks count after processing
-        const remainingTasks = await Task.countDocuments({
-            companyId,
-            createdBy: member._id,
-        }).session(session);
-
-        // === STEP 8: Delete user account ===
-        await User.updateOne(
-            { _id: user._id },
-            {
-                $set: {
-                    status: 'DELETED',
-                    isActive: false,
-                    accountStatus: 'DELETED',
-                    deletedAt: new Date(),
-                },
-            },
-            { session }
-        );
-
-        // === STEP 9: Revoke all user sessions ===
-        await SessionService.revokeAllUserSessions(user._id.toString(), session);
-
-        // === STEP 10: Clear Redis cache ===
-        try {
-            const redis = getRedisClient();
-            if (redis) {
-                await redis.del(
-                    `session:${user._id}`,
-                    `user:${user._id}`,
-                    `worksphere:cache:member:${String(companyId)}:${String(user._id)}`,
-                    `worksphere:cache:module_access:${String(companyId)}:${String(user._id)}`
-                );
-            }
-        } catch {}
-
-        // === STEP 11: Remove CompanyMember record ===
-        await CompanyMember.deleteOne({ _id: member._id }, { session });
-
-        // === STEP 12: Emit deletion socket events ===
-        const io = getSocketServer();
-        if (io) {
-            io.to(`company:${String(companyId)}`).emit('company:member_deleted', {
-                memberId: String(memberId),
-                memberName: user.name,
-                deletionMode: 'ENTIRE_RECORD',
-                timestamp: Date.now(),
-            });
-            io.to(`user:${user._id}`).emit('user:member_deleted', {
-                memberId: String(memberId),
-                deletionMode: 'ENTIRE_RECORD',
-                timestamp: Date.now(),
-            });
-        }
-
-        // === STEP 13: Clean up Cloudinary assets for the user ===
-        try {
-            const assets = await findUserCloudinaryAssets(user._id);
-            if (assets.length > 0) {
-                await deleteCloudinaryAssets(assets);
-            }
-        } catch {}
-
-        // === STEP 13: Delete member-specific notification records ===
-        await mongoose.connection.collections['notifications']?.deleteMany(
-            { userId: user._id, relatedType: 'member' },
-            { session }
-        ).catch(() => {});
-
-        // === STEP 14: Delete member-specific attendance records ===
-        await mongoose.connection.collections['attendances']?.deleteMany(
-            { userId: user._id },
-            { session }
-        ).catch(() => {});
-
-        // === STEP 15: Delete member leave records ===
-        try {
-            const Leave = mongoose.model('Leave');
-            await Leave.deleteMany({ userId: user._id }, { session }).catch(() => {});
-        } catch {}
-
-        // === STEP 16: Update plan with actual counts ===
-        plan.affectedRecords = {
-            companyMember: 1,
-            userAccount: 1,
-            projectsDeleted: exclusivelyOwnedProjectIds.length,
-            tasksDeleted: remainingTasks + (memberTasks.length - remainingTasks), // rough count
-            notificationsDeleted: 0, // will be refined
-            attendanceRecords: 0,
-        };
-
-        plan.preservedRecords = {
-            projects: sharedOwned.length + withOtherInCharges.length + withTeamMembers.length,
-            tasks: 'preserved in shared projects',
+        return {
+            success: true,
+            message:
+                deletionMode === 'ENTIRE_RECORD'
+                    ? 'Member deleted. Projects only they worked on were moved to Settings → Deleted Items.'
+                    : 'Member removed from company',
+            data: result,
         };
     }
 }
+
+export { REMOVED_FROM_COMPANY };

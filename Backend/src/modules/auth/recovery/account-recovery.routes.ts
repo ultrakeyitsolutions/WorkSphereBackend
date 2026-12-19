@@ -2,9 +2,12 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { AccountRecoveryController } from './account-recovery.controller';
 import { requireSuperAdmin } from '../../super-admin/shared/super-admin-guard';
+import { RedisRateLimitStore } from '../../../middleware/redis-rate-limit.store';
 
 // ── Rate Limiters for Public Recovery Endpoints ──────────────────────────────
 const publicRecoveryLimiter = rateLimit({
+    store: new RedisRateLimitStore('recovery-public'),
+    passOnStoreError: true,
     windowMs: 15 * 60 * 1000, // 15 minutes
     limit: 10, // 10 attempts per IP
     standardHeaders: 'draft-8',
@@ -16,6 +19,8 @@ const publicRecoveryLimiter = rateLimit({
 });
 
 const completeRecoveryLimiter = rateLimit({
+    store: new RedisRateLimitStore('recovery-complete'),
+    passOnStoreError: true,
     windowMs: 15 * 60 * 1000, // 15 minutes
     limit: 15,
     standardHeaders: 'draft-8',

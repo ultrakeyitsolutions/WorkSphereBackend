@@ -20,11 +20,10 @@ export class ImpersonationController {
                 return sendError(res, 'Target user ID is required', 400);
             }
 
-            const result = await ImpersonationService.startImpersonation(
-                requester,
-                targetUserId,
-                req
-            );
+            const result = await ImpersonationService.startImpersonation(requester, targetUserId, req, {
+                reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+                readOnly: req.body?.readOnly === true,
+            });
 
             return sendSuccess(res, 'Impersonation started successfully', result, 200);
         } catch (error: any) {
@@ -74,6 +73,17 @@ export class ImpersonationController {
         } catch (error: any) {
             const statusCode = error instanceof AppError ? error.statusCode : 500;
             return sendError(res, error.message || 'Failed to retrieve impersonation status', statusCode);
+        }
+    }
+
+    /** GET /api/superadmin/impersonation/history?page=&limit= (Super Admin only) */
+    static async history(req: AuthenticatedRequest, res: Response) {
+        try {
+            const result = await ImpersonationService.listHistory(Number(req.query.page) || 1, Number(req.query.limit) || 20);
+            return sendSuccess(res, 'Impersonation history retrieved', result, 200);
+        } catch (error: any) {
+            const statusCode = error instanceof AppError ? error.statusCode : 500;
+            return sendError(res, error.message || 'Failed to retrieve impersonation history', statusCode);
         }
     }
 }

@@ -1,3 +1,7 @@
+import { buildTenantBaseUrl, isReservedSubdomain, normalizeWorkspaceSlug,
+    validateSubdomain,
+    suggestSubdomain, tenantSubdomainsEnabled } from '../../../utils/tenant-url.util';
+import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.service';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Company } from './company.model';
@@ -27,7 +31,14 @@ import { SubscriptionStatus } from '../subscriptions/subscription.types';
 import { SubscriptionService } from '../subscriptions/subscription.service';
 import { CompanySettings } from '../../companyadmin/settings/company-settings.model';
 import { EntitlementService } from '../../../services/entitlement.service';
-import { getMailTransporter, mailDefaults } from '../../../config/mail';
+import { TenantResolverService } from '../../../services/tenant-resolver.service';
+import { assertWithinStorageLimit } from '../../files/upload-limits';
+
+/** Adds the computed portal address to a company payload (no stored copy to drift). */
+function withPortal(company: any) {
+    const obj = typeof company?.toObject === 'function' ? company.toObject({ getters: true }) : company;
+    return { ...obj, subdomain: obj.slug, portalUrl: buildTenantBaseUrl(obj.slug) };
+}
 
 export const ALLOWED_LOGO_MIME_TYPES = new Set([
     'image/png',
@@ -108,10 +119,32 @@ export class CompanyService {
             }
 
             // ── Guard: duplicate company slug check ────────────────────────────
-            const slug = (dto.slug?.trim() || toSlug(dto.companyName)).toLowerCase();
+            // The slug becomes the company's subdomain ({slug}.uworksphere.com), so it
+            // must be a valid DNS label and must not collide with platform hosts.
+            // An explicit subdomain is validated strictly (never silently rewritten);
+            // without one, a valid suggestion is derived from the company name.
+            const explicitSubdomain = (dto as any).subdomain ?? dto.slug;
+            let slug: string;
+            if (explicitSubdomain !== undefined && explicitSubdomain !== null && String(explicitSubdomain).trim() !== '') {
+                slug = String(explicitSubdomain).trim();
+                const invalid = validateSubdomain(slug);
+                if (invalid) {
+                    const err: any = new Error(`Invalid subdomain: ${invalid}`);
+                    err.statusCode = 400;
+                    throw err;
+                }
+            } else {
+                slug = suggestSubdomain(dto.companyName);
+                if (validateSubdomain(slug)) {
+                    throw new Error('Company name must contain at least three letters or numbers');
+                }
+            }
+            if (isReservedSubdomain(slug)) {
+                throw new Error(`"${slug}" is reserved and cannot be used as a subdomain`);
+            }
             const existingCompany = await Company.findOne({ slug });
             if (existingCompany) {
-                throw new Error(`A company with the name "${dto.companyName}" already exists`);
+                throw new Error(`The subdomain "${slug}" already exists — choose another one`);
             }
 
             // ── Guard: custom domain uniqueness check ──────────────────────────
@@ -229,10 +262,13 @@ export class CompanyService {
                                 bannerImageUrl: dto.whiteLabel?.loginPage?.bannerImageUrl || null,
                                 backgroundImageUrl: dto.whiteLabel?.loginPage?.backgroundImageUrl || null,
                                 hideWorkSphereBranding: Boolean(dto.whiteLabel?.loginPage?.hideWorkSphereBranding),
-                                customCss: dto.whiteLabel?.loginPage?.customCss || null,
                             },
-                            customDomain: customDomain || null,
-                            domainVerificationStatus: customDomain ? 'VERIFIED' : 'NONE',
+                            // ─── Subdomain-based white-labeling ───────────────────────
+                            // The company's workspace is accessed via {slug}.uworksphere.com.
+                            // This is a platform-managed subdomain — auto-provisioned on creation,
+                            // no DNS verification needed. customDomain stays null.
+                            customDomain: null,
+                            domainVerificationStatus: 'NONE',
                             updatedBy: actorUserId ? (new mongoose.Types.ObjectId(actorUserId) as any) : null,
                         },
                     ],
@@ -363,10 +399,13 @@ export class CompanyService {
 
                 // ── Send Welcome Email to Company Admin ────────────────────────
                 try {
-                    const transporter = getMailTransporter();
-                    const appUrl = process.env.APP_URL || 'https://worksphere.io';
-                    await transporter.sendMail({
-                        from: mailDefaults.from,
+                    const workspaceUrl = buildTenantBaseUrl(slug);
+                    const loginUrl = tenantSubdomainsEnabled()
+                        ? `${workspaceUrl}/auth/login`
+                        : `${workspaceUrl}/auth/login?workspace=${encodeURIComponent(slug)}`;
+                    await deliverMail({
+                        companyId: String(company._id),
+                        category: 'company-welcome',
                         to: admin.email,
                         subject: `Welcome to WorkSphere — Your Workspace "${company.name}" is Ready`,
                         html: `
@@ -379,7 +418,7 @@ export class CompanyService {
                                     <li>Workspace Slug: <code>${slug}</code></li>
                                     <li>Admin Email: <code>${admin.email}</code></li>
                                 </ul>
-                                <p>You can sign in to your workspace portal here: <a href="${appUrl}/login?workspace=${slug}">${appUrl}/login?workspace=${slug}</a></p>
+                                <p>You can sign in to your workspace portal here: <a href="${loginUrl}">${loginUrl}</a></p>
                             </div>
                         `,
                     }).catch(() => {});
@@ -391,6 +430,9 @@ export class CompanyService {
                         tenantId: company.tenantId,
                         name: company.name,
                         slug: company.slug,
+                        workspaceUrl: buildTenantBaseUrl(company.slug),
+                        portalUrl: buildTenantBaseUrl(company.slug),
+                        subdomain: company.slug,
                         domain: company.domain,
                         industry: company.industry,
                         size: company.size,
@@ -453,14 +495,94 @@ export class CompanyService {
      * Fetch a single company by its ObjectId. Excludes DELETED companies.
      */
     static async findById(id: string) {
-        return Company.findOne({ _id: id, status: { $ne: 'DELETED' } }).populate('adminId', 'name email status isActive');
+        const company = await Company.findOne({ _id: id, status: { $ne: 'DELETED' } }).populate('adminId', 'name email status isActive');
+        return company ? withPortal(company) : company;
     }
 
     /**
      * Fetch all companies. Excludes DELETED companies.
      */
     static async findAll() {
-        return Company.find({ status: { $ne: 'DELETED' } }).sort({ createdAt: -1 }).populate('adminId', 'name email status isActive');
+        const companies = await Company.find({ status: { $ne: 'DELETED' } }).sort({ createdAt: -1 }).populate('adminId', 'name email status isActive');
+        return companies.map(withPortal);
+    }
+
+    /**
+     * Is `subdomain` valid and free? (`excludeCompanyId` = the company being edited.)
+     * Always returns a valid suggestion so the UI can offer an alternative.
+     */
+    static async checkSubdomainAvailability(subdomain: string, excludeCompanyId?: string, companyName?: string) {
+        const value = String(subdomain || '').trim();
+        const invalid = validateSubdomain(value);
+
+        // Suggest a free alternative based on the requested value or company name.
+        const base = suggestSubdomain(value || companyName || 'company') || 'company';
+        let suggestion = base;
+        for (let i = 2; i < 50; i++) {
+            const taken = await Company.exists({ slug: suggestion, ...(excludeCompanyId && mongoose.Types.ObjectId.isValid(excludeCompanyId) ? { _id: { $ne: excludeCompanyId } } : {}) });
+            if (!taken && !validateSubdomain(suggestion)) break;
+            suggestion = `${base.slice(0, 60 - String(i).length)}-${i}`;
+        }
+
+        if (invalid) {
+            return { subdomain: value, available: false, reason: invalid, suggestion, portalUrl: null };
+        }
+        // DELETED companies keep their slug (unique index), so they still block reuse.
+        const existing = await Company.findOne({ slug: value }).select('_id status').lean();
+        const available = !existing || (!!excludeCompanyId && String(existing._id) === String(excludeCompanyId));
+        return {
+            subdomain: value,
+            available,
+            reason: available ? null : 'This subdomain is already taken',
+            suggestion: available ? value : suggestion,
+            portalUrl: available ? buildTenantBaseUrl(value) : null,
+        };
+    }
+
+    /**
+     * Assign/change a company's subdomain (existing companies included).
+     * Only the slug changes: company id, tenantId, users and all records stay intact.
+     * Sessions keep working (tokens are bound to the company id, not the slug).
+     */
+    static async changeSubdomain(companyId: string, subdomain: string, actorUserId: string) {
+        const value = String(subdomain || '').trim();
+        const invalid = validateSubdomain(value);
+        if (invalid) {
+            const err: any = new Error(`Invalid subdomain: ${invalid}`);
+            err.statusCode = 400;
+            throw err;
+        }
+        const company = await Company.findOne({ _id: companyId, status: { $ne: 'DELETED' } });
+        if (!company) throw new Error('Company not found');
+        const previous = company.slug;
+        if (previous === value) return withPortal(company);
+
+        company.slug = value;
+        try {
+            await company.save(); // unique index guards concurrent claims
+        } catch (e: any) {
+            if (e?.code === 11000) {
+                const err: any = new Error(`The subdomain "${value}" is already taken`);
+                err.statusCode = 409;
+                throw err;
+            }
+            throw e;
+        }
+
+        TenantResolverService.invalidate(previous, value);
+        await WhiteLabelService.invalidateCache(company.tenantId, previous).catch(() => {});
+        await WhiteLabelService.invalidateCache(company.tenantId, value).catch(() => {});
+
+        await AuditLogService.log({
+            action: AuditAction.COMPANY_SUBDOMAIN_CHANGED,
+            actorId: actorUserId || null,
+            companyId: String(company._id),
+            companyName: company.name,
+            success: true,
+            description: `Subdomain changed from "${previous}" to "${value}"`,
+            metadata: { previous, next: value },
+        });
+        return withPortal(company);
     }
 
     /**
@@ -526,12 +648,8 @@ export class CompanyService {
             throw err;
         }
 
-        if (file.size > MAX_LOGO_SIZE_BYTES) {
-            const currentMB = (file.size / (1024 * 1024)).toFixed(2);
-            const err: any = new Error(`File size (${currentMB}MB) exceeds the maximum allowed logo size of 5MB.`);
-            err.statusCode = 400;
-            throw err;
-        }
+        // Size limit: Super Admin → Storage → Limits (image).
+        await assertWithinStorageLimit(file.size, 'image');
 
         const activeConfig = await StorageConfigurationService.getActiveConfiguration();
         const basePath = (activeConfig?.configuration?.basePath || 'worksphere').replace(/^\/+|\/+$/g, '');
@@ -612,6 +730,7 @@ export class CompanyService {
         company.suspensionReason = reason;
 
         await company.save();
+        TenantResolverService.invalidate(company.slug);
 
         // Suspend Company Admin user(s)
         if (company.adminId) {
@@ -724,6 +843,7 @@ export class CompanyService {
         company.suspensionReason = undefined;
 
         await company.save();
+        TenantResolverService.invalidate(company.slug);
 
         // Restore Company Admin backend account status and login access
         if (company.adminId) {
@@ -804,6 +924,7 @@ export class CompanyService {
         company.deletedBy = actorUserId as any;
 
         await company.save();
+        TenantResolverService.invalidate(company.slug);
 
         await AuditLogService.log({
             action: AuditAction.COMPANY_DELETED,

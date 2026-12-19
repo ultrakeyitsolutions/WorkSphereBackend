@@ -1,7 +1,13 @@
+import { applyLeaveSchema } from '../companyadmin/leave/leave-admin.validator';
+import { validateRequest } from '../../middleware/validateRequest';
 import { Router } from 'express';
 import { AttendanceController } from './attendance.controller';
 import { authenticate } from '../../middleware/auth.middleware';
 import { requireCompanyFeature } from '../../middleware/feature-toggle.middleware';
+import { authorizeRoles } from '../../middleware/authorization.middleware';
+
+// Same guard as company-attendance.routes.ts: company-wide data and decisions are admin-only.
+const adminOnly = authorizeRoles('COMPANY_ADMIN', 'Admin', 'SUPER_ADMIN');
 
 const router = Router();
 
@@ -20,9 +26,9 @@ router.get('/today', AttendanceController.getMemberTodayAttendance);
 router.get('/history', AttendanceController.getMemberAttendanceHistory);
 
 // ─── Phase 5: Company Admin Analytics Endpoints ──────────────────────────────
-router.get('/records', AttendanceController.getCompanyAttendanceRecords);
-router.get('/late-arrivals', AttendanceController.getCompanyLateArrivals);
-router.get('/company-summary', AttendanceController.getCompanyAttendanceSummary);
+router.get('/records', adminOnly, AttendanceController.getCompanyAttendanceRecords);
+router.get('/late-arrivals', adminOnly, AttendanceController.getCompanyLateArrivals);
+router.get('/company-summary', adminOnly, AttendanceController.getCompanyAttendanceSummary);
 
 // ─── Employee Calendar & Summary ─────────────────────────────────────────────
 router.get('/calendar', AttendanceController.getCalendar);
@@ -41,33 +47,33 @@ router.post('/adjustments', requireCompanyFeature('enableAttendanceAdjustments')
 router.get('/adjustments', AttendanceController.getAdjustments);
 
 // ─── Leaves Endpoints ────────────────────────────────────────────────────────
-router.post('/leaves', AttendanceController.applyLeave);
+router.post('/leaves', validateRequest(applyLeaveSchema), AttendanceController.applyLeave);
 router.get('/leaves', AttendanceController.getLeaves);
 router.get('/leaves/preview', AttendanceController.previewLeave);
 router.patch('/leaves/:id/cancel', AttendanceController.cancelLeave);
 
 // ─── Admin Attendance Endpoints ──────────────────────────────────────────────
-router.get('/admin', AttendanceController.getAdminAttendanceList);
-router.get('/admin/employees/:employeeId/calendar', AttendanceController.getAdminEmployeeCalendar);
-router.post('/admin/finalize', AttendanceController.finalizeDailyAttendance);
-router.patch('/admin/adjustments/:id/approve', AttendanceController.approveAdjustment);
-router.patch('/admin/adjustments/:id/reject', AttendanceController.rejectAdjustment);
-router.patch('/admin/leaves/:id/approve', AttendanceController.approveLeave);
-router.patch('/admin/leaves/:id/approve-breakdown', AttendanceController.approveLeaveWithBreakdown);
-router.patch('/admin/leaves/:id/reject', AttendanceController.rejectLeave);
-router.post('/admin/leaves/:id/request-revision', AttendanceController.requestRevision);
+router.get('/admin', adminOnly, AttendanceController.getAdminAttendanceList);
+router.get('/admin/employees/:employeeId/calendar', adminOnly, AttendanceController.getAdminEmployeeCalendar);
+router.post('/admin/finalize', adminOnly, AttendanceController.finalizeDailyAttendance);
+router.patch('/admin/adjustments/:id/approve', adminOnly, AttendanceController.approveAdjustment);
+router.patch('/admin/adjustments/:id/reject', adminOnly, AttendanceController.rejectAdjustment);
+router.patch('/admin/leaves/:id/approve', adminOnly, AttendanceController.approveLeave);
+router.patch('/admin/leaves/:id/approve-breakdown', adminOnly, AttendanceController.approveLeaveWithBreakdown);
+router.patch('/admin/leaves/:id/reject', adminOnly, AttendanceController.rejectLeave);
+router.post('/admin/leaves/:id/request-revision', adminOnly, AttendanceController.requestRevision);
 
 // ─── Holidays Endpoints ──────────────────────────────────────────────────────
-router.post('/holidays', AttendanceController.createHoliday);
+router.post('/holidays', adminOnly, AttendanceController.createHoliday);
 router.get('/holidays', AttendanceController.getHolidays);
-router.put('/holidays/:id', AttendanceController.updateHoliday);
-router.delete('/holidays/:id', AttendanceController.deleteHoliday);
+router.put('/holidays/:id', adminOnly, AttendanceController.updateHoliday);
+router.delete('/holidays/:id', adminOnly, AttendanceController.deleteHoliday);
 
 // ─── Reports Endpoints ───────────────────────────────────────────────────────
-router.get('/reports/daily', AttendanceController.getDailyReport);
-router.get('/reports/weekly', AttendanceController.getWeeklyReport);
-router.get('/reports/monthly', AttendanceController.getMonthlyReport);
-router.get('/reports/employee/:employeeId', AttendanceController.getEmployeeReport);
+router.get('/reports/daily', adminOnly, AttendanceController.getDailyReport);
+router.get('/reports/weekly', adminOnly, AttendanceController.getWeeklyReport);
+router.get('/reports/monthly', adminOnly, AttendanceController.getMonthlyReport);
+router.get('/reports/employee/:employeeId', adminOnly, AttendanceController.getEmployeeReport);
 
 // ─── Single Attendance Record Lookup (Role-Aware) ────────────────────────────
 router.get('/:attendanceId', (req, res, next) => {

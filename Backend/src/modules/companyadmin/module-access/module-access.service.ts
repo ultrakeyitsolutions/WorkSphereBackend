@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../../utils/regex';
 import { Types } from 'mongoose';
 import { CompanyModuleAccess } from './module-access.model';
 import {
@@ -26,7 +27,7 @@ import { FeatureAccessService } from '../settings/feature-access.service';
 import { EntitlementService } from '../../../services/entitlement.service';
 import { FeatureRevocationService } from '../settings/feature-revocation.service';
 import { AppError } from '../../../utils/AppError';
-import { getRedisClient } from '../../../config/redis';
+import { getRedisClient, deleteKeysByPattern, createSubscriberConnection } from '../../../config/redis';
 import { getSocketServer } from '../../../sockets/socket-server';
 
 export interface GetEmployeesModuleAccessQuery {
@@ -59,6 +60,17 @@ export function resolveOverrideState(raw: any): OverrideState {
     return 'INHERIT';
 }
 
+/**
+ * Access for a member with no override of their own (INHERIT): the company
+ * default from Module Access → Company Defaults. Manager Workspace is the
+ * exception: it is only ever granted per member.
+ */
+function inheritedAccess(moduleKey: string, globalSettings: any): boolean {
+    if (moduleKey === 'manager') return false;
+    const settings = globalSettings instanceof Map ? Object.fromEntries(globalSettings) : globalSettings;
+    return Boolean(settings?.[moduleKey]);
+}
+
 export class ModuleAccessService {
     private static isSubscriberInit = false;
     private static readonly REDIS_CHANNEL = 'worksphere:module_access_updated';
@@ -71,7 +83,7 @@ export class ModuleAccessService {
         try {
             const redis = getRedisClient();
             if (!redis) return;
-            const sub = redis.duplicate();
+            const sub = createSubscriberConnection('ModuleAccess');
             sub.subscribe(this.REDIS_CHANNEL, (err) => {
                 if (!err) {
                     this.isSubscriberInit = true;
@@ -158,11 +170,7 @@ export class ModuleAccessService {
                     ];
                     await redis.del(...keys).catch(() => {});
                 } else {
-                    const pattern = `worksphere:cache:module_access:${companyId}:*`;
-                    const keys = await redis.keys(pattern).catch(() => []);
-                    if (keys.length > 0) {
-                        await redis.del(...keys).catch(() => {});
-                    }
+                    await deleteKeysByPattern(redis, `worksphere:cache:module_access:${companyId}:*`);
                 }
                 await redis.publish(
                     this.REDIS_CHANNEL,
@@ -208,6 +216,34 @@ export class ModuleAccessService {
             // Socket error fallback
         }
     }
+    /**
+     * Plan entitlement per module, looked up in parallel (one lookup is several
+     * database queries, so doing them one after another made every Module Access
+     * read take seconds). A failed lookup denies; `missingMeansAllowed` decides
+     * what an absent entitlement record means.
+     */
+    private static async resolvePlanEntitlements(
+        companyId: string,
+        missingMeansAllowed: boolean
+    ): Promise<Record<string, boolean>> {
+        const result: Record<string, boolean> = {};
+        await Promise.all(
+            SUPPORTED_MODULES.map(async (mod) => {
+                if (!mod.entitlement) {
+                    result[mod.key] = true;
+                    return;
+                }
+                try {
+                    const details = await EntitlementService.getEntitlementDetails(companyId, mod.entitlement);
+                    result[mod.key] = details ? Boolean(details.enabled) : missingMeansAllowed;
+                } catch {
+                    result[mod.key] = false;
+                }
+            })
+        );
+        return result;
+    }
+
     /**
      * Ensure every supported module has an explicit entry in globalSettings.
      * Missing keys are backfilled from the module definition's defaultEnabled
@@ -318,9 +354,9 @@ export class ModuleAccessService {
                     if (state === 'DENY' || state === 'DISABLED') disabledOverrideCount++;
                 });
 
-                // INHERIT never grants access: visibility requires an explicit
-                // per-member ALLOW, so a standard inheriting employee is denied.
-                const effectiveForInheriting = false;
+                // A member with no override follows the company default.
+                const effectiveForInheriting =
+                    isGloballyEnabled && isPermittedByPlan && isPermittedByCompany && mod.key !== 'manager';
 
                 return {
                     ...mod,
@@ -428,26 +464,12 @@ export class ModuleAccessService {
         const cObjectId = new Types.ObjectId(companyId);
 
         // Fetch company module access and company feature flags
-        const moduleAccessDoc = await this.getOrCreateCompanyModuleAccess(companyId);
-        const companyFeatures = await FeatureAccessService.getCompanyFeatureFlags(companyId);
-
-        // Precompute plan entitlements
-        const planEntitlements: Record<string, boolean> = {};
-        for (const mod of SUPPORTED_MODULES) {
-            if (mod.entitlement) {
-                try {
-                    const entDetails = await EntitlementService.getEntitlementDetails(
-                        companyId,
-                        mod.entitlement
-                    );
-                    planEntitlements[mod.key] = entDetails ? entDetails.enabled : false;
-                } catch {
-                    planEntitlements[mod.key] = false;
-                }
-            } else {
-                planEntitlements[mod.key] = true;
-            }
-        }
+        // Load the record, feature flags and plan entitlements together (each is a remote round trip).
+        const [moduleAccessDoc, companyFeatures, planEntitlements] = await Promise.all([
+            this.getOrCreateCompanyModuleAccess(companyId),
+            FeatureAccessService.getCompanyFeatureFlags(companyId),
+            this.resolvePlanEntitlements(companyId, false),
+        ]);
 
         // Build match filter for CompanyMember
         const memberMatch: any = {
@@ -496,7 +518,7 @@ export class ModuleAccessService {
         ];
 
         if (search) {
-            const searchRegex = new RegExp(search, 'i');
+            const searchRegex = buildSearchRegex(search);
             aggregationPipeline.push({
                 $match: {
                     $or: [
@@ -569,7 +591,7 @@ export class ModuleAccessService {
                 // 2. Company feature flag restriction (hard deny)
                 // 3. Individual override DENY -> false
                 // 4. Individual override ALLOW / ENABLED -> true
-                // 5. INHERIT / No override -> false (explicit grant required)
+                // 5. INHERIT / No override -> company default
                 if (!isPlanPermitted) {
                     effectiveAccess[mod.key] = false;
                 } else if (!isCompanyPermitted) {
@@ -579,7 +601,7 @@ export class ModuleAccessService {
                 } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                     effectiveAccess[mod.key] = true;
                 } else {
-                    effectiveAccess[mod.key] = false;
+                    effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
                 }
             });
 
@@ -646,8 +668,11 @@ export class ModuleAccessService {
 
         const user = member.userId as any;
         const canonicalUserId = String(user?._id || member.userId);
-        const moduleAccessDoc = await this.getOrCreateCompanyModuleAccess(companyId);
-        const companyFeatures = await FeatureAccessService.getCompanyFeatureFlags(companyId);
+        const [moduleAccessDoc, companyFeatures, planEntitlements] = await Promise.all([
+            this.getOrCreateCompanyModuleAccess(companyId),
+            FeatureAccessService.getCompanyFeatureFlags(companyId),
+            this.resolvePlanEntitlements(companyId, true),
+        ]);
 
         const empOverrideDoc = moduleAccessDoc.employeeOverrides.find(
             (o) => String(o.employeeId) === canonicalUserId
@@ -675,20 +700,7 @@ export class ModuleAccessService {
             overrides[mod.key] = overrideState;
             if (overrideState !== 'INHERIT') customOverrideCount++;
 
-            let isPlanPermitted = true;
-            if (mod.entitlement) {
-                try {
-                    const entDetails = await EntitlementService.getEntitlementDetails(
-                        companyId,
-                        mod.entitlement
-                    );
-                    if (entDetails && !entDetails.enabled) {
-                        isPlanPermitted = false;
-                    }
-                } catch {
-                    isPlanPermitted = false;
-                }
-            }
+            const isPlanPermitted = planEntitlements[mod.key] ?? true;
 
             const isCompanyPermitted = mod.featureFlag
                 ? (companyFeatures[mod.featureFlag] ?? true)
@@ -708,7 +720,7 @@ export class ModuleAccessService {
             } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                 effectiveAccess[mod.key] = true;
             } else {
-                effectiveAccess[mod.key] = false;
+                effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
             }
         }
 
@@ -788,25 +800,12 @@ export class ModuleAccessService {
         }
 
         // 2. Fetch company module access, features & entitlements
-        const moduleAccessDoc = await this.getOrCreateCompanyModuleAccess(companyId);
-        const companyFeatures = await FeatureAccessService.getCompanyFeatureFlags(companyId);
-
-        const planEntitlements: Record<string, boolean> = {};
-        for (const mod of SUPPORTED_MODULES) {
-            if (mod.entitlement) {
-                try {
-                    const entDetails = await EntitlementService.getEntitlementDetails(
-                        companyId,
-                        mod.entitlement
-                    );
-                    planEntitlements[mod.key] = entDetails ? entDetails.enabled : false;
-                } catch {
-                    planEntitlements[mod.key] = false;
-                }
-            } else {
-                planEntitlements[mod.key] = true;
-            }
-        }
+        // Load the record, feature flags and plan entitlements together (each is a remote round trip).
+        const [moduleAccessDoc, companyFeatures, planEntitlements] = await Promise.all([
+            this.getOrCreateCompanyModuleAccess(companyId),
+            FeatureAccessService.getCompanyFeatureFlags(companyId),
+            this.resolvePlanEntitlements(companyId, false),
+        ]);
 
         // 3. Compute effective access for each selected member
         const members: EffectiveEmployeeModuleAccess[] = memberDocs.map((member) => {
@@ -857,7 +856,7 @@ export class ModuleAccessService {
                 } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                     effectiveAccess[mod.key] = true;
                 } else {
-                    effectiveAccess[mod.key] = false;
+                    effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
                 }
             });
 
@@ -1409,7 +1408,7 @@ export class ModuleAccessService {
             // 2. Company feature toggle (hard deny)
             // 3. Individual member override DENY -> revoke access
             // 4. Individual member override ALLOW -> grant access
-            // 5. No individual override (INHERIT) -> deny (explicit grant required)
+            // 5. No individual override (INHERIT) -> company default
             if (!isPermittedByPlan) {
                 effectiveModules[mod.key] = false;
                 denialReasons[mod.key] = 'PLAN_NOT_INCLUDED';
@@ -1432,6 +1431,8 @@ export class ModuleAccessService {
                     message: 'Access explicitly restricted by organization administrator',
                 };
             } else if (employeeOverride === 'ALLOW' || employeeOverride === 'ENABLED') {
+                effectiveModules[mod.key] = true;
+            } else if (inheritedAccess(mod.key, record.globalSettings)) {
                 effectiveModules[mod.key] = true;
             } else {
                 effectiveModules[mod.key] = false;

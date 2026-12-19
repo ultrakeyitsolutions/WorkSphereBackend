@@ -1,23 +1,133 @@
+import { buildSearchRegex } from '../../utils/regex';
 import { Types } from 'mongoose';
 import { Team } from './team.model';
 import { CreateTeamDto, UpdateTeamDto, ITeamDocument } from './team.types';
 import { AppError } from '../../utils/AppError';
-import { User } from '../users/user.model';
 import { CompanyMember } from '../companyadmin/invitations/company-member.model';
 import { Project } from '../companyadmin/projects/project.model';
-import { Task } from '../tasks/task.model';
+import { ProjectService } from '../companyadmin/projects/project.service';
+import { Task, COMPLETED_STATUS_NAME, CANCELLED_STATUS_NAME } from '../tasks/task.model';
 import { TeamAccessService } from '../manager/services/team-access.service';
 import { FeatureRevocationService } from '../companyadmin/settings/feature-revocation.service';
 import { ManagerAssignmentAudit } from '../manager/models/manager-audit.model';
 import { ManagerAuditAction } from '../manager/constants/manager.constants';
 
+/** Who is calling. Every team operation is authorised against it. */
+export interface TeamActor {
+    userId: string;
+    role?: string;
+}
+
+const ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'];
+const IN_PROGRESS_STATUS = /^(IN_PROGRESS|WORKING|ACTIVE)$/;
+
+const toOid = (id: unknown) => new Types.ObjectId(String(id));
+const uniqueOids = (ids: Types.ObjectId[]) => Array.from(new Set(ids.map(String))).map(toOid);
+
 export class TeamService {
+    // ═══════════════════════════════════════════════════════════════════════
+    // Authorisation helpers
+    // ═══════════════════════════════════════════════════════════════════════
+
+    static isAdmin(actor?: TeamActor): boolean {
+        return !!actor && ADMIN_ROLES.includes((actor.role || '').toUpperCase());
+    }
+
+    /** Lead or manager of this team. */
+    private static isTeamManager(team: any, userId: string): boolean {
+        if (team.leadId && String(team.leadId._id || team.leadId) === userId) return true;
+        return (team.managerIds || []).some((m: any) => String(m._id || m) === userId);
+    }
+
+    /** Admins, or the team's own lead / managers. */
+    private static assertCanManageTeam(team: any, actor: TeamActor) {
+        if (this.isAdmin(actor) || this.isTeamManager(team, actor.userId)) return;
+        throw AppError.forbidden('You can only manage teams you lead or manage.');
+    }
+
+    /** A company member with Manager access (memberType MANAGER). */
+    private static async isCompanyManager(companyId: string, userId: string): Promise<boolean> {
+        return !!(await CompanyMember.exists({
+            companyId: toOid(companyId),
+            userId: toOid(userId),
+            status: 'ACTIVE',
+            memberType: 'MANAGER',
+        }));
+    }
+
+    /** Keeps only ids of active members of this company (no cross-company ids). */
+    private static async filterCompanyUsers(companyId: string, ids: unknown[] | undefined): Promise<Types.ObjectId[]> {
+        const valid = uniqueOids((ids || []).filter((id) => Types.ObjectId.isValid(String(id))).map(toOid));
+        if (valid.length === 0) return [];
+        const members = await CompanyMember.find({ companyId: toOid(companyId), userId: { $in: valid }, status: 'ACTIVE' })
+            .select('userId')
+            .lean();
+        return uniqueOids(members.map((m: any) => m.userId as Types.ObjectId));
+    }
+
+    /** Keeps only this company's projects; non-admins may only link projects they can access. */
+    private static async filterCompanyProjects(companyId: string, ids: unknown[] | undefined, actor: TeamActor): Promise<Types.ObjectId[]> {
+        const valid = uniqueOids((ids || []).filter((id) => Types.ObjectId.isValid(String(id))).map(toOid));
+        if (valid.length === 0) return [];
+        const projects = await Project.find({ companyId: toOid(companyId), _id: { $in: valid }, deletedAt: null }).select('_id').lean();
+        let allowed = projects.map((p) => p._id as Types.ObjectId);
+        if (!this.isAdmin(actor)) {
+            const checks = await Promise.all(allowed.map((pId) => ProjectService.canAccessProject(companyId, actor.userId, pId)));
+            allowed = allowed.filter((_, i) => checks[i]);
+        }
+        return allowed;
+    }
+
+    /** Teams a non-admin may see: ones they lead, manage or belong to, plus manager-assignment teams. */
+    private static async visibleTeamFilter(companyId: string, actor: TeamActor): Promise<Record<string, unknown> | null> {
+        if (this.isAdmin(actor)) return null;
+        const uId = toOid(actor.userId);
+        let assignedTeamIds: Types.ObjectId[] = [];
+        try {
+            const scope = await TeamAccessService.resolveScope(companyId, actor.userId, actor.role);
+            assignedTeamIds = scope.allTeamIds;
+        } catch {
+            assignedTeamIds = [];
+        }
+        return { $or: [{ leadId: uId }, { managerIds: uId }, { memberIds: uId }, { _id: { $in: assignedTeamIds } }] };
+    }
+
+    /** Clears the cached manager-dashboard scope of everyone who manages these teams. */
+    private static async invalidateTeamScopes(companyId: string, teams: any[], extraUserIds: string[] = []) {
+        const ids = new Set<string>(extraUserIds.filter(Boolean));
+        for (const t of teams) {
+            if (!t) continue;
+            if (t.leadId) ids.add(String(t.leadId));
+            (t.managerIds || []).forEach((m: any) => ids.add(String(m)));
+        }
+        await Promise.all([...ids].map((id) => TeamAccessService.invalidateScopeCache(companyId, id).catch(() => {})));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // CRUD
+    // ═══════════════════════════════════════════════════════════════════════
+
     /**
-     * Create a new team within the company
+     * Create a new team within the company.
+     * Admins can set any lead/managers. A manager (memberType MANAGER) can create a team
+     * that they lead themselves.
      */
-    public static async createTeam(companyIdStr: string, creatorIdStr: string, data: CreateTeamDto): Promise<ITeamDocument> {
-        const companyId = new Types.ObjectId(companyIdStr);
-        const creatorId = new Types.ObjectId(creatorIdStr);
+    public static async createTeam(companyIdStr: string, actor: TeamActor, data: CreateTeamDto): Promise<ITeamDocument> {
+        const companyId = toOid(companyIdStr);
+        const creatorId = toOid(actor.userId);
+        const isAdmin = this.isAdmin(actor);
+
+        if (!data?.name || !data.name.trim()) throw AppError.badRequest('Team name is required');
+
+        if (!isAdmin) {
+            if (!(await this.isCompanyManager(companyIdStr, actor.userId))) {
+                throw AppError.forbidden('Only administrators and managers can create teams.');
+            }
+            const otherManagers = (data.managerIds || []).filter((id) => String(id) !== actor.userId);
+            if ((data.leadId && String(data.leadId) !== actor.userId) || otherManagers.length > 0) {
+                throw AppError.forbidden('Only an administrator can choose another team lead or managers.');
+            }
+        }
 
         // Check duplicate name
         const existing = await Team.findOne({ companyId, name: data.name.trim() }).lean();
@@ -28,48 +138,29 @@ export class TeamService {
         let leadId: Types.ObjectId | null = null;
         if (data.leadId) {
             if (!Types.ObjectId.isValid(data.leadId)) throw AppError.badRequest('Invalid leadId');
-            leadId = new Types.ObjectId(data.leadId);
-            // Verify member exists in company
+            leadId = toOid(data.leadId);
             const member = await CompanyMember.findOne({ companyId, userId: leadId, status: 'ACTIVE' }).lean();
             if (!member) {
                 throw AppError.badRequest('Assigned team lead is not an active member of this organization');
             }
+        } else if (!isAdmin) {
+            leadId = creatorId;
         }
 
-        const managerIds: Types.ObjectId[] = [];
-        if (Array.isArray(data.managerIds)) {
-            for (const mId of data.managerIds) {
-                if (Types.ObjectId.isValid(mId)) {
-                    managerIds.push(new Types.ObjectId(mId));
-                }
-            }
-        }
+        const managerIds = await this.filterCompanyUsers(companyIdStr, isAdmin ? data.managerIds : [actor.userId]);
         if (leadId && !managerIds.some((m) => m.equals(leadId!))) {
             managerIds.push(leadId);
         } else if (!leadId && managerIds.length > 0) {
             leadId = managerIds[0];
         }
 
-        const memberIds: Types.ObjectId[] = [];
-        if (Array.isArray(data.memberIds)) {
-            for (const mId of data.memberIds) {
-                if (Types.ObjectId.isValid(mId)) {
-                    memberIds.push(new Types.ObjectId(mId));
-                }
-            }
-        }
-
-        const projectIds: Types.ObjectId[] = [];
-        if (Array.isArray(data.projectIds)) {
-            for (const pId of data.projectIds) {
-                if (Types.ObjectId.isValid(pId)) {
-                    projectIds.push(new Types.ObjectId(pId));
-                }
-            }
-        }
+        const [memberIds, projectIds] = await Promise.all([
+            this.filterCompanyUsers(companyIdStr, data.memberIds),
+            this.filterCompanyProjects(companyIdStr, data.projectIds, actor),
+        ]);
 
         const departmentId = data.departmentId && Types.ObjectId.isValid(data.departmentId)
-            ? new Types.ObjectId(data.departmentId)
+            ? toOid(data.departmentId)
             : null;
 
         const team = await Team.create({
@@ -80,23 +171,22 @@ export class TeamService {
             departmentId,
             departmentName: data.departmentName ? data.departmentName.trim() : undefined,
             leadId,
-            managerIds: Array.from(new Set(managerIds)),
-            memberIds: Array.from(new Set(memberIds)),
-            projectIds: Array.from(new Set(projectIds)),
+            managerIds: uniqueOids(managerIds),
+            memberIds,
+            projectIds,
             createdBy: creatorId,
             isActive: true,
             isArchived: false,
         });
 
-        for (const mId of managerIds) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, mId.toString());
-        }
-
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         return team;
     }
 
     /**
-     * Get teams with pagination and filtering
+     * Get teams with pagination and filtering.
+     * Admins see every team; everyone else sees only teams they lead, manage, belong to,
+     * or are assigned to as a manager.
      */
     public static async getTeams(
         companyIdStr: string,
@@ -109,41 +199,40 @@ export class TeamService {
             isActive?: boolean;
             isArchived?: boolean;
             teamIds?: Types.ObjectId[];
-        }
+        },
+        actor?: TeamActor
     ) {
-        const companyId = new Types.ObjectId(companyIdStr);
+        const companyId = toOid(companyIdStr);
         const page = Math.max(1, Number(query.page) || 1);
         const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
         const skip = (page - 1) * limit;
 
         const filter: any = { companyId };
+        const and: any[] = [];
 
-        if (query.isArchived !== undefined) {
-            filter.isArchived = query.isArchived;
-        } else {
-            filter.isArchived = false;
-        }
-
-        if (query.isActive !== undefined) {
-            filter.isActive = query.isActive;
-        }
+        filter.isArchived = query.isArchived !== undefined ? query.isArchived : false;
+        if (query.isActive !== undefined) filter.isActive = query.isActive;
 
         if (query.departmentId && Types.ObjectId.isValid(query.departmentId)) {
-            filter.departmentId = new Types.ObjectId(query.departmentId);
+            filter.departmentId = toOid(query.departmentId);
         }
-
         if (query.leadId && Types.ObjectId.isValid(query.leadId)) {
-            filter.leadId = new Types.ObjectId(query.leadId);
+            filter.leadId = toOid(query.leadId);
         }
-
         if (query.teamIds && query.teamIds.length > 0) {
             filter._id = { $in: query.teamIds };
         }
-
         if (query.search && query.search.trim()) {
-            const regex = new RegExp(query.search.trim(), 'i');
-            filter.$or = [{ name: regex }, { code: regex }, { description: regex }];
+            const regex = buildSearchRegex(query.search);
+            and.push({ $or: [{ name: regex }, { code: regex }, { description: regex }] });
         }
+
+        // Callers without an actor (internal use) keep full company access.
+        if (actor) {
+            const visible = await this.visibleTeamFilter(companyIdStr, actor);
+            if (visible) and.push(visible);
+        }
+        if (and.length) filter.$and = and;
 
         const [teams, total] = await Promise.all([
             Team.find(filter)
@@ -204,12 +293,18 @@ export class TeamService {
     }
 
     /**
-     * Get a single team by ID
+     * Get a single team by ID. Non-admins get 404 for teams they cannot see.
      */
-    public static async getTeamById(companyIdStr: string, teamIdStr: string) {
+    public static async getTeamById(companyIdStr: string, teamIdStr: string, actor?: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
-        const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr })
+        const filter: any = { _id: teamIdStr, companyId: companyIdStr };
+        if (actor) {
+            const visible = await this.visibleTeamFilter(companyIdStr, actor);
+            if (visible) filter.$and = [visible];
+        }
+
+        const team = await Team.findOne(filter)
             .populate('leadId', 'name email avatar status')
             .populate('managerIds', 'name email avatar status')
             .populate('departmentId', 'name')
@@ -269,14 +364,37 @@ export class TeamService {
     }
 
     /**
-     * Update team details
+     * Update team details. Team leads/managers can edit their own team's details, members
+     * and projects; only admins can change the lead, managers, department or archive state.
      */
-    public static async updateTeam(companyIdStr: string, teamIdStr: string, updaterIdStr: string, data: UpdateTeamDto) {
+    public static async updateTeam(companyIdStr: string, teamIdStr: string, actor: TeamActor, data: UpdateTeamDto) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
         if (!team) {
             throw AppError.notFound('Team not found');
+        }
+        this.assertCanManageTeam(team, actor);
+
+        if (!this.isAdmin(actor)) {
+            const sameId = (a: unknown, b: unknown) => String(a || '') === String(b || '');
+            const sameSet = (a: unknown[] = [], b: unknown[] = []) => {
+                const sa = new Set(a.map(String));
+                const sb = new Set(b.map(String));
+                return sa.size === sb.size && [...sa].every((x) => sb.has(x));
+            };
+            const changesAdminFields =
+                (data.leadId !== undefined && !sameId(data.leadId, team.leadId)) ||
+                (Array.isArray(data.managerIds) && !sameSet(
+                    [...data.managerIds, ...(team.leadId ? [String(team.leadId)] : [])],
+                    team.managerIds || []
+                )) ||
+                (data.departmentId !== undefined && !sameId(data.departmentId, team.departmentId)) ||
+                (data.isArchived !== undefined && data.isArchived !== team.isArchived) ||
+                (data.isActive !== undefined && data.isActive !== team.isActive);
+            if (changesAdminFields) {
+                throw AppError.forbidden('Only an administrator can change the team lead, managers, department or status.');
+            }
         }
 
         const oldLeadId = team.leadId ? team.leadId.toString() : null;
@@ -296,7 +414,7 @@ export class TeamService {
         if (data.description !== undefined) team.description = data.description ? data.description.trim() : undefined;
         if (data.departmentId !== undefined) {
             team.departmentId = data.departmentId && Types.ObjectId.isValid(data.departmentId)
-                ? new Types.ObjectId(data.departmentId)
+                ? toOid(data.departmentId)
                 : null;
         }
         if (data.departmentName !== undefined) team.departmentName = data.departmentName;
@@ -304,47 +422,44 @@ export class TeamService {
         if (data.isArchived !== undefined) team.isArchived = data.isArchived;
 
         if (data.leadId !== undefined) {
-            team.leadId = data.leadId && Types.ObjectId.isValid(data.leadId)
-                ? new Types.ObjectId(data.leadId)
-                : null;
+            if (data.leadId && Types.ObjectId.isValid(data.leadId)) {
+                const [lead] = await this.filterCompanyUsers(companyIdStr, [data.leadId]);
+                if (!lead) throw AppError.badRequest('Assigned team lead is not an active member of this organization');
+                team.leadId = lead;
+            } else {
+                team.leadId = null;
+            }
         }
 
         if (Array.isArray(data.managerIds)) {
-            const parsed = data.managerIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
+            const parsed = await this.filterCompanyUsers(companyIdStr, data.managerIds);
             if (team.leadId && !parsed.some((m) => m.equals(team.leadId!))) {
                 parsed.push(team.leadId);
             }
-            team.managerIds = Array.from(new Set(parsed));
+            team.managerIds = uniqueOids(parsed);
         } else if (team.leadId && (!team.managerIds || team.managerIds.length === 0)) {
             team.managerIds = [team.leadId];
         }
 
         if (Array.isArray(data.memberIds)) {
-            team.memberIds = Array.from(new Set(data.memberIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id))));
+            team.memberIds = await this.filterCompanyUsers(companyIdStr, data.memberIds);
         }
 
         if (Array.isArray(data.projectIds)) {
-            team.projectIds = Array.from(new Set(data.projectIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id))));
+            team.projectIds = await this.filterCompanyProjects(companyIdStr, data.projectIds, actor);
         }
 
         await team.save();
 
-        // Invalidate scope cache for old and new lead/managers
-        const affectedManagerIds = new Set<string>([...oldManagerIds, ...(team.managerIds || []).map(String)]);
-        if (oldLeadId) affectedManagerIds.add(oldLeadId);
-        if (team.leadId) affectedManagerIds.add(team.leadId.toString());
-
-        for (const mId of affectedManagerIds) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, mId);
-        }
+        await this.invalidateTeamScopes(companyIdStr, [team], [...oldManagerIds, ...(oldLeadId ? [oldLeadId] : [])]);
 
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
-     * Delete / Archive a team
+     * Delete / Archive a team (admins only — enforced by the route).
      */
-    public static async deleteTeam(companyIdStr: string, teamIdStr: string, deleterIdStr: string) {
+    public static async deleteTeam(companyIdStr: string, teamIdStr: string, _deleterIdStr: string) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
@@ -354,13 +469,12 @@ export class TeamService {
 
         const leadId = team.leadId ? team.leadId.toString() : null;
 
-        // Archive team
         team.isArchived = true;
         team.isActive = false;
         await team.save();
 
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         if (leadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, leadId);
             await FeatureRevocationService.revokeManagerAccess(
                 companyIdStr,
                 leadId,
@@ -377,113 +491,77 @@ export class TeamService {
     /**
      * Add members to team
      */
-    public static async addMembers(companyIdStr: string, teamIdStr: string, memberIdsToAdd: string[], actorIdStr: string, actorRole?: string) {
+    public static async addMembers(companyIdStr: string, teamIdStr: string, memberIdsToAdd: string[], actor: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
         if (!team) throw AppError.notFound('Team not found');
+        this.assertCanManageTeam(team, actor);
 
-        if (actorRole && !['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'].includes(actorRole.toUpperCase())) {
-            const isLead = team.leadId && team.leadId.toString() === actorIdStr;
-            const isManager = (team.managerIds || []).some((m) => m.toString() === actorIdStr);
-            if (!isLead && !isManager) {
-                throw AppError.forbidden('Forbidden: You can only manage members within your own assigned team');
-            }
-        }
-
-        const validOids = memberIdsToAdd.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
-        const currentSet = new Set(team.memberIds.map(String));
-
-        for (const oid of validOids) {
-            currentSet.add(oid.toString());
-        }
-
-        team.memberIds = Array.from(currentSet).map((id) => new Types.ObjectId(id));
+        const validOids = await this.filterCompanyUsers(companyIdStr, memberIdsToAdd);
+        team.memberIds = uniqueOids([...(team.memberIds || []), ...validOids]);
         await team.save();
 
-        if (team.leadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, team.leadId.toString());
-        }
-
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
      * Remove members from team
      */
-    public static async removeMembers(companyIdStr: string, teamIdStr: string, memberIdsToRemove: string[], actorIdStr: string, actorRole?: string) {
+    public static async removeMembers(companyIdStr: string, teamIdStr: string, memberIdsToRemove: string[], actor: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
         if (!team) throw AppError.notFound('Team not found');
+        this.assertCanManageTeam(team, actor);
 
-        if (actorRole && !['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'].includes(actorRole.toUpperCase())) {
-            const isLead = team.leadId && team.leadId.toString() === actorIdStr;
-            const isManager = (team.managerIds || []).some((m) => m.toString() === actorIdStr);
-            if (!isLead && !isManager) {
-                throw AppError.forbidden('Forbidden: You can only manage members within your own assigned team');
-            }
-        }
-
-        const removeSet = new Set(memberIdsToRemove);
-        team.memberIds = team.memberIds.filter((id) => !removeSet.has(id.toString()));
+        const removeSet = new Set((memberIdsToRemove || []).map(String));
+        team.memberIds = (team.memberIds || []).filter((id) => !removeSet.has(id.toString()));
         await team.save();
 
-        if (team.leadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, team.leadId.toString());
-        }
-
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
      * Link projects to team
      */
-    public static async linkProjects(companyIdStr: string, teamIdStr: string, projectIdsToLink: string[], actorIdStr: string) {
+    public static async linkProjects(companyIdStr: string, teamIdStr: string, projectIdsToLink: string[], actor: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
         if (!team) throw AppError.notFound('Team not found');
+        this.assertCanManageTeam(team, actor);
 
-        const validOids = projectIdsToLink.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
-        const currentSet = new Set(team.projectIds.map(String));
-
-        for (const oid of validOids) {
-            currentSet.add(oid.toString());
-        }
-
-        team.projectIds = Array.from(currentSet).map((id) => new Types.ObjectId(id));
+        const validOids = await this.filterCompanyProjects(companyIdStr, projectIdsToLink, actor);
+        team.projectIds = uniqueOids([...(team.projectIds || []), ...validOids]);
         await team.save();
 
-        if (team.leadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, team.leadId.toString());
-        }
-
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
      * Unlink projects from team
      */
-    public static async unlinkProjects(companyIdStr: string, teamIdStr: string, projectIdsToUnlink: string[], actorIdStr: string) {
+    public static async unlinkProjects(companyIdStr: string, teamIdStr: string, projectIdsToUnlink: string[], actor: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr });
         if (!team) throw AppError.notFound('Team not found');
+        this.assertCanManageTeam(team, actor);
 
-        const removeSet = new Set(projectIdsToUnlink);
-        team.projectIds = team.projectIds.filter((id) => !removeSet.has(id.toString()));
+        const removeSet = new Set((projectIdsToUnlink || []).map(String));
+        team.projectIds = (team.projectIds || []).filter((id) => !removeSet.has(id.toString()));
         await team.save();
 
-        if (team.leadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, team.leadId.toString());
-        }
-
+        await this.invalidateTeamScopes(companyIdStr, [team]);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
-     * Transfer team leadership / ownership
+     * Transfer team leadership / ownership (admins only — enforced by the route).
      */
     public static async transferTeamLead(companyIdStr: string, teamIdStr: string, newLeadIdStr: string, actorIdStr: string) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
@@ -496,24 +574,22 @@ export class TeamService {
         if (!newLead) throw AppError.badRequest('New lead is not an active member of this organization');
 
         const oldLeadId = team.leadId ? team.leadId.toString() : null;
-        team.leadId = new Types.ObjectId(newLeadIdStr);
+        team.leadId = toOid(newLeadIdStr);
         await team.save();
 
-        // Audit log
         await ManagerAssignmentAudit.create({
-            companyId: new Types.ObjectId(companyIdStr),
-            managerId: new Types.ObjectId(newLeadIdStr),
+            companyId: toOid(companyIdStr),
+            managerId: toOid(newLeadIdStr),
             action: ManagerAuditAction.TEAM_TRANSFERRED,
             previousState: { teamId: teamIdStr, leadId: oldLeadId },
             newState: { teamId: teamIdStr, leadId: newLeadIdStr },
-            actorId: new Types.ObjectId(actorIdStr),
+            actorId: toOid(actorIdStr),
             reason: 'Team lead transferred by administrator',
             affectedResources: { teamIds: [teamIdStr] },
         });
 
-        // Invalidate scope cache for both old and new leads
+        await this.invalidateTeamScopes(companyIdStr, [team], oldLeadId ? [oldLeadId] : []);
         if (oldLeadId) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, oldLeadId);
             await FeatureRevocationService.revokeManagerAccess(
                 companyIdStr,
                 oldLeadId,
@@ -523,20 +599,19 @@ export class TeamService {
                 'Team leadership transferred'
             );
         }
-        await TeamAccessService.invalidateScopeCache(companyIdStr, newLeadIdStr);
 
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
     /**
-     * Transfer members from one team to another
+     * Transfer members from one team to another. Non-admins must manage both teams.
      */
     public static async transferMembers(
         companyIdStr: string,
         fromTeamIdStr: string,
         toTeamIdStr: string,
         memberIdsToTransfer: string[],
-        actorIdStr: string
+        actor: TeamActor
     ) {
         if (!Types.ObjectId.isValid(fromTeamIdStr) || !Types.ObjectId.isValid(toTeamIdStr)) {
             throw AppError.badRequest('Invalid team IDs');
@@ -555,30 +630,23 @@ export class TeamService {
 
         if (!fromTeam) throw AppError.notFound('Source team not found');
         if (!toTeam) throw AppError.notFound('Destination team not found');
+        this.assertCanManageTeam(fromTeam, actor);
+        this.assertCanManageTeam(toTeam, actor);
 
-        const transferOids = memberIdsToTransfer.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
+        // Only people who are actually in the source team can be moved.
+        const inSource = new Set((fromTeam.memberIds || []).map(String));
+        const transferOids = uniqueOids(
+            memberIdsToTransfer.filter((id) => Types.ObjectId.isValid(id) && inSource.has(String(id))).map(toOid)
+        );
         const transferSet = new Set(transferOids.map(String));
 
-        // Remove from source team
         fromTeam.memberIds = (fromTeam.memberIds || []).filter((id) => !transferSet.has(id.toString()));
         await fromTeam.save();
 
-        // Add to destination team
-        const destSet = new Set((toTeam.memberIds || []).map(String));
-        transferOids.forEach((id) => destSet.add(id.toString()));
-        toTeam.memberIds = Array.from(destSet).map((id) => new Types.ObjectId(id));
+        toTeam.memberIds = uniqueOids([...(toTeam.memberIds || []), ...transferOids]);
         await toTeam.save();
 
-        // Invalidate manager scopes for both teams
-        const affectedManagers = new Set<string>();
-        if (fromTeam.leadId) affectedManagers.add(fromTeam.leadId.toString());
-        (fromTeam.managerIds || []).forEach((m: any) => affectedManagers.add(m.toString()));
-        if (toTeam.leadId) affectedManagers.add(toTeam.leadId.toString());
-        (toTeam.managerIds || []).forEach((m: any) => affectedManagers.add(m.toString()));
-
-        for (const mId of affectedManagers) {
-            await TeamAccessService.invalidateScopeCache(companyIdStr, mId);
-        }
+        await this.invalidateTeamScopes(companyIdStr, [fromTeam, toTeam]);
 
         return {
             sourceTeam: await this.getTeamById(companyIdStr, fromTeamIdStr),
@@ -588,25 +656,26 @@ export class TeamService {
     }
 
     /**
-     * Get Team Performance metrics
+     * Team performance: task totals for the team's members and linked projects.
+     * Uses the same definitions as the rest of the app:
+     *  - completed : completion date set, or a "done"-type status (Completed, Done, Closed, Resolved, …)
+     *  - overdue   : open task whose due date (dueDate, else deliveryDate) has passed
      */
-    public static async getTeamPerformance(companyIdStr: string, teamIdStr: string) {
+    public static async getTeamPerformance(companyIdStr: string, teamIdStr: string, actor?: TeamActor) {
         if (!Types.ObjectId.isValid(teamIdStr)) throw AppError.badRequest('Invalid teamId');
 
         const team = await Team.findOne({ _id: teamIdStr, companyId: companyIdStr })
-            .populate('memberIds', 'name email avatar status')
-            .populate('projectIds', 'name status')
+            .select('name leadId managerIds memberIds projectIds')
             .lean();
 
         if (!team) throw AppError.notFound('Team not found');
+        if (actor) this.assertCanManageTeam(team, actor);
 
-        const memberOids = (team.memberIds || []).map((m: any) => m._id);
-        const projectOids = (team.projectIds || []).map((p: any) => (p._id ? p._id : p));
+        const memberOids = (team.memberIds || []) as Types.ObjectId[];
+        const projectOids = (team.projectIds || []) as Types.ObjectId[];
 
-        // Calculate tasks count for team members and team projects using actual DB records.
-        // Task model uses `statusId` (ref to Status) + `completedDate`, not a denormalized `status` field.
         const tasks = await Task.find({
-            companyId: new Types.ObjectId(companyIdStr),
+            companyId: toOid(companyIdStr),
             isArchived: { $ne: true },
             $or: [
                 { assignedToId: { $in: memberOids } },
@@ -614,7 +683,7 @@ export class TeamService {
             ],
         })
             .populate('statusId', 'name')
-            .select('statusId dueDate completedAt assignedToId projectId')
+            .select('statusId dueDate deliveryDate completedDate')
             .lean();
 
         const totalTasks = tasks.length;
@@ -625,27 +694,25 @@ export class TeamService {
         let overdueTasks = 0;
 
         for (const task of tasks as any[]) {
-            const statusDoc = (task as any).statusId;
-            const statusName = (statusDoc && typeof statusDoc === 'object' ? (statusDoc as any).name : (statusDoc as any)) || '';
-            // Normalize spaces/underscores so 'In Progress', 'In_Progress', 'IN PROGRESS' all match.
-            const statusNorm = String(statusName).toUpperCase().replace(/[\s_]+/g, '_');
-            const hasCompletedDate = !!(task as any).completedDate;
-            const isCompleted = hasCompletedDate || /^(COMPLETED|DONE|CLOSED)$/.test(statusNorm);
-            const isCancelled = /^CANCELLED$/.test(statusNorm);
-            const dueDate = (task as any).dueDate ? new Date((task as any).dueDate) : null;
-            const isOverdue = !isCompleted && !isCancelled && !!dueDate && dueDate < now;
+            const statusDoc = task.statusId;
+            const statusName = String((statusDoc && typeof statusDoc === 'object' ? statusDoc.name : statusDoc) || '');
+            const statusNorm = statusName.toUpperCase().replace(/[\s_]+/g, '_');
+            const isCancelled = CANCELLED_STATUS_NAME.test(statusName);
+            const isCompleted = !isCancelled && (!!task.completedDate || COMPLETED_STATUS_NAME.test(statusName));
+            const dueRaw = task.dueDate || task.deliveryDate;
+            const due = dueRaw ? new Date(dueRaw) : null;
 
             if (isCompleted) {
                 completedTasks++;
+                continue;
+            }
+            if (IN_PROGRESS_STATUS.test(statusNorm)) {
+                inProgressTasks++;
             } else {
-                if (/^(IN_PROGRESS|WORKING|ACTIVE)$/.test(statusNorm)) {
-                    inProgressTasks++;
-                } else {
-                    pendingTasks++;
-                }
-                if (isOverdue) {
-                    overdueTasks++;
-                }
+                pendingTasks++;
+            }
+            if (!isCancelled && due && due < now) {
+                overdueTasks++;
             }
         }
 

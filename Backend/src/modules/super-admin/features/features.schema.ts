@@ -17,7 +17,7 @@ export const createFeatureSchema = z.object({
         message: 'type must be BOOLEAN or LIMIT',
     }),
 
-    unit: z.enum(['COUNT', 'GB', 'MB', 'PER_PROJECT', 'DAYS', 'NONE']).default('NONE'),
+    unit: z.enum(['COUNT', 'GB', 'MB', 'KB', 'PER_PROJECT', 'DAYS', 'NONE']).default('NONE'),
 
     isActive: z.boolean().default(true),
 }).refine(
@@ -36,7 +36,7 @@ export const updateFeatureSchema = z.object({
     description: z.string().trim().min(5).optional(),
     category: z.string().trim().min(2).toLowerCase().optional(),
     type: z.enum(['BOOLEAN', 'LIMIT']).optional(),
-    unit: z.enum(['COUNT', 'GB', 'MB', 'PER_PROJECT', 'DAYS', 'NONE']).optional(),
+    unit: z.enum(['COUNT', 'GB', 'MB', 'KB', 'PER_PROJECT', 'DAYS', 'NONE']).optional(),
     isActive: z.boolean().optional(),
 });
 

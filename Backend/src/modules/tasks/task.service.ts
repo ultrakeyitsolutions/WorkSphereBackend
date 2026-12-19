@@ -1,3 +1,4 @@
+﻿import { buildSearchRegex } from '../../utils/regex';
 import mongoose, { Types } from 'mongoose';
 import { Task } from './task.model';
 import { RecurringRule } from './recurring-rule.model';
@@ -5,10 +6,14 @@ import { Project, ProjectTeamMember, ProjectInCharge, ProjectSettings } from '..
 import { ProjectService } from '../companyadmin/projects/project.service';
 import { EntitlementService } from '../../services/entitlement.service';
 import { User } from '../users/user.model';
-import { UserService } from '../users/user.service';
 import { Stage } from './stage.model';
 import { Status } from './status.model';
+import { StageService } from './stage.service';
+import { StatusService } from './status.service';
 import { TaskAssignment } from './task-assignment.model';
+import { Module } from './module.model';
+import { TaskTemplate } from './task-template.model';
+import { computeNextOccurrence } from './recurrence.util';
 import { Sprint } from '../sprints/sprint.model';
 import { Release } from '../releases/release.model';
 import { TimeTracking, TrackingState } from '../task-tracking/time-tracking.model';
@@ -17,6 +22,7 @@ import { NotificationEventBus } from '../notifications/notification.event-bus';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { AppError } from '../../utils/AppError';
+import { DeletionLogService, isCompanyAdminRole, requireDeleteReason } from '../deletion-log/deletion-log.service';
 import { SubscriptionQuotaService } from '../../services/subscription-quota.service';
 import { EscalationEngine } from '../escalation/services/EscalationEngine';
 import { EscalationCategory, EscalationSourceModule } from '../escalation/constants/escalation.constants';
@@ -153,9 +159,13 @@ export class TaskService {
                 canCreateTask = true;
             } else {
                 const tm = teamMembers.find(t => t.userId?._id?.toString() === userId);
-                if (tm && tm.canCreateTasks && (settings?.allowTeamMembersToCreateTasks ?? true)) {
+                if (tm && tm.canCreateTasks !== false && (settings?.allowTeamMembersToCreateTasks ?? true)) {
+                    canCreateTask = true;
+                } else if (!tm && (settings?.allowTeamMembersToCreateTasks ?? true)) {
+                    // Access through a linked team follows the same rule as createTask.
                     canCreateTask = true;
                 }
+                if (!canCreateTask && (await ProjectService.isCompanyAdminUser(userId))) canCreateTask = true;
             }
         }
 
@@ -168,7 +178,16 @@ export class TaskService {
             stages: [],           // Extend when Stage model is added
             taskTemplates: [],    // Extend when TaskTemplate model is added
             priorities: ['LOW', 'MEDIUM', 'HIGH', 'URGENT'],
-            features: { recurringTasks: recurringTasksFeature },
+            features: {
+                recurringTasks: recurringTasksFeature,
+                deliveryDateMandatory: Boolean((settings as any)?.deliveryDateMandatory),
+                showTaskItemNumber: (settings as any)?.showTaskItemNumber ?? true,
+                enableTemplateHierarchy: Boolean((settings as any)?.enableTemplateHierarchy),
+            },
+            // Preview only (the real number is assigned atomically on create).
+            nextItemNumber: ((settings as any)?.showTaskItemNumber ?? true)
+                ? ((settings as any)?.lastTaskItemNumber ?? 0) + 1
+                : null,
             permissions: { canCreateTask }
         };
     }
@@ -178,11 +197,17 @@ export class TaskService {
         const {
             projectId,
             moduleId,
-            assignedToId,
+            assignedToId: rawAssignedToId,
+            assignedToIds,
             isRecurring,
             recurrence,
             ...taskData
         } = data;
+
+        // A task has exactly one owner. `assignedToIds` (max 1, enforced by the validator) is accepted
+        // for clients that send a list; recurrence-level assignees apply to the first task too.
+        const assignedToId: string | undefined =
+            rawAssignedToId || assignedToIds?.[0] || recurrence?.assignedToId || recurrence?.assignedToIds?.[0] || undefined;
 
         // 1. Validate project belongs to company
         const project = await Project.findOne({ _id: projectId, companyId, isArchived: false }).lean();
@@ -192,102 +217,138 @@ export class TaskService {
         const quotaReservation = await SubscriptionQuotaService.reserveQuota(companyId, 'tasks', 1, { projectId });
 
         try {
-            // 2. Check create permission: Must have Project Access AND TASK_CREATE permission
+            // 2. Check create permission: the user must be able to open the project.
+            // Who may create tasks inside it is decided by the project itself (2b below:
+            // owner, manager, admin, or a team member when the project allows it), the same
+            // rule getTaskContext uses for the "Create task" button. TASK_CREATE is not a
+            // default member permission and cannot be granted in Member Permissions, so
+            // requiring it here blocked every assigned member.
             const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
             if (!canAccess) throw new Error('PERMISSION_DENIED'); // Uses PERMISSION_DENIED to map to 403 Forbidden in controller
 
-            const hasTaskCreate = await UserService.hasPermission(userId, 'TASK_CREATE');
-            if (!hasTaskCreate) {
-                // Reusing PERMISSION_DENIED to map to existing controller error handling
-                throw new Error('PERMISSION_DENIED');
-            }
+        // 2b. Project setting "Team members can create tasks"
+        const settings = await ProjectSettings.findOne({ projectId }).lean();
+        await this.assertProjectAllowsTaskCreation(project, settings, companyId, userId);
 
-        // 3. Validate assignedToId is a project member
+        // 3. Validate the assignee is a project member
         if (assignedToId) {
-            const isOwner = project.createdById.toString() === assignedToId;
-            const isInCharge = await ProjectInCharge.exists({ projectId, userId: assignedToId });
-            const isMember = await ProjectTeamMember.exists({ projectId, userId: assignedToId });
-            if (!isOwner && !isInCharge && !isMember) throw new Error('ASSIGNEE_NOT_IN_PROJECT');
+            if (!(await this.isProjectParticipant(project, assignedToId))) throw new Error('ASSIGNEE_NOT_IN_PROJECT');
         }
 
-        // 4. Resolve effective moduleId
+        // 4. Resolve effective moduleId (must belong to this project)
         const effectiveModuleId = moduleId && moduleId !== 'general' ? moduleId : undefined;
+        await this.assertBelongsToProject(companyId, projectId, {
+            moduleId: effectiveModuleId,
+            recurrenceModuleId: recurrence?.moduleId && recurrence.moduleId !== 'general' ? recurrence.moduleId : undefined,
+            sprintId: taskData.sprintId,
+            releaseId: taskData.releaseId,
+        });
+
+        // 4.1 Project setting "Delivery date is required on tasks" (one-time tasks only)
+        if (!isRecurring && settings?.deliveryDateMandatory && !taskData.deliveryDate) {
+            throw AppError.unprocessable('This project requires a delivery date on every task.', { code: 'DELIVERY_DATE_REQUIRED' });
+        }
+
+        // 4.2 Templates: plan check, ownership check, and optional inheritance
+        const templateId = recurrence?.templateId || taskData.templateId;
+        if (templateId || taskData.isUseTemplate) {
+            const hasTemplates = await EntitlementService.hasFeature(companyId, 'TASK_TEMPLATES');
+            if (!hasTemplates) throw new Error('FEATURE_NOT_AVAILABLE_TEMPLATES');
+        }
+        if (templateId) {
+            const template = await TaskTemplate.findOne({ _id: templateId, companyId, isActive: true }).lean();
+            if (!template) throw AppError.unprocessable('Selected template was not found.');
+            // "Template hierarchy": the task inherits what it didn't set itself from the template.
+            if (settings?.enableTemplateHierarchy) {
+                await this.inheritFromTemplate(taskData, template, projectId, !!effectiveModuleId);
+            }
+        }
 
         // 4.5 Resolve initial stage and status
         let initialStageId = taskData.stageId;
         if (!initialStageId) {
+            await StageService.ensureDefaultStages(String(projectId));
             const defaultStage = await Stage.findOne({ projectId, isDefault: true }).lean();
             if (defaultStage) initialStageId = defaultStage._id;
         }
 
         let initialStatusId = taskData.statusId;
         if (!initialStatusId) {
+            await StatusService.ensureDefaultStatuses(String(companyId), userId);
             const defaultStatus = await Status.findOne({ companyId, isMaster: true, orderIndex: 1 }).lean();
             if (defaultStatus) initialStatusId = defaultStatus._id;
         }
 
-        // 5. Generate item number
+        if (isRecurring) {
+            const hasRecurring = await EntitlementService.hasFeature(companyId, 'RECURRING_TASKS');
+            if (!hasRecurring) throw new Error('FEATURE_NOT_AVAILABLE');
+        }
+
+        // 5. Generate item number (after every check, so failed requests don't burn numbers)
         const itemNumber = await this.getNextItemNumber(projectId);
         const taskNumber = String(itemNumber).padStart(3, '0');
 
-        if (taskData.templateId || recurrence?.templateId || taskData.isUseTemplate) {
-            const hasTemplates = await EntitlementService.hasFeature(companyId, 'TASK_TEMPLATES');
-            if (!hasTemplates) throw new Error('FEATURE_NOT_AVAILABLE');
-        }
+        const effectiveModuleForTask = effectiveModuleId || taskData.moduleId;
+        delete taskData.moduleId;
 
         if (isRecurring) {
-            // 6a. Recurring task — check entitlement first
-            const hasRecurring = await EntitlementService.hasFeature(companyId, 'RECURRING_TASKS');
-            if (!hasRecurring) throw new Error('FEATURE_NOT_AVAILABLE');
-
             const session = await mongoose.startSession();
             session.startTransaction();
             try {
                 // Recurrence fields take priority over task-level fields
                 const recModuleId = recurrence.moduleId && recurrence.moduleId !== 'general'
                     ? recurrence.moduleId
-                    : effectiveModuleId;
+                    : effectiveModuleForTask;
+                const notes = recurrence.notes?.length ? recurrence.notes : taskData.notes;
+                const startDateTime = new Date(recurrence.startDateTime);
 
                 const rule = new RecurringRule({
                     companyId,
                     projectId,
                     moduleId: recModuleId,
                     createdBy: userId,
-                    assignedToId: recurrence.assignedToId || assignedToId,
+                    assignedToId,
                     title: taskData.title,
                     priority: recurrence.priority || taskData.priority || 'MEDIUM',
                     taskType: recurrence.taskType || taskData.taskType || 'TASK',
                     criticality: recurrence.criticality || taskData.criticality || 'NON_CRITICAL',
                     estimatedTime: recurrence.estimatedTime || taskData.estimatedTime,
                     tags: recurrence.tags || taskData.tags,
-                    notes: recurrence.notes || taskData.notes,
+                    notes,
                     attachments: recurrence.attachments || [],
-                    checklist: recurrence.checklist || [],
+                    checklist: recurrence.checklist?.length ? recurrence.checklist : (taskData.checklist || []),
                     pattern: recurrence.pattern,
                     repeatEvery: recurrence.repeatEvery ?? 1,
                     daysOfWeek: recurrence.daysOfWeek,
                     dayOfMonth: recurrence.dayOfMonth,
                     month: recurrence.month,
-                    startDateTime: new Date(recurrence.startDateTime),
+                    startDateTime,
                     endDateTime: recurrence.endDateTime ? new Date(recurrence.endDateTime) : undefined,
                     maxOccurrences: recurrence.maxOccurrences,
-                    templateId: recurrence.templateId || taskData.templateId
+                    templateId,
+                    // The first task below is occurrence #1; the scheduler creates the rest.
+                    occurrenceCount: 1,
+                    lastGeneratedAt: new Date(),
                 });
+                this.refreshRuleSchedule(rule);
                 await rule.save({ session });
 
                 const task = new Task({
                     ...taskData,
+                    notes,
+                    checklist: recurrence.checklist?.length ? recurrence.checklist : taskData.checklist,
+                    startDate: taskData.startDate || startDateTime,
                     companyId,
                     projectId,
-                    moduleId: effectiveModuleId,
+                    moduleId: recModuleId,
                     stageId: initialStageId,
                     statusId: initialStatusId,
                     createdBy: userId,
                     assignedToId,
                     itemNumber,
                     taskNumber,
-                    isUseTemplate: !!taskData.templateId || !!recurrence.templateId,
-                    templateId: recurrence.templateId || taskData.templateId,
+                    isUseTemplate: !!templateId,
+                    templateId,
                     isRecurring: true,
                     recurringRuleId: rule._id
                 });
@@ -319,6 +380,7 @@ export class TaskService {
                     .populate('templateId', 'name')
                     .lean();
 
+                this.publishTaskCreated(companyId, userId, task, project.name);
                 await quotaReservation.commit();
                 return { task: this.mapTaskResponse(loadedTask, project.name), rule };
             } catch (error) {
@@ -332,14 +394,14 @@ export class TaskService {
                 ...taskData,
                 companyId,
                 projectId,
-                moduleId: effectiveModuleId,
+                moduleId: effectiveModuleForTask,
                 stageId: initialStageId,
                 statusId: initialStatusId,
                 createdBy: userId,
                 assignedToId,
                 itemNumber,
                 taskNumber,
-                isUseTemplate: !!taskData.templateId,
+                isUseTemplate: !!templateId,
                 isRecurring: false
             });
 
@@ -366,24 +428,177 @@ export class TaskService {
                 .populate('templateId', 'name')
                 .lean();
 
-            NotificationEventBus.getInstance().publish({
-                type: 'TASK_CREATED',
-                companyId,
-                actorId: userId,
-                entityId: task._id.toString(),
-                entityType: 'TASK',
-                projectId,
-                taskId: task._id.toString(),
-                metadata: {
-                    taskTitle: task.title,
-                    taskNumber: task.taskNumber || '',
-                    projectName: project.name,
-                },
-            });
+            this.publishTaskCreated(companyId, userId, task, project.name);
 
             await quotaReservation.commit();
             return { task: this.mapTaskResponse(loadedTask, project.name) };
         }
+        } catch (error) {
+            await quotaReservation.release();
+            throw error;
+        }
+    }
+
+    // ─── Create helpers ───────────────────────────────────────────────────────
+
+    private static publishTaskCreated(companyId: string, actorId: string, task: any, projectName: string) {
+        NotificationEventBus.getInstance().publish({
+            type: 'TASK_CREATED',
+            companyId: String(companyId),
+            actorId: String(actorId),
+            entityId: task._id.toString(),
+            entityType: 'TASK',
+            projectId: String(task.projectId),
+            taskId: task._id.toString(),
+            metadata: {
+                taskTitle: task.title,
+                taskNumber: task.taskNumber || '',
+                projectName,
+            },
+        });
+    }
+
+    /** Owner, project manager (in-charge) or team member of the project. */
+    private static async isProjectParticipant(project: any, userId: string): Promise<boolean> {
+        if (!Types.ObjectId.isValid(userId)) return false;
+        if (String(project.createdById) === String(userId)) return true;
+        const [inCharge, member] = await Promise.all([
+            ProjectInCharge.exists({ projectId: project._id, userId }),
+            ProjectTeamMember.exists({ projectId: project._id, userId }),
+        ]);
+        return !!inCharge || !!member;
+    }
+
+    /**
+     * Project setting "Team members can create tasks".
+     * Admins, the project owner and the project manager can always create tasks.
+     * Team members need the project setting ON and their own canCreateTasks flag.
+     */
+    private static async assertProjectAllowsTaskCreation(project: any, settings: any, companyId: string, userId: string) {
+        if (String(project.createdById) === String(userId)) return;
+        if (await ProjectService.isCompanyAdminUser(userId)) return;
+        if (await ProjectInCharge.exists({ projectId: project._id, userId })) return;
+
+        const projectAllows = settings?.allowTeamMembersToCreateTasks ?? true;
+        const membership = await ProjectTeamMember.findOne({ projectId: project._id, userId }).select('canCreateTasks').lean();
+        if (!projectAllows || (membership && membership.canCreateTasks === false)) {
+            throw new AppError('Only the project manager can create tasks in this project.', 403, { code: 'TEAM_TASK_CREATION_DISABLED' });
+        }
+    }
+
+    /** Module / sprint / release ids must belong to the same project and company (no cross-project links). */
+    private static async assertBelongsToProject(
+        companyId: string,
+        projectId: string,
+        ids: { moduleId?: string; recurrenceModuleId?: string; sprintId?: string | null; releaseId?: string | null }
+    ) {
+        const scope = { companyId, projectId };
+        const checks: Promise<void>[] = [];
+        const check = (id: string | null | undefined, model: any, label: string, extra: Record<string, unknown> = {}) => {
+            if (!id) return;
+            checks.push((async () => {
+                if (!Types.ObjectId.isValid(id) || !(await model.exists({ _id: id, ...scope, ...extra }))) {
+                    throw AppError.unprocessable(`${label} does not belong to this project.`);
+                }
+            })());
+        };
+        // Deleted modules are hidden (isActive: false) and can't be picked any more.
+        check(ids.moduleId, Module, 'Module', { isActive: true });
+        check(ids.recurrenceModuleId, Module, 'Module', { isActive: true });
+        check(ids.sprintId, Sprint, 'Sprint');
+        check(ids.releaseId, Release, 'Release');
+        await Promise.all(checks);
+    }
+
+    /**
+     * Project setting "Template hierarchy": a task created from a template inherits every field
+     * it did not set itself (module, notes, checklist, tags, estimate). Values typed in the form win.
+     */
+    private static async inheritFromTemplate(taskData: any, template: any, projectId: string, hasModule: boolean) {
+        if (!hasModule && template.moduleId && (await Module.exists({ _id: template.moduleId, projectId, isActive: true }))) {
+            taskData.moduleId = String(template.moduleId);
+        }
+        if (!taskData.notes?.length && template.notes?.length) {
+            taskData.notes = template.notes.map((n: any) => ({ content: n.content }));
+        }
+        if (!taskData.checklist?.length && template.checklist?.length) {
+            taskData.checklist = template.checklist.map((c: any) => ({ title: c.title, isCompleted: false }));
+        }
+        if (!taskData.tags?.length && template.tags?.length) taskData.tags = [...template.tags];
+        const est = taskData.estimatedTime;
+        if ((!est || (!est.hours && !est.minutes)) && (template.estimatedTime?.hours || template.estimatedTime?.minutes)) {
+            taskData.estimatedTime = { hours: template.estimatedTime.hours || 0, minutes: template.estimatedTime.minutes || 0 };
+        }
+        if (template.taskType && (!taskData.taskType || taskData.taskType === 'TASK')) taskData.taskType = template.taskType;
+    }
+
+    /**
+     * Creates the next task of a recurring rule (called by the recurring-task scheduler).
+     * Returns the created task, or null when the project is gone.
+     */
+    static async createRecurringInstance(rule: any, occurrenceAt: Date) {
+        const companyId = String(rule.companyId);
+        const projectId = String(rule.projectId);
+        const project = await Project.findOne({ _id: projectId, companyId, isArchived: false, deletedAt: null }).lean();
+        if (!project) return null;
+
+        const quotaReservation = await SubscriptionQuotaService.reserveQuota(companyId, 'tasks', 1, { projectId });
+        try {
+            // The assignee may have left the project since the rule was made: then leave it unassigned.
+            const assignedToId = rule.assignedToId && (await this.isProjectParticipant(project, String(rule.assignedToId)))
+                ? String(rule.assignedToId)
+                : undefined;
+            const moduleId = rule.moduleId && (await Module.exists({ _id: rule.moduleId, projectId })) ? rule.moduleId : undefined;
+
+            const [defaultStage, defaultStatus] = await Promise.all([
+                Stage.findOne({ projectId, isDefault: true }).select('_id').lean(),
+                Status.findOne({ companyId, isMaster: true, orderIndex: 1 }).select('_id').lean(),
+            ]);
+
+            const itemNumber = await this.getNextItemNumber(projectId);
+            const task = await Task.create({
+                companyId,
+                projectId,
+                moduleId,
+                title: rule.title,
+                priority: rule.priority || 'MEDIUM',
+                taskType: rule.taskType || 'TASK',
+                criticality: rule.criticality || 'NON_CRITICAL',
+                estimatedTime: rule.estimatedTime,
+                tags: rule.tags || [],
+                notes: (rule.notes || []).map((n: any) => ({ content: n.content })),
+                attachments: (rule.attachments || []).map((a: any) => ({
+                    fileName: a.fileName, fileUrl: a.fileUrl, fileType: a.fileType, fileSize: a.fileSize, uploadedById: a.uploadedById,
+                })),
+                checklist: (rule.checklist || []).map((c: any) => ({ title: c.title, isCompleted: false })),
+                startDate: occurrenceAt,
+                stageId: defaultStage?._id,
+                statusId: defaultStatus?._id,
+                createdBy: rule.createdBy,
+                assignedToId,
+                itemNumber,
+                taskNumber: String(itemNumber).padStart(3, '0'),
+                isUseTemplate: !!rule.templateId,
+                templateId: rule.templateId,
+                isRecurring: true,
+                recurringRuleId: rule._id,
+            });
+
+            if (assignedToId) {
+                const assignedUser = await User.findById(assignedToId).select('name').lean();
+                await TaskAssignment.create({
+                    companyId,
+                    projectId,
+                    taskId: task._id,
+                    assignedToId,
+                    assignedToName: assignedUser?.name || '',
+                    assignedById: rule.createdBy,
+                });
+            }
+
+            this.publishTaskCreated(companyId, String(rule.createdBy), task, project.name);
+            await quotaReservation.commit();
+            return task;
         } catch (error) {
             await quotaReservation.release();
             throw error;
@@ -401,8 +616,9 @@ export class TaskService {
             if (!canAccess) throw new Error('PERMISSION_DENIED');
         }
 
-        const page = Number(query.page) || 1;
-        const pageSize = Number(query.pageSize || query.limit) || 50;
+        const page = Math.max(1, Number(query.page) || 1);
+        // Capped so one request cannot pull an unbounded list; the web client pages through.
+        const pageSize = Math.min(200, Math.max(1, Number(query.pageSize || query.limit) || 50));
         const skip = (page - 1) * pageSize;
 
         const isArchived = query.isArchived !== undefined
@@ -416,6 +632,9 @@ export class TaskService {
 
         if (query.stageId) filter.stageId = query.stageId;
         if (query.statusId) filter.statusId = query.statusId;
+        // Module filter: a module id, or "none" for tasks without a module.
+        if (query.moduleId === 'none') filter.moduleId = null;
+        else if (typeof query.moduleId === 'string' && Types.ObjectId.isValid(query.moduleId)) filter.moduleId = new Types.ObjectId(query.moduleId);
         if (query.priority) filter.priority = query.priority;
         if (query.assignedToId) filter.assignedToId = query.assignedToId;
         if (query.assignee) filter.assignedToId = query.assignee;
@@ -433,7 +652,11 @@ export class TaskService {
         }
         if (query.dueDate) filter.dueDate = new Date(query.dueDate);
         if (query.isRecurring !== undefined) filter.isRecurring = query.isRecurring;
-        if (query.search) filter.title = { $regex: query.search, $options: 'i' };
+        if (typeof query.search === 'string' && query.search.trim()) {
+            // Escaped: the search text is matched literally, not as a regex.
+            const safe = query.search.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            filter.title = { $regex: safe, $options: 'i' };
+        }
 
         const [tasks, total] = await Promise.all([
             Task.find(filter)
@@ -492,7 +715,7 @@ export class TaskService {
         if (query.stageId) filter.stageId = query.stageId;
         if (query.priority) filter.priority = query.priority;
         if (query.assignedToId) filter.assignedToId = query.assignedToId;
-        if (query.search) filter.title = { $regex: query.search, $options: 'i' };
+        if (query.search) filter.title = buildSearchRegex(query.search);
 
         const [tasks, total] = await Promise.all([
             Task.find(filter)
@@ -527,7 +750,7 @@ export class TaskService {
     }
 
     // ─── Get Task by ID ───────────────────────────────────────────────────────
-    static async getTaskById(taskId: string, companyId: string) {
+    static async getTaskById(taskId: string, companyId: string, userId?: string) {
         const task = await Task.findOne({ _id: taskId, isArchived: false })
             .populate('assignedToId', 'name email avatar')
             .populate('createdBy', 'name email avatar')
@@ -542,6 +765,11 @@ export class TaskService {
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
 
+        // Only the project's members (and company admins) can open its tasks.
+        if (userId && !(await ProjectService.canAccessProject(companyId, userId, String(task.projectId)))) {
+            throw new Error('PERMISSION_DENIED');
+        }
+
         return this.mapTaskResponse(task, project.name);
     }
 
@@ -554,6 +782,14 @@ export class TaskService {
         if (!project) throw new Error('PROJECT_NOT_FOUND');
 
         const { isRecurring, recurrence, ...taskData } = data;
+
+        // Project setting "Delivery date is required on tasks": it can be changed but not cleared.
+        if ('deliveryDate' in taskData && !taskData.deliveryDate && !task.isRecurring) {
+            const settings = await ProjectSettings.findOne({ projectId: task.projectId }).select('deliveryDateMandatory').lean();
+            if (settings?.deliveryDateMandatory) {
+                throw AppError.unprocessable('This project requires a delivery date on every task.', { code: 'DELIVERY_DATE_REQUIRED' });
+            }
+        }
 
         if (data.assignedToId) {
             const isOwner = project.createdById.toString() === data.assignedToId;
@@ -596,8 +832,12 @@ export class TaskService {
                     daysOfWeek: recurrence?.daysOfWeek,
                     dayOfMonth: recurrence?.dayOfMonth,
                     startDateTime: recurrence?.startDateTime ? new Date(recurrence.startDateTime) : new Date(),
-                    endDateTime: recurrence?.endDateTime ? new Date(recurrence.endDateTime) : undefined
+                    endDateTime: recurrence?.endDateTime ? new Date(recurrence.endDateTime) : undefined,
+                    // This existing task counts as the first occurrence.
+                    occurrenceCount: 1,
+                    lastGeneratedAt: new Date(),
                 });
+                this.refreshRuleSchedule(newRule);
                 task.isRecurring = true;
                 task.recurringRuleId = newRule._id as Types.ObjectId;
                 createdNewRule = true;
@@ -629,11 +869,35 @@ export class TaskService {
                     assignedToId: pick(recurrence.assignedToId, existingRule.assignedToId),
                     moduleId: pick(recurrence.moduleId, existingRule.moduleId)
                 });
+                this.refreshRuleSchedule(existingRule);
                 await existingRule.save();
             }
         }
 
+        const previousAssigneeId = task.assignedToId ? String(task.assignedToId) : null;
+        const previousReleaseId = task.releaseId ? String(task.releaseId) : null;
+        const previousStageId = task.stageId ? String(task.stageId) : null;
+        const previousProgress = task.progress ?? 0;
         Object.assign(task, taskData);
+
+        // Moving a task to a "Completed" stage finishes it (100%), the same as dropping it in the
+        // sprint board's Completed column, so sprints and releases count it as done. Moving it out
+        // of a completed stage reopens it. A progress the user changed in the same edit wins.
+        const progressChanged = taskData.progress !== undefined && Number(taskData.progress) !== previousProgress;
+        if (taskData.stageId && String(taskData.stageId) !== previousStageId && !progressChanged) {
+            const [newStage, oldStage] = await Promise.all([
+                Stage.findById(taskData.stageId).select('name').lean(),
+                previousStageId ? Stage.findById(previousStageId).select('name').lean() : null,
+            ]);
+            const isDoneName = (name?: string) => /^(completed|done)$/i.test((name || '').trim());
+            if (isDoneName((newStage as any)?.name)) {
+                task.progress = 100;
+                task.completedDate = new Date();
+            } else if (isDoneName((oldStage as any)?.name) && task.progress === 100) {
+                task.progress = 50;
+                task.completedDate = undefined;
+            }
+        }
 
         if (createdNewRule) {
             const session = await mongoose.startSession();
@@ -652,41 +916,41 @@ export class TaskService {
             await task.save();
         }
 
+        // A finished, reopened, added or removed task can change whether its release is ready to ship.
+        {
+            const { ReleaseService } = await import('../releases/release.service.js');
+            const releaseIds = new Set([previousReleaseId, task.releaseId ? String(task.releaseId) : null].filter(Boolean) as string[]);
+            for (const rid of releaseIds) {
+                await ReleaseService.syncReadiness(companyId, String(task.projectId), rid, userId).catch(() => {});
+            }
+        }
+
+        // Reassignment used to be silent: tell the new assignee (not when assigning yourself).
+        const newAssigneeId = task.assignedToId ? String(task.assignedToId) : null;
+        if (newAssigneeId && newAssigneeId !== previousAssigneeId && newAssigneeId !== userId) {
+            NotificationEventBus.getInstance().publish({
+                type: 'TASK_ASSIGNED',
+                companyId,
+                actorId: userId,
+                recipientIds: [newAssigneeId],
+                entityId: String(task._id),
+                entityType: 'TASK',
+                projectId: String(task.projectId),
+                taskId: String(task._id),
+                metadata: {
+                    taskName: task.title,
+                    taskTitle: task.title,
+                    taskNumber: task.taskNumber || '',
+                    projectName: (project as any).name,
+                },
+            });
+        }
+
         return task;
     }
 
-    // ─── Soft Delete Task ─────────────────────────────────────────────────────
-    static async deleteTask(taskId: string, companyId: string) {
-        const task = await Task.findOne({ _id: taskId, isArchived: false });
-        if (!task) throw new Error('TASK_NOT_FOUND');
-        const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
-        if (!project) throw new Error('PROJECT_NOT_FOUND');
-
-        task.isArchived = true;
-        task.isActive = false;
-        await task.save();
-
-        if (task.recurringRuleId) {
-            await RecurringRule.updateOne({ _id: task.recurringRuleId }, { isActive: false });
-        }
-        return true;
-    }
-
-    // ─── Archive Task ─────────────────────────────────────────────────────────
-    static async archiveTask(taskId: string, companyId: string, userId: string) {
-        if (!Types.ObjectId.isValid(taskId)) throw new Error('TASK_NOT_FOUND');
-
-        const task = await Task.findOne({ _id: taskId, companyId });
-        if (!task) throw new Error('TASK_NOT_FOUND');
-        if (task.isArchived) throw new Error('TASK_ALREADY_ARCHIVED');
-
-        const project = await Project.findOne({ _id: task.projectId, companyId }).lean();
-        if (!project) throw new Error('PROJECT_NOT_FOUND');
-
-        const canAccess = await ProjectService.canAccessProject(companyId, userId, task.projectId.toString());
-        if (!canAccess) throw new Error('PERMISSION_DENIED');
-
-        // Stop active time tracking sessions
+    /** Ends any running/paused time-tracking sessions on a task (used by archive and delete). */
+    private static async stopActiveTracking(taskId: string, companyId: string) {
         const now = new Date();
         const sessions = await TimeTracking.find({
             taskId,
@@ -707,6 +971,68 @@ export class TaskService {
             session.endedAt = now;
             await session.save();
         }
+    }
+
+    // ─── Soft Delete Task ─────────────────────────────────────────────────────
+    /**
+     * Only the task's creator or a company admin may delete it, and a reason is
+     * required. The task is hidden everywhere (soft delete plugin) and a company
+     * admin can restore it from Settings → Deleted Items.
+     */
+    static async deleteTask(taskId: string, companyId: string, actor: { userId: string; role: string }, rawReason: unknown) {
+        if (!Types.ObjectId.isValid(taskId)) throw new Error('TASK_NOT_FOUND');
+        const reason = requireDeleteReason(rawReason);
+
+        const task = await Task.findOne({ _id: taskId, companyId });
+        if (!task) throw new Error('TASK_NOT_FOUND');
+        const project = await Project.findOne({ _id: task.projectId, companyId }).select('name').lean();
+        if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+        if (!isCompanyAdminRole(actor.role) && String(task.createdBy) !== actor.userId) {
+            throw AppError.forbidden('Only the person who created this task or a company admin can delete it.');
+        }
+
+        await this.stopActiveTracking(taskId, companyId);
+        if (task.recurringRuleId) {
+            await RecurringRule.updateOne({ _id: task.recurringRuleId }, { isActive: false });
+        }
+
+        task.deletedAt = new Date();
+        task.deletedById = new Types.ObjectId(actor.userId);
+        task.deleteReason = reason;
+        task.isArchived = true;
+        task.isActive = false;
+        await task.save();
+
+        await DeletionLogService.record({
+            companyId,
+            entityType: 'TASK',
+            entityId: taskId,
+            entityName: task.taskNumber ? `${task.taskNumber} · ${task.title}` : task.title,
+            projectId: String(task.projectId),
+            projectName: (project as any).name,
+            actor,
+            reason,
+        });
+        return true;
+    }
+
+    // ─── Archive Task ─────────────────────────────────────────────────────────
+    static async archiveTask(taskId: string, companyId: string, userId: string) {
+        if (!Types.ObjectId.isValid(taskId)) throw new Error('TASK_NOT_FOUND');
+
+        const task = await Task.findOne({ _id: taskId, companyId });
+        if (!task) throw new Error('TASK_NOT_FOUND');
+        if (task.isArchived) throw new Error('TASK_ALREADY_ARCHIVED');
+
+        const project = await Project.findOne({ _id: task.projectId, companyId }).lean();
+        if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+        const canAccess = await ProjectService.canAccessProject(companyId, userId, task.projectId.toString());
+        if (!canAccess) throw new Error('PERMISSION_DENIED');
+
+        // Stop active time tracking sessions
+        await this.stopActiveTracking(taskId, companyId);
 
         if (task.recurringRuleId) {
             await RecurringRule.updateOne({ _id: task.recurringRuleId }, { isActive: false });
@@ -875,8 +1201,24 @@ export class TaskService {
             assignedToId: pick(recurrence.assignedToId, rule.assignedToId),
             moduleId: pick(recurrence.moduleId, rule.moduleId)
         });
+        this.refreshRuleSchedule(rule);
         await rule.save();
         return rule;
+    }
+
+    /**
+     * Recomputes when the scheduler should create the next task after the rule's timing changed.
+     * Never schedules in the past (no flood of catch-up tasks), and turns the rule off once it has ended.
+     */
+    static refreshRuleSchedule(rule: any) {
+        const from = new Date(Math.max(
+            new Date(rule.startDateTime).getTime(),
+            rule.lastGeneratedAt ? new Date(rule.lastGeneratedAt).getTime() : 0,
+            Date.now()
+        ));
+        const next = computeNextOccurrence(rule, from);
+        rule.nextOccurrence = next ?? undefined;
+        rule.isActive = !!next;
     }
 
     static async deleteTaskRecurrence(taskId: string, companyId: string) {

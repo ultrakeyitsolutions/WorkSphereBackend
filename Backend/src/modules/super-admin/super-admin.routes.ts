@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { authenticate } from '../../middleware/auth.middleware';
 import { authorizeRoles, authorizePermissions } from '../../middleware/authorization.middleware';
 import { CompanyController } from './companies/company.controller';
@@ -10,15 +9,10 @@ import subscriptionRoutes from './subscriptions/subscription.routes';
 import auditLogRouter from '../audit-logs/audit-log.routes';
 import storageRouter from './storage/storage-config.routes';
 import { superAdminCompanyBrandingRouter } from './white-label/white-label.routes';
+import { uploadSingle } from '../../middleware/upload.middleware';
 
 const router = Router();
 
-const logoUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: {
-        fileSize: 5 * 1024 * 1024, // 5MB
-    },
-});
 
 
 // ─── Super-Admin Guard Pipeline ───────────────────────────────────────────────
@@ -46,6 +40,19 @@ router.get(
 
 // ── Company Management Routes ─────────────────────────────────────────────────
 const companiesRouter = Router();
+
+// Must be registered before '/:companyId' so the path isn't read as an id.
+companiesRouter.get(
+    '/subdomain-availability',
+    authorizePermissions('COMPANY_READ'),
+    CompanyController.subdomainAvailability
+);
+
+companiesRouter.patch(
+    '/:companyId/subdomain',
+    authorizePermissions('COMPANY_UPDATE'),
+    CompanyController.changeSubdomain
+);
 
 companiesRouter.get(
     '/:companyId',
@@ -86,14 +93,14 @@ companiesRouter.post(
 companiesRouter.post(
     '/upload-logo',
     authorizePermissions('COMPANY_CREATE'),
-    logoUpload.single('file'),
+    ...uploadSingle('file'),
     CompanyController.uploadLogo
 );
 
 companiesRouter.post(
     '/:companyId/logo',
     authorizePermissions('COMPANY_UPDATE'),
-    logoUpload.single('file'),
+    ...uploadSingle('file'),
     CompanyController.uploadLogo
 );
 

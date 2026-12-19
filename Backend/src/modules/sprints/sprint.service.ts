@@ -1,10 +1,14 @@
-import { Types } from 'mongoose';
+﻿import { Types } from 'mongoose';
 import { Sprint } from './sprint.model';
 import { SprintStatus } from './sprint.types';
 import { Project } from '../companyadmin/projects/project.model';
 import { ProjectService } from '../companyadmin/projects/project.service';
 import { Task } from '../tasks/task.model';
-import { Release } from '../releases/release.model';
+import { Stage } from '../tasks/stage.model';
+import { StageService } from '../tasks/stage.service';
+import { StatusService } from '../tasks/status.service';
+import { Status } from '../tasks/status.model';
+import { ReleaseService } from '../releases/release.service';
 import { AppError } from '../../utils/AppError';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
@@ -436,6 +440,8 @@ export class SprintService {
         });
 
         if (!sprint) throw AppError.notFound('Sprint not found');
+        if (sprint.status === SprintStatus.COMPLETED) throw AppError.conflict('This sprint is already completed');
+        if (sprint.status !== SprintStatus.ACTIVE) throw AppError.conflict('Only an active sprint can be completed. Start it first.');
 
         sprint.status = SprintStatus.COMPLETED;
         sprint.updatedBy = new Types.ObjectId(userId);
@@ -464,6 +470,21 @@ export class SprintService {
         const total = taskStats[0]?.total || 0;
         const done = taskStats[0]?.done || 0;
         const remaining = Math.max(0, total - done);
+
+        // Unfinished tasks go back to the backlog (no sprint) so they can be planned into the next sprint.
+        // Finished tasks stay in this sprint as its record.
+        if (remaining > 0) {
+            await Task.updateMany(
+                {
+                    projectId: new Types.ObjectId(projectId),
+                    companyId: new Types.ObjectId(companyId),
+                    sprintId: new Types.ObjectId(sprintId),
+                    isArchived: false,
+                    progress: { $ne: 100 },
+                },
+                { $set: { sprintId: null } }
+            );
+        }
 
         AuditLogService.log({
             action: AuditAction.SPRINT_COMPLETED,
@@ -494,6 +515,7 @@ export class SprintService {
                 total,
                 done,
                 remaining,
+                movedToBacklog: remaining,
             },
         };
     }
@@ -587,18 +609,23 @@ export class SprintService {
             filter.priority = query.priority;
         }
 
-        // Kanban named status filter support (TODO, IN_PROGRESS, ON_HOLD, DONE)
+        // Board column filter (TODO, IN_PROGRESS, ON_HOLD, DONE), using the same rule as the sprint board:
+        // 100% progress or a "Completed" stage is done; otherwise the task's stage decides the column.
         if (query.status) {
-            const normalized = query.status.toUpperCase().replace(/\s+/g, '_');
-            if (normalized === 'DONE' || normalized === 'COMPLETED') {
-                filter.progress = 100;
-            } else if (normalized === 'TODO' || normalized === 'NEW' || normalized === 'BACKLOG') {
-                filter.$or = [{ progress: 0 }, { progress: { $exists: false } }, { progress: null }];
-            } else if (normalized === 'IN_PROGRESS') {
-                filter.progress = { $gt: 0, $lt: 100 };
-            } else if (normalized === 'ON_HOLD' || normalized === 'HOLD' || normalized === 'REVIEW') {
-                // Look for stages/statuses with Hold or Review
-                filter.progress = { $lt: 100 };
+            const column = SprintService.boardColumnOf(query.status.trim().toUpperCase());
+            if (column) {
+                const stageIdsFor = async (names: string[]) =>
+                    (await Stage.find({ projectId: new Types.ObjectId(projectId), name: SprintService.nameRegex(names) }).select('_id').lean()).map((s) => s._id);
+                const [doneIds, progressIds, holdIds] = await Promise.all([
+                    stageIdsFor(['Completed', 'Done']),
+                    stageIdsFor(['In Progress', 'In-Progress', 'Doing']),
+                    stageIdsFor(['Hold', 'On Hold', 'Paused']),
+                ]);
+                const notDone = { progress: { $ne: 100 }, stageId: { $nin: doneIds } };
+                if (column === 'DONE') filter.$or = [{ progress: 100 }, { stageId: { $in: doneIds } }];
+                else if (column === 'IN_PROGRESS') Object.assign(filter, { progress: notDone.progress }, { stageId: { $in: progressIds } });
+                else if (column === 'HOLD') Object.assign(filter, { progress: notDone.progress }, { stageId: { $in: holdIds } });
+                else Object.assign(filter, { progress: notDone.progress }, { stageId: { $nin: [...doneIds, ...progressIds, ...holdIds] } });
             }
         }
 
@@ -721,8 +748,8 @@ export class SprintService {
                                 {
                                     $and: [
                                         { $lt: ['$progress', 100] },
-                                        { $ne: ['$dueDate', null] },
-                                        { $lt: ['$dueDate', now] },
+                                        { $ne: [{ $ifNull: ['$dueDate', { $ifNull: ['$deliveryDate', null] }] }, null] },
+                                        { $lt: [{ $ifNull: ['$dueDate', { $ifNull: ['$deliveryDate', null] }] }, now] },
                                     ],
                                 },
                                 1,
@@ -773,6 +800,56 @@ export class SprintService {
             estimatedHours: Number((stats.totalEstimatedHours || 0).toFixed(2)),
             actualHours: Number((stats.actualHours || 0).toFixed(2)),
         };
+    }
+
+    /** Board column for a status sent by the sprint board (null = custom value, leave stage/status alone). */
+    private static boardColumnOf(rawStatus: string): 'TODO' | 'IN_PROGRESS' | 'HOLD' | 'DONE' | null {
+        const s = rawStatus.replace(/[\s-]+/g, '_');
+        if (s === 'DONE' || s === 'COMPLETED') return 'DONE';
+        if (s === 'TODO' || s === 'NEW' || s === 'BACKLOG') return 'TODO';
+        if (s === 'IN_PROGRESS') return 'IN_PROGRESS';
+        if (s === 'ON_HOLD' || s === 'HOLD' || s === 'REVIEW') return 'HOLD';
+        return null;
+    }
+
+    private static nameRegex(names: string[]) {
+        return { $in: names.map((n) => new RegExp(`^${n}$`, 'i')) };
+    }
+
+    /** The project's stage for a board column (default stages: New, In Progress, Hold, Completed, Paused). */
+    private static async findStageForColumn(projectId: string, column: 'TODO' | 'IN_PROGRESS' | 'HOLD' | 'DONE') {
+        await StageService.ensureDefaultStages(projectId);
+        const projectObjId = new Types.ObjectId(projectId);
+        const names: Record<typeof column, string[]> = {
+            TODO: ['New', 'To Do', 'Todo', 'Backlog'],
+            IN_PROGRESS: ['In Progress', 'In-Progress', 'Doing'],
+            HOLD: ['Hold', 'On Hold', 'Paused'],
+            DONE: ['Completed', 'Done'],
+        };
+        const byName = await Stage.findOne({ projectId: projectObjId, isActive: true, name: this.nameRegex(names[column]) })
+            .select('_id')
+            .lean();
+        if (byName || column !== 'TODO') return byName;
+        return Stage.findOne({ projectId: projectObjId, isActive: true, isDefault: true }).select('_id').lean();
+    }
+
+    /** The company's status for a board column (default statuses: New, In Progress, Completed, Archive; Hold → In Progress). */
+    private static async findStatusForColumn(companyId: string, column: 'TODO' | 'IN_PROGRESS' | 'HOLD' | 'DONE', userId?: string) {
+        await StatusService.ensureDefaultStatuses(companyId, userId);
+        const names: Record<typeof column, string[]> = {
+            TODO: ['New', 'To Do', 'Todo'],
+            IN_PROGRESS: ['In Progress', 'In-Progress'],
+            HOLD: ['Hold', 'On Hold', 'In Progress'],
+            DONE: ['Completed', 'Done'],
+        };
+        // Try names in order, so "Hold" wins over the "In Progress" fallback when a company has both.
+        for (const name of names[column]) {
+            const found = await Status.findOne({ companyId: new Types.ObjectId(companyId), isActive: true, name: this.nameRegex([name]) })
+                .select('_id')
+                .lean();
+            if (found) return found;
+        }
+        return null;
     }
 
     /**
@@ -830,12 +907,21 @@ export class SprintService {
 
         task.progress = targetProgress;
 
-        // Stage / Status mapping if IDs provided
+        // Move the task's real stage and status with the board column. The board (and the task
+        // screens) read the stage, so changing only `progress` made cards jump back to "To Do"
+        // on the next reload. Explicit ids from the caller still win.
+        const column = SprintService.boardColumnOf(rawStatus);
         if (data.stageId && Types.ObjectId.isValid(data.stageId)) {
             task.stageId = new Types.ObjectId(data.stageId);
+        } else if (column) {
+            const stage = await SprintService.findStageForColumn(projectId, column);
+            if (stage) task.stageId = stage._id as Types.ObjectId;
         }
         if (data.statusId && Types.ObjectId.isValid(data.statusId)) {
             task.statusId = new Types.ObjectId(data.statusId);
+        } else if (column) {
+            const status = await SprintService.findStatusForColumn(companyId, column, userId);
+            if (status) task.statusId = status._id as Types.ObjectId;
         }
 
         await task.save();
@@ -874,66 +960,9 @@ export class SprintService {
             },
         });
 
-        // 3. If task is part of a release, recalculate release progress and update readiness
+        // 3. Keep the task's release "Ready to ship" state in step (both ways).
         if (task.releaseId) {
-            const releaseIdStr = task.releaseId.toString();
-            const releaseStats = await Task.aggregate([
-                {
-                    $match: {
-                        projectId: new Types.ObjectId(projectId),
-                        releaseId: task.releaseId,
-                        isArchived: false,
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        total: { $sum: 1 },
-                        completed: {
-                            $sum: { $cond: [{ $eq: ['$progress', 100] }, 1, 0] },
-                        },
-                    },
-                },
-            ]);
-
-            const relTotal = releaseStats[0]?.total || 0;
-            const relCompleted = releaseStats[0]?.completed || 0;
-
-            if (relTotal > 0 && relCompleted === relTotal) {
-                // Mark release as READY_TO_SHIP if currently PLANNED or IN_PROGRESS
-                const release = await Release.findOne({
-                    _id: task.releaseId,
-                    projectId: new Types.ObjectId(projectId),
-                    companyId: new Types.ObjectId(companyId),
-                });
-
-                if (release && (release.status === 'PLANNED' || release.status === 'IN_PROGRESS')) {
-                    release.status = 'READY_TO_SHIP' as any;
-                    await release.save();
-
-                    AuditLogService.log({
-                        action: AuditAction.RELEASE_READY,
-                        actorId: userId,
-                        companyId,
-                        metadata: { projectId, releaseId: releaseIdStr, version: release.version },
-                        description: `Release "${release.name}" (${release.version}) has 100% completed tasks and is READY_TO_SHIP`,
-                    });
-
-                    NotificationEventBus.getInstance().publish({
-                        type: 'RELEASE_READY',
-                        companyId,
-                        actorId: userId,
-                        projectId,
-                        entityId: releaseIdStr,
-                        entityType: 'RELEASE',
-                        metadata: {
-                            releaseName: release.name,
-                            version: release.version,
-                            projectId,
-                        },
-                    });
-                }
-            }
+            await ReleaseService.syncReadiness(companyId, projectId, task.releaseId, userId);
         }
 
         const loadedTask = await Task.findById(task._id)

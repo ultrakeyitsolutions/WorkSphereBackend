@@ -54,8 +54,18 @@ export interface ICompanyThemePalette {
 
 export type PaletteKey = keyof ICompanyThemePalette;
 
+/** Raw brand colours a company chooses. Text colours apply to light mode only. */
+export interface ICompanyBrand {
+    primary: string;
+    secondary: string;
+    text?: string | null;
+    textSecondary?: string | null;
+}
+
 export interface ICompanyThemeConfig {
     version: number;
+    /** Raw brand input; null when the company never set one (the app then uses WorkSphere defaults). */
+    brand?: ICompanyBrand | null;
     light: ICompanyThemePalette;
     dark: ICompanyThemePalette;
     updatedAt?: Date;
@@ -75,6 +85,7 @@ export interface ICompanyThemeConfig {
 export type ThemeMode = 'light' | 'dark';
 
 export interface UpdateThemeDto {
+    brand?: ICompanyBrand;
     light?: Partial<ICompanyThemePalette> | Record<string, string>;
     dark?: Partial<ICompanyThemePalette> | Record<string, string>;
     theme?: {

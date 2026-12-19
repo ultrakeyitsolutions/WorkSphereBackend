@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { ITenantMembershipDocument, TenantMemberStatus } from './white-label.types';
+import { authContextInvalidationPlugin } from '../../../services/auth-context-cache.service';
 
 const tenantMembershipSchema = new Schema<ITenantMembershipDocument>(
     {
@@ -53,6 +54,9 @@ const tenantMembershipSchema = new Schema<ITenantMembershipDocument>(
 tenantMembershipSchema.index({ tenantId: 1, userId: 1 }, { unique: true });
 tenantMembershipSchema.index({ companyId: 1, userId: 1 }, { unique: true });
 tenantMembershipSchema.index({ tenantId: 1, status: 1 });
+
+// Keep the per-request auth cache in sync with membership status changes.
+tenantMembershipSchema.plugin(authContextInvalidationPlugin('membership'));
 
 export const TenantMembership = model<ITenantMembershipDocument>(
     'TenantMembership',

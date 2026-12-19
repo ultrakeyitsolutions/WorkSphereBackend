@@ -1,6 +1,6 @@
 import mongoose, { Types } from 'mongoose';
 import { TimezoneUtils } from '../../attendance/utils/timezone.utils';
-import { Holiday } from '../../attendance/holiday.model';
+import { HolidayResolver } from '../../attendance/holiday-resolver';
 import { AttendanceCalculationService } from '../../attendance/attendance-calculation.service';
 import { EmployeeShiftAssignmentService } from '../../shifts/employee-shift-assignment.service';
 import { CompanyLeavePolicy } from './leave-policy.model';
@@ -53,31 +53,42 @@ export class LeaveCalculatorService {
         const dates = TimezoneUtils.getDateRangeArray(startDate, endDate);
         const monthMap: Record<string, string[]> = {};
 
-        // Fetch company holidays in the date range if policy excludes holidays
-        let holidayDates = new Set<string>();
-        if (!policy.countHolidays && mongoose.connection.readyState === 1) {
+        const dbReady = mongoose.connection.readyState === 1;
+        const hasEmployee = !!employeeId && Types.ObjectId.isValid(employeeId);
+
+        // The shift of each day in the range (a shift change inside the leave is respected)
+        let shiftsByDay = new Map<string, any>();
+        if (hasEmployee && dbReady && !policy.countWeekends) {
             try {
-                const holidays = await Holiday.find({
-                    companyId: new Types.ObjectId(companyId),
-                    date: { $gte: startDate, $lte: endDate },
-                }).select('date').lean();
-                holidayDates = new Set(holidays.map((h) => h.date));
+                shiftsByDay = await EmployeeShiftAssignmentService.resolveShiftsForRange(companyId, employeeId, startDate, endDate);
             } catch {
-                holidayDates = new Set();
+                shiftsByDay = new Map();
             }
         }
 
-        // Resolve employee shift schedule if employeeId is available
-        let resolvedShift: any = null;
-        if (employeeId && Types.ObjectId.isValid(employeeId) && mongoose.connection.readyState === 1) {
+        // Full-day holidays that apply to this person (scope, optional picks and yearly repeats included).
+        // Half-day holidays still cost leave for the working half, so they are not skipped.
+        // WORKING_DAY entries turn a week-off into a working day.
+        const holidayDates = new Set<string>();
+        const workingDayDates = new Set<string>();
+        if (dbReady) {
             try {
-                resolvedShift = await EmployeeShiftAssignmentService.resolveEmployeeShift(
-                    companyId,
-                    employeeId,
-                    new Date(`${startDate}T12:00:00Z`)
-                );
+                if (hasEmployee) {
+                    const days = await HolidayResolver.forEmployeeRange(companyId, employeeId, startDate, endDate, (d) => shiftsByDay.get(d)?.shiftId || null);
+                    days.forEach((day, d) => {
+                        if (day.holiday && !day.holiday.isHalfDay) holidayDates.add(d);
+                        if (day.workingDay) workingDayDates.add(d);
+                    });
+                } else {
+                    const list = await HolidayResolver.loadRange(companyId, startDate, endDate);
+                    for (const d of new Set(list.map((h) => h.date))) {
+                        const day = HolidayResolver.pick(list, d, null);
+                        if (day.holiday && !day.holiday.isHalfDay) holidayDates.add(d);
+                        if (day.workingDay) workingDayDates.add(d);
+                    }
+                }
             } catch {
-                resolvedShift = null;
+                // Holidays unavailable → count every day (safer than silently skipping)
             }
         }
 
@@ -88,17 +99,13 @@ export class LeaveCalculatorService {
             }
 
             // Check weekend/week-off exclusion
-            if (!policy.countWeekends) {
-                if (resolvedShift) {
-                    const isWeekOff = AttendanceCalculationService.resolveWeekOff(dateStr, resolvedShift);
-                    if (isWeekOff) {
-                        continue;
-                    }
-                } else {
-                    const dayOfWeek = TimezoneUtils.getDayOfWeekFromDateString(dateStr);
-                    if (dayOfWeek === 6 || dayOfWeek === 7) {
-                        continue;
-                    }
+            if (!policy.countWeekends && !workingDayDates.has(dateStr)) {
+                const dayShift = shiftsByDay.get(dateStr);
+                const isWeekOff = dayShift
+                    ? AttendanceCalculationService.resolveWeekOff(dateStr, dayShift)
+                    : [6, 7].includes(TimezoneUtils.getDayOfWeekFromDateString(dateStr));
+                if (isWeekOff) {
+                    continue;
                 }
             }
 
@@ -458,6 +465,9 @@ export class LeaveCalculatorService {
 
         const lopPolicy = await this.resolveLopPolicy(companyId, dateStr, employeeId);
 
+        // Automatic calculation switched off: the admin sets each amount by hand.
+        if (lopPolicy.isAutoCalculationEnabled === false) return 0;
+
         if (lopPolicy.calculationMethod === 'FIXED_AMOUNT') {
             const raw = lopDays * lopPolicy.fixedDailyAmount;
             return this.roundAmount(raw, lopPolicy.roundingRule);
@@ -469,7 +479,7 @@ export class LeaveCalculatorService {
 
         if (!monthlySalary || monthlySalary <= 0) {
             // If no explicit employee salary configured, fallback gracefully to fixed daily amount
-            const fallbackRaw = lopDays * (lopPolicy.fixedDailyAmount || 1000);
+            const fallbackRaw = lopDays * (lopPolicy.fixedDailyAmount || 0);
             return this.roundAmount(fallbackRaw, lopPolicy.roundingRule);
         }
 

@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { IUserDocument } from './user.types';
+import { authContextInvalidationPlugin } from '../../services/auth-context-cache.service';
 import '../roles/role.model';
 import '../super-admin/companies/company.model';
 
@@ -30,6 +31,9 @@ const userSchema = new Schema<IUserDocument>(
         password: {
             type: String,
             required: true,
+            // Never loaded unless asked for with .select('+password'), so the
+            // hash can't leak through a populate or an API response.
+            select: false,
         },
         role: {
             type: Schema.Types.ObjectId,
@@ -120,6 +124,12 @@ const userSchema = new Schema<IUserDocument>(
 );
 
 userSchema.index({ email: 1, isDeleted: 1 });
+// Company-scoped user queries (member counts, overviews, exports) — without it
+// every one of them scans the whole users collection.
+userSchema.index({ companyId: 1, isDeleted: 1, status: 1 });
+
+// Keep the per-request auth cache in sync with user status/role changes.
+userSchema.plugin(authContextInvalidationPlugin('user'));
 
 export const User = model<IUserDocument>('User', userSchema);
 export default User;

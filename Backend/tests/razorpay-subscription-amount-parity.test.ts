@@ -62,6 +62,10 @@ vi.mock('../src/modules/super-admin/plans/plans.model', () => ({
     },
 }));
 
+vi.mock('../src/modules/super-admin/features/features.model', () => ({
+    Feature: { findOne: vi.fn().mockResolvedValue(null) },
+}));
+
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
     Company: {
         findById: vi.fn(),
@@ -504,51 +508,101 @@ describe('Razorpay Subscription Payment Amount Parity & Proration Integrity Suit
     });
 
     describe('4. Downgrades and Retries', () => {
-        it('handles downgrade from Annual to Monthly with credit exceeding price as zero-cost upgrade', async () => {
-            // Active Annual subscription with 10 months remaining (~₹8,333 credit > ₹4,020 Monthly)
-            const twoMonthsAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
-            const tenMonthsLater = new Date(Date.now() + 305 * 24 * 60 * 60 * 1000);
+        const activeAnnualSub = () => ({
+            _id: new Types.ObjectId(),
+            companyId: new Types.ObjectId(companyId),
+            planId: new Types.ObjectId(annualPlanId),
+            status: SubscriptionStatus.ACTIVE,
+            isComplimentary: false,
+            currentPeriodStart: new Date(Date.now() - 60 * 24 * 60 * 60 * 1000),
+            currentPeriodEnd: new Date(Date.now() + 305 * 24 * 60 * 60 * 1000),
+            scheduledPlanId: null as any,
+            save: vi.fn().mockResolvedValue(true),
+        });
 
-            const subDoc = {
-                _id: new Types.ObjectId(),
-                companyId: new Types.ObjectId(companyId),
-                planId: new Types.ObjectId(annualPlanId),
-                status: SubscriptionStatus.ACTIVE,
-                isComplimentary: false,
-                currentPeriodStart: twoMonthsAgo,
-                currentPeriodEnd: tenMonthsLater,
-                save: vi.fn().mockResolvedValue(true),
-            };
-            vi.mocked(Subscription.findOne).mockResolvedValue(subDoc as any);
-
+        it('refuses to buy a cheaper plan while a paid Annual plan is running (no free switch on credit)', async () => {
+            vi.mocked(Subscription.findOne).mockResolvedValue(activeAnnualSub() as any);
             vi.mocked(PaymentAttempt.findOne).mockResolvedValue(null);
-            vi.mocked(PaymentAttempt.create).mockImplementation(async (doc: any) => ({
-                ...doc,
-                save: vi.fn().mockResolvedValue(doc),
-            }));
-            vi.mocked(PaymentAttempt.findOneAndUpdate).mockResolvedValue({
-                _id: new Types.ObjectId(),
-                attemptId: 'att_downgrade_zero',
-                companyId: new Types.ObjectId(companyId),
-                planId: new Types.ObjectId(monthlyPlanId),
-                actorId: new Types.ObjectId(actorId),
-                billingObligationId: 'obl_downgrade',
-                providerPaymentId: 'zero_charge_123',
-                save: vi.fn().mockResolvedValue(true),
-            } as any);
 
             const res = await request(app)
                 .post('/api/v1/company/billing/upgrade')
                 .set('Authorization', `Bearer ${companyAdminToken}`)
-                .set('Idempotency-Key', 'idem_downgrade_zero_cost')
+                .set('Idempotency-Key', 'idem_downgrade_blocked')
                 .send({ planId: monthlyPlanId, billingPolicy: 'PRORATED' });
 
-            expect(res.status).toBe(201);
-            // Amount is 0 because remaining credit covered entire monthly plan
-            expect(res.body.data.amount).toBe(0);
-            expect(res.body.data.status).toBe(PaymentAttemptState.SUCCEEDED);
-            // Razorpay order creation should NOT be invoked for zero-cost upgrade
+            expect(res.status).toBe(409);
+            expect(res.body.message).toMatch(/Schedule Monthly to start after your current plan ends/);
+            expect(res.body.code).toBe('DOWNGRADE_SCHEDULE_REQUIRED');
+            expect(PaymentAttempt.create).not.toHaveBeenCalled();
             expect(mockCreateOrder).not.toHaveBeenCalled();
+        });
+
+        it('schedules the cheaper plan for after the current period, to be paid then', async () => {
+            const sub = activeAnnualSub();
+            vi.mocked(Subscription.findOne).mockResolvedValue(sub as any);
+
+            const res = await request(app)
+                .post('/api/v1/company/billing/schedule-change')
+                .set('Authorization', `Bearer ${companyAdminToken}`)
+                .send({ planId: monthlyPlanId });
+
+            expect(res.status).toBe(200);
+            expect(String(sub.scheduledPlanId)).toBe(monthlyPlanId);
+            expect((sub as any).scheduledChangeSource).toBe('COMPANY');
+            expect((sub as any).scheduledChangeRequiresPayment).toBe(true);
+            expect(sub.save).toHaveBeenCalled();
+            // The plan itself and its period are untouched until it ends
+            expect(String(sub.planId)).toBe(annualPlanId);
+            expect(PaymentAttempt.create).not.toHaveBeenCalled();
+            const { SubscriptionEvent } = await import('../src/modules/super-admin/subscriptions/subscription-event.model');
+            expect(SubscriptionEvent.create).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    type: 'PLAN_DOWNGRADED',
+                    effectiveAt: sub.currentPeriodEnd,
+                    metadata: expect.objectContaining({ scheduled: true, source: 'COMPANY', requiresPayment: true }),
+                })
+            );
+        });
+
+        it('does not schedule an upgrade (pay now instead)', async () => {
+            vi.mocked(Subscription.findOne).mockResolvedValue({
+                ...activeAnnualSub(),
+                planId: new Types.ObjectId(monthlyPlanId),
+            } as any);
+
+            const res = await request(app)
+                .post('/api/v1/company/billing/schedule-change')
+                .set('Authorization', `Bearer ${companyAdminToken}`)
+                .send({ planId: annualPlanId });
+
+            expect(res.status).toBe(400);
+            expect(res.body.message).toMatch(/upgrade: pay now/);
+        });
+
+        it('starts a credited upgrade today instead of stacking it on the old end date', async () => {
+            const monthlySub = {
+                ...activeAnnualSub(),
+                planId: new Types.ObjectId(monthlyPlanId),
+                currentPeriodStart: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+                currentPeriodEnd: new Date(Date.now() + 20 * 24 * 60 * 60 * 1000),
+            };
+            vi.mocked(Subscription.findOne).mockResolvedValue(monthlySub as any);
+
+            const attempt: any = {
+                attemptId: 'att_credited',
+                companyId: new Types.ObjectId(companyId),
+                actorId: new Types.ObjectId(actorId),
+                planId: new Types.ObjectId(annualPlanId),
+                billingCycle: 'YEARLY',
+                metadata: { prorationCredit: 2680 },
+                save: vi.fn().mockResolvedValue(true),
+            };
+            await paymentService.activateSubscriptionForPayment(attempt);
+
+            const year = 365 * 24 * 60 * 60 * 1000;
+            expect(String(monthlySub.planId)).toBe(annualPlanId);
+            expect(Math.abs(+monthlySub.currentPeriodStart - Date.now())).toBeLessThan(60_000);
+            expect(Math.abs(+monthlySub.currentPeriodEnd - (Date.now() + year))).toBeLessThan(2 * 24 * 60 * 60 * 1000);
         });
 
         it('replays identical attempt idempotently without recalculating or creating duplicate orders', async () => {

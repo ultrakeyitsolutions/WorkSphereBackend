@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { ICompanyDocument } from './company.types';
+import { authContextInvalidationPlugin } from '../../../services/auth-context-cache.service';
 import { CloudinaryStorageProvider } from '../../../infrastructure/storage/providers/cloudinary-storage.provider';
 
 const companySchema = new Schema<ICompanyDocument>(
@@ -137,6 +138,11 @@ const companySchema = new Schema<ICompanyDocument>(
             type: Schema.Types.ObjectId,
             ref: 'User',
         },
+        /** Set when the company's data was permanently erased (COMPANY_PURGE_AFTER_DAYS). */
+        purgedAt: {
+            type: Date,
+            default: null,
+        },
 
         // Activation audit trail
         activatedAt: {
@@ -174,6 +180,9 @@ const companySchema = new Schema<ICompanyDocument>(
 
 // ─── Indexes ──────────────────────────────────────────────────────────────────
 companySchema.index({ domain: 1 });
+
+// Keep the per-request auth cache in sync with company status changes.
+companySchema.plugin(authContextInvalidationPlugin('company'));
 
 export const Company = model<ICompanyDocument>('Company', companySchema);
 export default Company;

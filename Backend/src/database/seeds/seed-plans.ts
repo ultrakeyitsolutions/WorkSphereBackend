@@ -2,6 +2,7 @@ import { Plan } from '../../modules/super-admin/plans/plans.model';
 import { Feature } from '../../modules/super-admin/features/features.model';
 import { PlanFeature } from '../../modules/super-admin/plan-features/plan-features.model';
 import { EntitlementService } from '../../services/entitlement.service';
+import { WHITE_LABELING_FEATURE_KEY, isWhiteLabelBillingCycle } from '../../modules/super-admin/white-label/white-label.entitlement';
 
 export interface PlanSeedResult {
     plansCreated: number;
@@ -63,6 +64,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             MS_TEAMS: { enabled: false, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: false, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_THEME: { enabled: false, limitType: 'NONE', value: null },
+            WHITE_LABELING: { enabled: false, limitType: 'NONE', value: null },
             LIVE_MONITORING: { enabled: false, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: false, limitType: 'NONE', value: null },
         },
@@ -100,6 +102,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             MS_TEAMS: { enabled: true, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: false, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_THEME: { enabled: true, limitType: 'NONE', value: null },
+            WHITE_LABELING: { enabled: false, limitType: 'NONE', value: null }, // monthly plan
             LIVE_MONITORING: { enabled: true, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: false, limitType: 'NONE', value: null },
         },
@@ -137,6 +140,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             MS_TEAMS: { enabled: true, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: true, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_THEME: { enabled: true, limitType: 'NONE', value: null },
+            WHITE_LABELING: { enabled: true, limitType: 'NONE', value: null }, // yearly plan
             LIVE_MONITORING: { enabled: true, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: true, limitType: 'NONE', value: null },
         },
@@ -201,6 +205,23 @@ export async function seedPlans(dryRun = false): Promise<PlanSeedResult> {
                             value: conf.value,
                         },
                     },
+                    { upsert: true }
+                );
+            }
+            entitlementsConfigured++;
+        }
+    }
+
+    // White-labeling rule for every plan in the database (including ones Super Admin created):
+    // on for semi-annual and yearly plans, off for monthly plans.
+    const whiteLabel = featureMap.get(WHITE_LABELING_FEATURE_KEY);
+    if (whiteLabel) {
+        const allPlans = await Plan.find({}).select('_id billingCycle').lean();
+        for (const p of allPlans) {
+            if (!dryRun) {
+                await PlanFeature.updateOne(
+                    { planId: p._id, featureId: whiteLabel._id },
+                    { $set: { enabled: isWhiteLabelBillingCycle(p.billingCycle), limitType: 'NONE', value: null } },
                     { upsert: true }
                 );
             }

@@ -18,6 +18,10 @@ export const createMeetingRequestSchema = z.object({
     projectId: z.string().regex(objectIdRegex, 'Invalid project ID').optional().nullable(),
     taskId: z.string().regex(objectIdRegex, 'Invalid task ID').optional().nullable(),
     meetingType: z.nativeEnum(MeetingType).optional().default(MeetingType.QUICK),
+    // Read by MeetingRequestService.createRequest to auto-generate the
+    // Google Meet / Teams room. Without it here, Zod strips the field and
+    // scheduled meetings never get a link.
+    provider: z.enum(['google_meet', 'ms_teams', 'manual', 'none']).optional(),
     meetingLink: z.string().url('Invalid meeting link URL').optional().nullable().or(z.literal('')),
     timezone: z.string().optional().default('UTC'),
 });

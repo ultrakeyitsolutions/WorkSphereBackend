@@ -26,6 +26,14 @@ router.get(
     CompanyEmailController.getEmailEntitlement
 );
 
+// ── GET /api/v1/company/settings/email/detect-provider?email=hr@acme.com ───────
+// Detect the mail provider (Google, Microsoft 365, Zoho, ...) and its SMTP settings
+router.get(
+    '/detect-provider',
+    authorizeRoles('COMPANY_ADMIN', 'Admin', 'SUPER_ADMIN'),
+    CompanyEmailController.detectProvider
+);
+
 // ── PUT /api/v1/company/settings/email & PATCH /api/v1/company/settings/email ─
 // Update custom sender email, display name, reply-to, and custom SMTP
 router.put(

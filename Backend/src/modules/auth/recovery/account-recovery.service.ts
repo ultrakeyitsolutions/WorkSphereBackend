@@ -1,3 +1,5 @@
+import { buildSearchRegex } from '../../../utils/regex';
+import { runInBackground } from '../../../utils/background';
 import crypto from 'crypto';
 import { Types } from 'mongoose';
 import { Request } from 'express';
@@ -94,10 +96,12 @@ export class AccountRecoveryService {
         });
 
         // 8. Send acknowledgment email
-        await AccountRecoveryEmailService.sendRequestReceivedEmail(
-            normalizedEmail,
-            requestId,
-            user.name
+        runInBackground('recovery request-received email', () =>
+            AccountRecoveryEmailService.sendRequestReceivedEmail(
+                normalizedEmail,
+                requestId,
+                user.name
+            )
         );
 
         // 9. Dispatch SuperAdmin Notification
@@ -136,7 +140,7 @@ export class AccountRecoveryService {
         }
 
         if (query.search) {
-            const regex = new RegExp(query.search.trim(), 'i');
+            const regex = buildSearchRegex(query.search);
             filter.$or = [
                 { accountEmail: regex },
                 { communicationEmail: regex },
@@ -389,11 +393,13 @@ export class AccountRecoveryService {
         }
 
         // Send rejection email
-        await AccountRecoveryEmailService.sendRejectionEmail(
-            request.communicationEmail,
-            requestId,
-            adminReason,
-            user?.name
+        runInBackground('recovery rejection email', () =>
+            AccountRecoveryEmailService.sendRejectionEmail(
+                request.communicationEmail,
+                requestId,
+                adminReason,
+                user?.name
+            )
         );
 
         // Audit log
@@ -519,13 +525,15 @@ export class AccountRecoveryService {
         });
 
         // Dispatch restoration notification email
-        await AccountRecoveryEmailService.sendRestoredEmail(
-            request.communicationEmail,
-            user.name
-        );
-        if (request.communicationEmail.toLowerCase() !== user.email.toLowerCase()) {
-            await AccountRecoveryEmailService.sendRestoredEmail(user.email, user.name);
-        }
+        const restoredTo = request.communicationEmail;
+        const restoredName = user.name;
+        const accountEmail = user.email;
+        runInBackground('account restored email', async () => {
+            await AccountRecoveryEmailService.sendRestoredEmail(restoredTo, restoredName);
+            if (restoredTo.toLowerCase() !== accountEmail.toLowerCase()) {
+                await AccountRecoveryEmailService.sendRestoredEmail(accountEmail, restoredName);
+            }
+        });
 
         return {
             restored: true,

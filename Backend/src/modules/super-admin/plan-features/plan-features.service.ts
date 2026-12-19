@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { PlanFeature } from './plan-features.model';
 import { Feature } from '../features/features.model';
 import { PlanFeatureInput } from './plan-features.types';
+import { storageUnitBytes, MIN_LIMIT_BYTES } from '../../../utils/file-size';
+import { WHITE_LABELING_FEATURE_KEY, isWhiteLabelBillingCycle } from '../white-label/white-label.entitlement';
 
 export class PlanFeatureService {
 
@@ -12,7 +14,8 @@ export class PlanFeatureService {
     static async createEntitlements(
         planId: string,
         features: PlanFeatureInput[],
-        session: mongoose.ClientSession
+        session: mongoose.ClientSession,
+        billingCycle?: string
     ) {
         const featureIds = features.map((f) => f.featureId);
 
@@ -51,6 +54,21 @@ export class PlanFeatureService {
                     `Feature "${feature.key}" is a LIMIT feature and must have limitType LIMITED or UNLIMITED.`
                 );
             }
+
+            // White-labeling is only sold on semi-annual and yearly plans.
+            if (feature.key === WHITE_LABELING_FEATURE_KEY && input.enabled && billingCycle && !isWhiteLabelBillingCycle(billingCycle)) {
+                throw new Error('White-Labeling can only be included in semi-annual or yearly plans.');
+            }
+
+            // Plan storage: any amount Super Admin chooses, from 1 KB up.
+            if (feature.key === 'STORAGE' && input.limitType === 'LIMITED') {
+                const bytes = Number(input.value) * storageUnitBytes((feature as any).unit);
+                if (!Number.isFinite(bytes) || bytes < MIN_LIMIT_BYTES) {
+                    throw new Error(
+                        `Plan storage must be at least 1 KB (got ${input.value} ${(feature as any).unit || 'GB'}).`
+                    );
+                }
+            }
         }
 
         // 4. Build PlanFeature documents
@@ -72,12 +90,13 @@ export class PlanFeatureService {
     static async replaceEntitlements(
         planId: string,
         features: PlanFeatureInput[],
-        session: mongoose.ClientSession
+        session: mongoose.ClientSession,
+        billingCycle?: string
     ) {
         // Remove all existing entries for this plan
         await PlanFeature.deleteMany({ planId }, { session });
         // Create the new ones
-        return this.createEntitlements(planId, features, session);
+        return this.createEntitlements(planId, features, session, billingCycle);
     }
 
     /**

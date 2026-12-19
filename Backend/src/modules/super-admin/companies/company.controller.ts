@@ -35,15 +35,48 @@ export class CompanyController {
                 201
             );
         } catch (error: any) {
-            // Duplicate / conflict errors
+            if (error.statusCode === 400) {
+                return sendError(res, error.message, 400);
+            }
+            // Duplicate / conflict errors (incl. two concurrent creates racing for one subdomain)
             if (
                 error.message?.includes('already exists') ||
                 error.code === 11000
             ) {
-                return sendError(res, error.message || 'Duplicate entry', 409);
+                const dupSlug = error.code === 11000 && (error.keyPattern?.slug || /slug/.test(error.message || ''));
+                return sendError(res, dupSlug ? 'This subdomain was just taken — choose another one' : error.message || 'Duplicate entry', 409);
             }
 
             return sendError(res, error.message || 'Failed to create company', 500);
+        }
+    }
+
+    /**
+     * GET /api/super-admin/companies/subdomain-availability?subdomain=acme[&excludeCompanyId=..][&companyName=..]
+     */
+    static async subdomainAvailability(req: AuthenticatedRequest, res: Response) {
+        try {
+            const subdomain = typeof req.query.subdomain === 'string' ? req.query.subdomain : '';
+            const exclude = typeof req.query.excludeCompanyId === 'string' ? req.query.excludeCompanyId : undefined;
+            const name = typeof req.query.companyName === 'string' ? req.query.companyName.slice(0, 200) : undefined;
+            const result = await CompanyService.checkSubdomainAvailability(subdomain.slice(0, 100), exclude, name);
+            return sendSuccess(res, 'Subdomain availability checked', result);
+        } catch (error: any) {
+            return sendError(res, error.message || 'Failed to check subdomain', 500);
+        }
+    }
+
+    /**
+     * PATCH /api/super-admin/companies/:companyId/subdomain   { subdomain }
+     */
+    static async changeSubdomain(req: AuthenticatedRequest, res: Response) {
+        const { companyId } = req.params as { companyId: string };
+        try {
+            const company = await CompanyService.changeSubdomain(companyId, req.body?.subdomain, req.user?.userId || '');
+            return sendSuccess(res, 'Subdomain updated successfully', { company });
+        } catch (error: any) {
+            if (error.message === 'Company not found') return sendError(res, 'Company not found', 404);
+            return sendError(res, error.message || 'Failed to update subdomain', error.statusCode || 500);
         }
     }
 

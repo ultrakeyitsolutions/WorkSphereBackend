@@ -41,6 +41,29 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
             ref: 'Plan',
             default: null,
         },
+        /** Who scheduled the plan change: the company (billing page) or a super admin. */
+        scheduledChangeSource: {
+            type: String,
+            enum: ['COMPANY', 'SUPER_ADMIN'],
+            default: null,
+        },
+        /**
+         * true when the company scheduled a cheaper plan: it is NOT switched on for free when the
+         * current period ends — the company pays for it then (billing page / renewal), and payment activates it.
+         */
+        scheduledChangeRequiresPayment: {
+            type: Boolean,
+            default: false,
+        },
+        scheduledChangeRequestedAt: {
+            type: Date,
+            default: null,
+        },
+        scheduledChangeRequestedBy: {
+            type: Schema.Types.ObjectId,
+            ref: 'User',
+            default: null,
+        },
         pausedAt: {
             type: Date,
             default: null,
@@ -54,6 +77,19 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
         },
         cancellationReason: {
             type: String,
+        },
+        scheduledCancelAt: {
+            type: Date,
+            default: null,
+        },
+        scheduledCancelBy: {
+            type: Schema.Types.ObjectId,
+            ref: 'User',
+            default: null,
+        },
+        cancelledAt: {
+            type: Date,
+            default: null,
         },
         isComplimentary: {
             type: Boolean,
@@ -76,6 +112,12 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
             type: Number,
             default: null,
         },
+        lifecycleNotices: {
+            d7: { type: Date, default: null },
+            d1: { type: Date, default: null },
+            ended: { type: Date, default: null },
+            expired: { type: Date, default: null },
+        },
     },
     {
         timestamps: true,
@@ -83,6 +125,8 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
 );
 
 subscriptionSchema.index({ status: 1 });
+subscriptionSchema.index({ status: 1, currentPeriodEnd: 1 });
+subscriptionSchema.index({ scheduledCancelAt: 1 }, { sparse: true });
 
 export const Subscription = model<ISubscriptionDocument>('Subscription', subscriptionSchema);
 export default Subscription;

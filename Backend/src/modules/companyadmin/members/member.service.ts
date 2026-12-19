@@ -9,6 +9,8 @@ import { getSocketServer } from '../../../sockets/socket-server';
 import { SubscriptionQuotaService } from '../../../services/subscription-quota.service';
 import { SessionService } from '../../auth/session/session.service';
 import { MemberResolutionService } from './member-resolution.service';
+import { MemberDeletionService } from './member-deletion.service';
+import { Company } from '../../super-admin/companies/company.model';
 
 export interface GetMembersQuery {
     companyId: string;
@@ -22,6 +24,9 @@ export interface GetMembersQuery {
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
 }
+
+/** Escape user input before building a RegExp (prevents regex injection / ReDoS). */
+const escapeRegex = (value: string) => value.slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export class MemberService {
     /**
@@ -64,6 +69,7 @@ export class MemberService {
             companyId: new Types.ObjectId(companyId),
             memberType,
             status: 'PENDING',
+            expiresAt: { $gt: new Date() }, // expired invites are not "pending members"
         };
 
         if (status && status.toUpperCase() !== 'PENDING' && status.toUpperCase() !== 'ALL') {
@@ -76,7 +82,7 @@ export class MemberService {
         // 3. User search criteria (if search exists, must match name or email)
         const userMatch: any = {};
         if (search) {
-            const searchRegex = new RegExp(search, 'i');
+            const searchRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
             userMatch.$or = [
                 { 'user.name': searchRegex },
                 { 'user.email': searchRegex },
@@ -111,7 +117,12 @@ export class MemberService {
                         $filter: {
                             input: "$invitationData",
                             as: "inv",
-                            cond: { $eq: ["$$inv.companyId", new Types.ObjectId(companyId)] }
+                            cond: {
+                                $and: [
+                                    { $eq: ["$$inv.companyId", new Types.ObjectId(companyId)] },
+                                    { $eq: ["$$inv.status", 'ACCEPTED'] },
+                                ]
+                            }
                         }
                     }
                 }
@@ -416,10 +427,21 @@ export class MemberService {
     /**
      * Update member status
      */
-    static async updateMemberStatus(companyId: string, memberId: string, status: string) {
+    static async updateMemberStatus(companyId: string, memberId: string, status: string, actorUserId?: string) {
         const member = await CompanyMember.findOne({ _id: memberId, companyId });
         if (!member) {
             throw new Error('Member not found');
+        }
+
+        // Guards for admin-initiated changes (controllers always pass the acting user).
+        if (actorUserId) {
+            if (String(member.userId) === String(actorUserId)) {
+                throw new Error('You cannot change your own account status');
+            }
+            const ownerCompany = await Company.findById(companyId).select('adminId').lean();
+            if (ownerCompany?.adminId && String(ownerCompany.adminId) === String(member.userId)) {
+                throw new Error('The company owner account status cannot be changed');
+            }
         }
 
         const validStatuses = ['ACTIVE', 'INACTIVE', 'SUSPENDED'];
@@ -433,6 +455,9 @@ export class MemberService {
             await SubscriptionQuotaService.assertQuota(companyId, 'users', 1);
         }
 
+        // Record the leaving date (reports run joining date → leaving date); clear it on return.
+        if (normalizedStatus === 'ACTIVE') (member as any).leftAt = null;
+        else if (member.status === 'ACTIVE' || !(member as any).leftAt) (member as any).leftAt = new Date();
         member.status = normalizedStatus as any;
         await member.save();
 
@@ -506,72 +531,22 @@ export class MemberService {
     }
 
     /**
-     * Delete/Suspend Member
+     * Legacy DELETE /{employees|clients|managers}/:id — same behaviour as
+     * "Remove from company" (MEMBER_ONLY) so every delete path is consistent
+     * (membership unlinked, invitations revoked, history preserved).
      */
-    static async deleteMember(companyId: string, memberId: string) {
-        const member = await CompanyMember.findOne({ _id: memberId, companyId });
-        if (!member) {
-            throw new Error('Member not found');
-        }
-
-        // Soft delete / suspend
-        member.status = 'SUSPENDED';
-        await member.save();
-
-        const userRawId = (member.userId as any)?._id || member.userId;
-        if (userRawId) {
-            await User.updateOne(
-                { _id: userRawId },
-                {
-                    $set: {
-                        status: 'SUSPENDED',
-                        isActive: false,
-                        accountStatus: 'SUSPENDED',
-                        deletedAt: new Date(),
-                    }
-                }
-            );
-
-            await SessionService.revokeAllUserSessions(String(userRawId)).catch(() => {});
-
-            try {
-                const redis = getRedisClient();
-                if (redis) {
-                    const uId = String(userRawId);
-                    await redis.del(
-                        `session:${uId}`,
-                        `user:${uId}`,
-                        `worksphere:cache:member:${companyId}:${uId}`,
-                        `worksphere:cache:module_access:${companyId}:${uId}`
-                    ).catch(() => {});
-                }
-            } catch {}
-
-            try {
-                const io = getSocketServer();
-                if (io) {
-                    const uId = String(userRawId);
-                    io.to(`user:${uId}`).emit('member:status_updated', {
-                        companyId,
-                        memberId,
-                        userId: uId,
-                        status: 'SUSPENDED',
-                        isActive: false,
-                        timestamp: Date.now(),
-                    });
-                    io.to(`company:${companyId}`).emit('company:member_status_updated', {
-                        companyId,
-                        memberId,
-                        userId: uId,
-                        status: 'SUSPENDED',
-                        timestamp: Date.now(),
-                    });
-                    io.in(`user:${uId}`).disconnectSockets(true);
-                }
-            } catch {}
-        }
-
-        return { message: 'Member successfully suspended' };
+    static async deleteMember(companyId: string, memberId: string, initiatorId?: string, reason?: unknown, initiatorRole?: string) {
+        if (!Types.ObjectId.isValid(memberId)) throw new Error('Valid member ID is required');
+        if (!initiatorId || !Types.ObjectId.isValid(initiatorId)) throw new Error('User context not found in token');
+        await MemberDeletionService.deleteMember(
+            new Types.ObjectId(companyId),
+            new Types.ObjectId(memberId),
+            'MEMBER_ONLY',
+            new Types.ObjectId(initiatorId),
+            reason,
+            initiatorRole || ''
+        );
+        return { message: 'Member removed from company' };
     }
 
     /**
@@ -598,7 +573,7 @@ export class MemberService {
             .select('name leadId managerIds memberIds')
             .lean();
 
-        const searchRegex = search && search.trim() ? new RegExp(search.trim(), 'i') : null;
+        const searchRegex = search && search.trim() ? new RegExp(escapeRegex(search.trim()), 'i') : null;
         const results: any[] = [];
 
         for (const m of members) {

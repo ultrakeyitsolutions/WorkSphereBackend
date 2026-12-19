@@ -10,6 +10,9 @@ import { Subscription } from '../subscriptions/subscription.model';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../shared/pagination.util';
 import { AppError } from '../../../utils/AppError';
 
+/** User text is matched literally, so "(" or "*" can't break the query. */
+const escapeRegex = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export class DashboardCompaniesService {
     /**
      * List companies with pagination, searching, filtering, and sorting.
@@ -25,7 +28,7 @@ export class DashboardCompaniesService {
         }
 
         if (filters.search) {
-            const regex = new RegExp(filters.search.trim(), 'i');
+            const regex = new RegExp(escapeRegex(filters.search.trim()), 'i');
             query.$or = [
                 { name: regex },
                 { slug: regex },
@@ -283,7 +286,7 @@ export class DashboardCompaniesService {
         }
 
         if (filters.search) {
-            const regex = new RegExp(filters.search.trim(), 'i');
+            const regex = new RegExp(escapeRegex(filters.search.trim()), 'i');
             query.$or = [{ name: regex }, { email: regex }];
         }
 
@@ -345,7 +348,7 @@ export class DashboardCompaniesService {
         }
 
         if (filters.search) {
-            const regex = new RegExp(filters.search.trim(), 'i');
+            const regex = new RegExp(escapeRegex(filters.search.trim()), 'i');
             query.name = regex;
         }
 

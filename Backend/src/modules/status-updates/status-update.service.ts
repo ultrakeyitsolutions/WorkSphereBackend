@@ -1,3 +1,4 @@
+import { buildSearchRegex } from '../../utils/regex';
 import { Types } from 'mongoose';
 import { StatusUpdate } from './status-update.model';
 import {
@@ -197,7 +198,7 @@ export class StatusUpdateService {
         }
 
         if (query.search && query.search.trim()) {
-            const regex = new RegExp(query.search.trim(), 'i');
+            const regex = buildSearchRegex(query.search);
             filter.$or = [
                 { todayWork: regex },
                 { currentWork: regex },
@@ -379,7 +380,7 @@ export class StatusUpdateService {
 
         // Text search
         if (query.search && query.search.trim()) {
-            const regex = new RegExp(query.search.trim(), 'i');
+            const regex = buildSearchRegex(query.search);
             // Check matching users first
             const matchingUsers = await User.find({
                 companyId: companyObjId,

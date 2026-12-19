@@ -1,12 +1,10 @@
 import { Response, Request } from 'express';
+import { buildTenantBaseUrl } from '../../../utils/tenant-url.util';
 import { AuthenticatedRequest } from '../../auth/auth.types';
 import { WhiteLabelService } from './white-label.service';
-import {
-    updateWhiteLabelSchema,
-    configureDomainSchema,
-    verifyDomainSchema,
-} from './white-label.schema';
+import { updateWhiteLabelSchema } from './white-label.schema';
 import { sendSuccess, sendError } from '../../../utils/response';
+import { isWhiteLabelEntitled } from './white-label.entitlement';
 
 export class WhiteLabelController {
     /**
@@ -71,6 +69,10 @@ export class WhiteLabelController {
     /**
      * GET /api/super-admin/companies/:companyId/branding
      * GET /api/company/branding
+     *
+     * Returns branding settings plus the auto-computed subdomain URL.
+     * White-labeling uses slug-based subdomains (slug.uworksphere.com) —
+     * no manual DNS verification required.
      */
     static async getBranding(req: AuthenticatedRequest, res: Response) {
         try {
@@ -80,7 +82,23 @@ export class WhiteLabelController {
             }
 
             const branding = await WhiteLabelService.getBranding(companyId);
-            return sendSuccess(res, 'Branding settings loaded successfully.', branding);
+
+            // Resolve the company slug to build the subdomain URL
+            const { Company } = await import('../companies/company.model.js');
+            const company = await Company.findById(companyId).select('slug').lean();
+            // {slug}.uworksphere.com once TENANT_SUBDOMAINS_ENABLED=true, else the central domain
+            const subdomainUrl = buildTenantBaseUrl(company?.slug);
+
+            const whiteLabelEntitled = await isWhiteLabelEntitled(companyId);
+
+            return sendSuccess(res, 'Branding settings loaded successfully.', {
+                ...branding.toObject(),
+                // Whether the company's plan includes white-labeling (semi-annual / yearly plans)
+                whiteLabelEntitled,
+                // Expose the platform-managed subdomain URL — always auto-verified
+                subdomainUrl,
+                domainVerified: true,
+            });
         } catch (error: any) {
             return sendError(
                 res,
@@ -155,69 +173,41 @@ export class WhiteLabelController {
     }
 
     /**
-     * POST /api/super-admin/companies/:companyId/branding/domain
-     * POST /api/company/branding/domain
+     * GET /api/super-admin/companies/:companyId/branding/subdomain
+     * GET /api/company/branding/subdomain
+     *
+     * Returns the platform-managed subdomain for this company.
+     * The subdomain is auto-created when the company is registered —
+     * no DNS setup or manual verification required.
      */
-    static async configureDomain(req: AuthenticatedRequest, res: Response) {
+    static async getSubdomain(req: AuthenticatedRequest, res: Response) {
         try {
             const companyId = WhiteLabelController.resolveTargetCompanyId(req);
             if (!companyId) {
                 return sendError(res, 'Unable to identify your organization. Please log in again.', 400);
             }
 
-            const parsed = configureDomainSchema.safeParse(req.body);
-            if (!parsed.success) {
-                return sendError(
-                    res,
-                    'The domain name you entered is not valid. Please use a format like "portal.yourcompany.com".',
-                    400,
-                    parsed.error.format()
-                );
+            const { Company } = await import('../companies/company.model.js');
+            const company = await Company.findById(companyId).select('slug name').lean();
+            if (!company) {
+                return sendError(res, 'Company not found.', 404);
             }
 
-            const result = await WhiteLabelService.configureCustomDomain(companyId, parsed.data.domain, req.user?.userId);
-            return sendSuccess(
-                res,
-                'Custom domain saved. Please add the DNS TXT record shown below to verify ownership, then call the verify endpoint.',
-                result
-            );
+            // {slug}.uworksphere.com once TENANT_SUBDOMAINS_ENABLED=true, else the central domain
+            const subdomainUrl = buildTenantBaseUrl(company.slug);
+
+            return sendSuccess(res, 'Workspace subdomain retrieved successfully.', {
+                slug: company.slug,
+                subdomainUrl,
+                // Auto-verified: platform-managed subdomain, no DNS action needed
+                domainVerified: true,
+                domainVerificationStatus: 'VERIFIED',
+            });
         } catch (error: any) {
             return sendError(
                 res,
-                error.message || 'Unable to save the custom domain. Please try again.',
+                error.message || 'Unable to retrieve subdomain. Please try again.',
                 error.statusCode || 500
-            );
-        }
-    }
-
-    /**
-     * POST /api/super-admin/companies/:companyId/branding/domain/verify
-     * POST /api/company/branding/domain/verify
-     *
-     * Body: { verificationType?: "DNS_TXT" | "CNAME" | "TOKEN" }
-     *
-     * Before calling this endpoint, add a DNS TXT record:
-     *   Host: _worksphere-challenge.<your-domain>
-     *   Value: <verificationToken returned by the configure-domain endpoint>
-     */
-    static async verifyDomain(req: AuthenticatedRequest, res: Response) {
-        try {
-            const companyId = WhiteLabelController.resolveTargetCompanyId(req);
-            if (!companyId) {
-                return sendError(res, 'Unable to identify your organization. Please log in again.', 400);
-            }
-
-            const parsed = verifyDomainSchema.safeParse(req.body);
-            const verificationType = parsed.success ? parsed.data.verificationType : 'DNS_TXT';
-            const mockSuccess = req.body?.mockVerification === true || process.env.NODE_ENV === 'test';
-
-            const result = await WhiteLabelService.verifyCustomDomain(companyId, req.user?.userId, mockSuccess, verificationType);
-            return sendSuccess(res, 'Domain ownership verified successfully. Your custom domain is now active.', result);
-        } catch (error: any) {
-            return sendError(
-                res,
-                error.message || 'Domain verification failed. Make sure the DNS TXT record has been added and has propagated (this can take a few minutes).',
-                error.statusCode || 400
             );
         }
     }

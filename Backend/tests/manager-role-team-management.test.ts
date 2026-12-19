@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+﻿import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Types } from 'mongoose';
 import { TeamService } from '../src/modules/teams/team.service';
 import { MemberService } from '../src/modules/companyadmin/members/member.service';
@@ -150,6 +150,8 @@ vi.mock('../src/modules/tasks/task.model', () => ({
             lean: vi.fn().mockResolvedValue([]),
         }),
     },
+    COMPLETED_STATUS_NAME: /\b(complete|completed|done|closed|resolved|finished|delivered)\b/i,
+    CANCELLED_STATUS_NAME: /cancel|reject|archive|won'?t\s*do|discard/i,
 }));
 
 vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => ({
@@ -233,10 +235,16 @@ describe('Manager Role, Team Management & Access Control', () => {
             TEAM_1,
             TEAM_2,
             [USER_1],
-            ADMIN_ID
+            { userId: ADMIN_ID, role: 'COMPANY_ADMIN' }
         );
         expect(result).toBeDefined();
         expect(result.transferredCount).toBe(1);
+    });
+
+    it('refuses a team transfer by someone who does not manage both teams', async () => {
+        await expect(
+            TeamService.transferMembers(COMPANY_ID, TEAM_1, TEAM_2, [USER_1], { userId: USER_2, role: 'User' })
+        ).rejects.toMatchObject({ statusCode: 403 });
     });
 
     it('should enforce role switching without account duplication', async () => {

@@ -17,6 +17,10 @@ export interface IImpersonationSession {
     expiresAt: Date;
     ipAddress?: string | null;
     userAgent?: string | null;
+    /** Why the admin started this session (required for Super Admins). */
+    reason?: string | null;
+    /** Look-only session: every write request is refused. */
+    readOnly?: boolean;
     createdAt?: Date;
     updatedAt?: Date;
 }
@@ -41,6 +45,8 @@ export interface ImpersonationStartResponse {
         sessionId: string;
         expiresAt: Date;
         startedAt: Date;
+        readOnly?: boolean;
+        reason?: string | null;
     };
     user: {
         id: string;
@@ -89,4 +95,6 @@ export interface CurrentImpersonationResponse {
     } | null;
     startedAt?: Date;
     expiresAt?: Date;
+    readOnly?: boolean;
+    reason?: string | null;
 }

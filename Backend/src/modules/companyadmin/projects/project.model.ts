@@ -9,6 +9,7 @@ import {
     ProjectPriority,
     ProjectStatus,
 } from './project.types';
+import { softDeletePlugin } from '../../../utils/soft-delete.plugin';
 
 // ─── Project Schema ───────────────────────────────────────────────────────────
 
@@ -87,9 +88,23 @@ const projectSchema = new Schema<IProjectDocument>(
             type: Date,
             default: null,
         },
+        deletedById: {
+            type: Schema.Types.ObjectId,
+            ref: 'User',
+            default: null,
+        },
+        deleteReason: {
+            type: String,
+            trim: true,
+            maxlength: 500,
+            default: null,
+        },
     },
     { timestamps: true }
 );
+
+// Deleted projects are hidden from every read unless explicitly requested.
+projectSchema.plugin(softDeletePlugin);
 
 // Compound indexes for common queries
 projectSchema.index({ companyId: 1, deletedAt: 1 });
@@ -115,11 +130,18 @@ const projectSettingsSchema = new Schema<IProjectSettingsDocument>(
         allowExplanation: { type: Boolean, default: true },
         deliveryDateMandatory: { type: Boolean, default: false },
         isConfidential: { type: Boolean, default: false },
+        // Every company member can see the project and work in it (ignored when confidential).
+        isVisibleToAll: { type: Boolean, default: false },
         enableTemplateHierarchy: { type: Boolean, default: false },
         lastTaskItemNumber: { type: Number, default: 0 },
     },
     { timestamps: true }
 );
+
+// Small index used by the confidential-project access check.
+projectSettingsSchema.index({ isConfidential: 1 }, { partialFilterExpression: { isConfidential: true } });
+// Small index used by the visible-to-all access check.
+projectSettingsSchema.index({ isVisibleToAll: 1 }, { partialFilterExpression: { isVisibleToAll: true } });
 
 export const ProjectSettings = model<IProjectSettingsDocument>(
     'ProjectSettings',

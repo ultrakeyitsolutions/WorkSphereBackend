@@ -62,9 +62,11 @@ const timeTrackingSchema = new Schema<ITimeTracking>(
 // Using partial filter expression to only apply unique index on ACTIVE states.
 timeTrackingSchema.index(
     { userId: 1 }, 
-    { 
-        unique: true, 
-        partialFilterExpression: { 
+    {
+        unique: true,
+        // Named so it can't collide with the old plain `userId_1` index (retired in ensure-indexes.ts).
+        name: 'uniq_active_timer_per_user',
+        partialFilterExpression: {
             state: { $in: [TrackingState.TRACKING, TrackingState.PAUSED, TrackingState.ON_HOLD] } 
         } 
     }

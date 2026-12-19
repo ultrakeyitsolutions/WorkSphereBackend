@@ -2,12 +2,53 @@ import { Types } from 'mongoose';
 import { Project } from '../../companyadmin/projects/project.model';
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
 import { Task } from '../../tasks/task.model';
-import { TimeTracking } from '../../task-tracking/time-tracking.model';
 import { Attendance } from '../../attendance/attendance.model';
 import { CompanyMember } from '../../companyadmin/invitations/company-member.model';
 import { ResolvedDateRange, CompanyDashboardOverviewData } from '../dashboard.types';
 import { DashboardDateRangeService } from '../services/dashboard-date-range.service';
+import {
+    and,
+    buildTaskContext,
+    classifyWorkload,
+    distributePercentages,
+    fetchTrackedSessions,
+    pct,
+    pct0,
+    round1,
+    round2,
+    secondsToHours,
+    TaskFilter,
+} from '../utils/dashboard-metrics';
 
+/**
+ * Company overview KPI cards.
+ *
+ * Projects (live = not deleted / archived; cancelled counted separately and excluded from rates)
+ *   total            = live projects that are not cancelled
+ *   active / onHold / completed = by project status
+ *   delayed          = Active or OnHold project whose endDate has passed
+ *   periodDue        = projects whose endDate falls inside the period
+ *   periodCompleted  = of periodDue, how many are Completed
+ *   periodDeliveryRate = periodCompleted / periodDue × 100 (null if nothing due)
+ *   lifetimeDeliveryRate = completed / total × 100
+ *   deliveryRate     = periodDeliveryRate when projects are due in the period, else lifetime
+ *
+ * Tasks (snapshot "right now")
+ *   completed / open / cancelled / overdue / inProgress — see utils/dashboard-metrics.ts
+ *   pending          = open − inProgress
+ *   overduePercentage = overdue / open × 100
+ *   completionRate   = completed / (total − cancelled) × 100
+ *
+ * Period metrics
+ *   completedTasks   = tasks completed inside the period
+ *   relevantTasks    = completedTasks + tasks due by period end that were still not done at period end
+ *   completionRate   = completedTasks / relevantTasks × 100 (null if 0)
+ *   trackedHours     = task time-tracking started in the period (incl. running timers)
+ *   attendanceHours  = attendance worked minutes for check-ins in the period / 60
+ *
+ * Comparisons use a previous period of identical length immediately before.
+ * overdueTasks comparison = overdue now vs. overdue at the end of the previous period.
+ */
 export class CompanyOverviewAnalytics {
     public static async getOverview(
         companyId: Types.ObjectId,
@@ -15,69 +56,65 @@ export class CompanyOverviewAnalytics {
         filterProjectId?: Types.ObjectId,
         now = new Date()
     ): Promise<CompanyDashboardOverviewData> {
-        const projectMatch: any = {
+        const ctx = await buildTaskContext(companyId, filterProjectId);
+        const S = ctx.statuses;
+        const { startDate, endDate } = dateRange;
+        const prevStart = dateRange.previousStartDate || startDate;
+        const prevEnd = dateRange.previousEndDate || endDate;
+        // A period that ends in the future is measured up to "now".
+        const effectiveEnd = endDate > now ? now : endDate;
+
+        const projectMatch: Record<string, unknown> = {
             companyId,
             deletedAt: null,
+            isArchived: { $ne: true },
             status: { $ne: ProjectStatus.ARCHIVED },
         };
-        if (filterProjectId) {
-            projectMatch._id = filterProjectId;
-        }
+        if (filterProjectId) projectMatch._id = filterProjectId;
 
-        const taskMatch: any = {
-            companyId,
-            isArchived: { $ne: true },
-            isDeleted: { $ne: true },
-        };
-        if (filterProjectId) {
-            taskMatch.projectId = filterProjectId;
-        }
+        const completionDateExpr = { $ifNull: ['$actualEndDate', '$updatedAt'] };
+        const inRange = (expr: unknown, s: Date, e: Date) => ({ $and: [{ $gte: [expr, s] }, { $lte: [expr, e] }] });
+        const hasEndDate = { $eq: [{ $type: '$endDate' }, 'date'] };
 
-        const prevStartDate = dateRange.previousStartDate || dateRange.startDate;
-        const prevEndDate = dateRange.previousEndDate || dateRange.endDate;
+        const completedProjectInRange = (s: Date, e: Date) => ({
+            $and: [{ $eq: ['$status', ProjectStatus.COMPLETED] }, inRange(completionDateExpr, s, e)],
+        });
 
         const [
-            projectStats,
-            periodProjectStats,
-            prevPeriodProjectStats,
-            allTimeTaskStats,
+            projectAgg,
+            taskSnapshotAgg,
+            statusAgg,
             periodCompletedTasks,
-            periodCreatedTasks,
-            periodDueTasks,
-            periodRelevantTasks,
-            taskStatusDistributionRaw,
-            periodTimeTracking,
-            periodAttendance,
             prevCompletedTasks,
+            periodCreatedTasks,
             prevCreatedTasks,
-            prevTimeTracking,
+            periodDueTasks,
+            outstandingAtPeriodEnd,
+            overdueAtPrevEnd,
+            unassignedOpenTasks,
+            perAssigneeOpen,
+            periodSessions,
+            prevSessions,
+            periodAttendance,
             prevAttendance,
             activeMembersRaw,
-            unassignedTasksCount,
         ] = await Promise.all([
-            // 1. All-time projects snapshot
             Project.aggregate([
                 { $match: projectMatch },
                 {
                     $group: {
                         _id: null,
-                        total: { $sum: 1 },
-                        active: {
-                            $sum: { $cond: [{ $eq: ['$status', ProjectStatus.ACTIVE] }, 1, 0] },
-                        },
-                        completed: {
-                            $sum: { $cond: [{ $eq: ['$status', ProjectStatus.COMPLETED] }, 1, 0] },
-                        },
-                        onHold: {
-                            $sum: { $cond: [{ $eq: ['$status', ProjectStatus.ON_HOLD] }, 1, 0] },
-                        },
+                        total: { $sum: { $cond: [{ $ne: ['$status', ProjectStatus.CANCELLED] }, 1, 0] } },
+                        active: { $sum: { $cond: [{ $eq: ['$status', ProjectStatus.ACTIVE] }, 1, 0] } },
+                        completed: { $sum: { $cond: [{ $eq: ['$status', ProjectStatus.COMPLETED] }, 1, 0] } },
+                        onHold: { $sum: { $cond: [{ $eq: ['$status', ProjectStatus.ON_HOLD] }, 1, 0] } },
                         delayed: {
                             $sum: {
                                 $cond: [
                                     {
                                         $and: [
-                                            { $ne: ['$status', ProjectStatus.COMPLETED] },
-                                            { $ne: ['$status', ProjectStatus.CANCELLED] },
+                                            { $in: ['$status', [ProjectStatus.ACTIVE, ProjectStatus.ON_HOLD]] },
+                                            hasEndDate,
                                             { $lt: ['$endDate', now] },
                                         ],
                                     },
@@ -86,140 +123,115 @@ export class CompanyOverviewAnalytics {
                                 ],
                             },
                         },
-                    },
-                },
-            ]),
-
-            // 2. Period projects (due & completed in period)
-            Project.aggregate([
-                { $match: projectMatch },
-                {
-                    $group: {
-                        _id: null,
-                        dueInPeriod: {
+                        periodDue: {
                             $sum: {
                                 $cond: [
-                                    {
-                                        $and: [
-                                            { $gte: ['$endDate', dateRange.startDate] },
-                                            { $lte: ['$endDate', dateRange.endDate] },
-                                        ],
-                                    },
+                                    { $and: [{ $ne: ['$status', ProjectStatus.CANCELLED] }, hasEndDate, inRange('$endDate', startDate, endDate)] },
                                     1,
                                     0,
                                 ],
                             },
                         },
-                        completedInPeriod: {
+                        periodDueCompleted: {
                             $sum: {
                                 $cond: [
-                                    {
-                                        $and: [
-                                            { $eq: ['$status', ProjectStatus.COMPLETED] },
-                                            {
-                                                $or: [
-                                                    {
-                                                        $and: [
-                                                            { $gte: ['$actualEndDate', dateRange.startDate] },
-                                                            { $lte: ['$actualEndDate', dateRange.endDate] },
-                                                        ],
-                                                    },
-                                                    {
-                                                        $and: [
-                                                            { $eq: [{ $ifNull: ['$actualEndDate', null] }, null] },
-                                                            { $gte: ['$updatedAt', dateRange.startDate] },
-                                                            { $lte: ['$updatedAt', dateRange.endDate] },
-                                                        ],
-                                                    },
-                                                ],
-                                            },
-                                        ],
-                                    },
+                                    { $and: [{ $eq: ['$status', ProjectStatus.COMPLETED] }, hasEndDate, inRange('$endDate', startDate, endDate)] },
                                     1,
                                     0,
                                 ],
                             },
                         },
+                        finishedInPeriod: { $sum: { $cond: [completedProjectInRange(startDate, endDate), 1, 0] } },
+                        finishedInPrevPeriod: { $sum: { $cond: [completedProjectInRange(prevStart, prevEnd), 1, 0] } },
                     },
                 },
             ]),
 
-            // 3. Previous period projects completed
-            Project.countDocuments({
-                ...projectMatch,
-                status: ProjectStatus.COMPLETED,
-                $or: [
-                    { actualEndDate: { $gte: prevStartDate, $lte: prevEndDate } },
-                    { actualEndDate: null, updatedAt: { $gte: prevStartDate, $lte: prevEndDate } },
-                ],
-            }),
-
-            // 4. All-time tasks snapshot (using 'status' collection)
+            // Task snapshot by category (status sets are resolved ObjectId arrays)
             Task.aggregate([
-                { $match: taskMatch },
+                { $match: ctx.taskBase },
                 {
-                    $lookup: {
-                        from: 'status',
-                        localField: 'statusId',
-                        foreignField: '_id',
-                        as: 'statusDoc',
+                    $project: {
+                        isCancelled: { $in: [{ $ifNull: ['$statusId', null] }, S.cancelledIds] },
+                        isCompletedStatus: { $in: [{ $ifNull: ['$statusId', null] }, S.completedIds] },
+                        isInProgressStatus: { $in: [{ $ifNull: ['$statusId', null] }, S.inProgressIds] },
+                        hasCompletedDate: { $eq: [{ $type: '$completedDate' }, 'date'] },
+                        due: { $ifNull: ['$dueDate', '$deliveryDate'] },
                     },
                 },
                 {
-                    $unwind: {
-                        path: '$statusDoc',
-                        preserveNullAndEmptyArrays: true,
+                    $project: {
+                        isCancelled: 1,
+                        isInProgressStatus: 1,
+                        isCompleted: { $and: [{ $not: ['$isCancelled'] }, { $or: ['$hasCompletedDate', '$isCompletedStatus'] }] },
+                        due: 1,
+                    },
+                },
+                {
+                    $project: {
+                        isCancelled: 1,
+                        isCompleted: 1,
+                        isOpen: { $and: [{ $not: ['$isCancelled'] }, { $not: ['$isCompleted'] }] },
+                        isInProgressStatus: 1,
+                        due: 1,
                     },
                 },
                 {
                     $group: {
                         _id: null,
                         total: { $sum: 1 },
-                        completed: {
+                        completed: { $sum: { $cond: ['$isCompleted', 1, 0] } },
+                        cancelled: { $sum: { $cond: ['$isCancelled', 1, 0] } },
+                        open: { $sum: { $cond: ['$isOpen', 1, 0] } },
+                        inProgress: { $sum: { $cond: [{ $and: ['$isOpen', '$isInProgressStatus'] }, 1, 0] } },
+                        overdue: {
                             $sum: {
                                 $cond: [
-                                    {
-                                        $or: [
-                                            { $gt: ['$completedDate', null] },
-                                            {
-                                                $regexMatch: {
-                                                    input: { $ifNull: ['$statusDoc.name', ''] },
-                                                    regex: /completed|done|closed/i,
-                                                },
-                                            },
-                                        ],
-                                    },
+                                    { $and: ['$isOpen', { $eq: [{ $type: '$due' }, 'date'] }, { $lt: ['$due', now] }] },
                                     1,
                                     0,
                                 ],
                             },
                         },
-                        inProgress: {
+                    },
+                },
+            ]),
+
+            // Status distribution (names resolved in JS)
+            Task.aggregate([
+                { $match: ctx.taskBase },
+                { $group: { _id: '$statusId', count: { $sum: 1 } } },
+                { $sort: { count: -1 } },
+            ]),
+
+            Task.countDocuments(and(ctx.taskBase, TaskFilter.completedBetween(S, startDate, endDate))),
+            Task.countDocuments(and(ctx.taskBase, TaskFilter.completedBetween(S, prevStart, prevEnd))),
+            Task.countDocuments({ ...ctx.taskBase, createdAt: { $gte: startDate, $lte: endDate } }),
+            Task.countDocuments({ ...ctx.taskBase, createdAt: { $gte: prevStart, $lte: prevEnd } }),
+            Task.countDocuments(and(ctx.taskBase, TaskFilter.notCancelled(S), TaskFilter.dueBetween(startDate, endDate))),
+
+            // Work that was due by the period end and still not done at that moment
+            Task.countDocuments(
+                and(ctx.taskBase, TaskFilter.dueBefore(new Date(effectiveEnd.getTime() + 1)), TaskFilter.notDoneAt(S, effectiveEnd))
+            ),
+            // Overdue as of the end of the previous period
+            Task.countDocuments(and(ctx.taskBase, TaskFilter.dueBefore(prevEnd), TaskFilter.notDoneAt(S, prevEnd))),
+
+            Task.countDocuments(and(ctx.taskBase, TaskFilter.open(S), { assignedToId: null })),
+
+            Task.aggregate([
+                { $match: and(ctx.taskBase, TaskFilter.open(S), { assignedToId: { $ne: null } }) },
+                {
+                    $group: {
+                        _id: '$assignedToId',
+                        open: { $sum: 1 },
+                        overdue: {
                             $sum: {
                                 $cond: [
                                     {
-                                        $and: [
-                                            { $eq: [{ $ifNull: ['$completedDate', null] }, null] },
-                                            {
-                                                $regexMatch: {
-                                                    input: { $ifNull: ['$statusDoc.name', ''] },
-                                                    regex: /in[- ]?progress|doing|ongoing|active/i,
-                                                },
-                                            },
-                                        ],
-                                    },
-                                    1,
-                                    0,
-                                ],
-                            },
-                        },
-                        cancelled: {
-                            $sum: {
-                                $cond: [
-                                    {
-                                        $regexMatch: {
-                                            input: { $ifNull: ['$statusDoc.name', ''] },
-                                            regex: /cancel|reject/i,
+                                        $let: {
+                                            vars: { due: { $ifNull: ['$dueDate', '$deliveryDate'] } },
+                                            in: { $and: [{ $eq: [{ $type: '$$due' }, 'date'] }, { $lt: ['$$due', now] }] },
                                         },
                                     },
                                     1,
@@ -227,280 +239,95 @@ export class CompanyOverviewAnalytics {
                                 ],
                             },
                         },
-                        overdue: {
-                            $sum: {
-                                $cond: [
-                                    {
-                                        $and: [
-                                            { $eq: [{ $ifNull: ['$completedDate', null] }, null] },
-                                            { $ne: [{ $ifNull: ['$dueDate', null] }, null] },
-                                            { $lt: ['$dueDate', now] },
-                                            {
-                                                $not: {
-                                                    $regexMatch: {
-                                                        input: { $ifNull: ['$statusDoc.name', ''] },
-                                                        regex: /completed|done|closed|cancel|reject/i,
-                                                    },
-                                                },
-                                            },
-                                        ],
-                                    },
-                                    1,
-                                    0,
-                                ],
-                            },
-                        },
                     },
                 },
             ]),
 
-            // 5. Period completed tasks
-            Task.countDocuments({
-                ...taskMatch,
-                completedDate: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            }),
+            fetchTrackedSessions(ctx, startDate, endDate, {}, now),
+            fetchTrackedSessions(ctx, prevStart, prevEnd, {}, now),
 
-            // 6. Period created tasks
-            Task.countDocuments({
-                ...taskMatch,
-                createdAt: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            }),
-
-            // 7. Period due tasks
-            Task.countDocuments({
-                ...taskMatch,
-                dueDate: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            }),
-
-            // 8. Period relevant tasks
-            Task.countDocuments({
-                ...taskMatch,
-                $or: [
-                    { completedDate: { $gte: dateRange.startDate, $lte: dateRange.endDate } },
-                    { dueDate: { $gte: dateRange.startDate, $lte: dateRange.endDate } },
-                    { createdAt: { $gte: dateRange.startDate, $lte: dateRange.endDate } },
-                ],
-            }),
-
-            // 9. Task status distribution
-            Task.aggregate([
-                { $match: taskMatch },
-                {
-                    $lookup: {
-                        from: 'status',
-                        localField: 'statusId',
-                        foreignField: '_id',
-                        as: 'statusDoc',
-                    },
-                },
-                {
-                    $unwind: {
-                        path: '$statusDoc',
-                        preserveNullAndEmptyArrays: true,
-                    },
-                },
-                {
-                    $group: {
-                        _id: { $ifNull: ['$statusDoc.name', 'Unassigned'] },
-                        color: { $first: { $ifNull: ['$statusDoc.color', '#6B7280'] } },
-                        count: { $sum: 1 },
-                    },
-                },
-                { $sort: { count: -1 } },
-            ]),
-
-            // 10. Period tracked seconds (TimeTracking)
-            TimeTracking.aggregate([
-                {
-                    $match: {
-                        companyId,
-                        startedAt: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-                        ...(filterProjectId ? { projectId: filterProjectId } : {}),
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        totalSeconds: { $sum: '$workedSeconds' },
-                    },
-                },
-            ]),
-
-            // 11. Period attendance worked minutes
             Attendance.aggregate([
-                {
-                    $match: {
-                        companyId,
-                        'actual.firstCheckIn': { $gte: dateRange.startDate, $lte: dateRange.endDate },
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        totalMinutes: { $sum: '$actual.workedMinutes' },
-                    },
-                },
+                { $match: { companyId, 'actual.firstCheckIn': { $gte: startDate, $lte: endDate } } },
+                { $group: { _id: null, totalMinutes: { $sum: { $ifNull: ['$actual.workedMinutes', 0] } } } },
             ]),
-
-            // 12. Previous period completed tasks
-            Task.countDocuments({
-                ...taskMatch,
-                completedDate: { $gte: prevStartDate, $lte: prevEndDate },
-            }),
-
-            // 13. Previous period created tasks
-            Task.countDocuments({
-                ...taskMatch,
-                createdAt: { $gte: prevStartDate, $lte: prevEndDate },
-            }),
-
-            // 14. Previous period tracked seconds
-            TimeTracking.aggregate([
-                {
-                    $match: {
-                        companyId,
-                        startedAt: { $gte: prevStartDate, $lte: prevEndDate },
-                        ...(filterProjectId ? { projectId: filterProjectId } : {}),
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        totalSeconds: { $sum: '$workedSeconds' },
-                    },
-                },
-            ]),
-
-            // 15. Previous period attendance minutes
             Attendance.aggregate([
-                {
-                    $match: {
-                        companyId,
-                        'actual.firstCheckIn': { $gte: prevStartDate, $lte: prevEndDate },
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        totalMinutes: { $sum: '$actual.workedMinutes' },
-                    },
-                },
+                { $match: { companyId, 'actual.firstCheckIn': { $gte: prevStart, $lte: prevEnd } } },
+                { $group: { _id: null, totalMinutes: { $sum: { $ifNull: ['$actual.workedMinutes', 0] } } } },
             ]),
 
-            // 16. Active company members for workload summary
             CompanyMember.find({
                 companyId,
                 status: 'ACTIVE',
                 memberType: { $in: ['EMPLOYEE', 'MANAGER'] },
             })
-                .populate<{ userId: { _id: Types.ObjectId; isActive: boolean; status: string } }>(
-                    'userId',
-                    '_id isActive status'
-                )
+                .populate<{ userId: { _id: Types.ObjectId; isActive: boolean; status: string } }>('userId', '_id isActive status')
                 .lean(),
-
-            // 17. Unassigned open tasks
-            Task.countDocuments({
-                ...taskMatch,
-                assignedToId: null,
-                completedDate: null,
-            }),
         ]);
 
-        // ── Process Project Metrics ──────────────────────────────────────────
-        const proj = projectStats[0] || { total: 0, active: 0, completed: 0, onHold: 0, delayed: 0 };
-        const periodProj = periodProjectStats[0] || { dueInPeriod: 0, completedInPeriod: 0 };
+        // ── Projects ─────────────────────────────────────────────────────────
+        const proj = projectAgg[0] || {
+            total: 0, active: 0, completed: 0, onHold: 0, delayed: 0,
+            periodDue: 0, periodDueCompleted: 0, finishedInPeriod: 0, finishedInPrevPeriod: 0,
+        };
+        const lifetimeDeliveryRate = pct0(proj.completed, proj.total);
+        const periodDeliveryRate = pct(proj.periodDueCompleted, proj.periodDue);
+        const deliveryRate = periodDeliveryRate ?? lifetimeDeliveryRate;
 
-        const lifetimeDeliveryRate = proj.total > 0
-            ? Math.round((proj.completed / proj.total) * 10000) / 100
-            : 0;
+        // ── Tasks ────────────────────────────────────────────────────────────
+        const t = taskSnapshotAgg[0] || { total: 0, completed: 0, cancelled: 0, open: 0, inProgress: 0, overdue: 0 };
+        const pending = Math.max(0, t.open - t.inProgress);
 
-        const periodDeliveryRate = periodProj.dueInPeriod > 0
-            ? Math.round((periodProj.completedInPeriod / periodProj.dueInPeriod) * 10000) / 100
-            : (periodProj.completedInPeriod > 0 ? 100 : null);
-
-        // Standard deliveryRate: if projects are due in this period, use period rate; otherwise lifetime rate
-        const displayDeliveryRate = periodProj.dueInPeriod > 0 && periodDeliveryRate !== null
-            ? periodDeliveryRate
-            : lifetimeDeliveryRate;
-
-        // ── Process Task Metrics ─────────────────────────────────────────────
-        const tasksAllTime = allTimeTaskStats[0] || { total: 0, completed: 0, inProgress: 0, cancelled: 0, overdue: 0 };
-        const openTasks = Math.max(0, tasksAllTime.total - tasksAllTime.completed - tasksAllTime.cancelled);
-        const pendingTasks = Math.max(0, openTasks - tasksAllTime.inProgress);
-        const overduePercentage = openTasks > 0
-            ? Math.round((tasksAllTime.overdue / openTasks) * 10000) / 100
-            : 0;
-        const taskCompletionRate = tasksAllTime.total > 0
-            ? Math.round((tasksAllTime.completed / tasksAllTime.total) * 10000) / 100
-            : 0;
-
-        const periodCompletionRate = periodRelevantTasks > 0
-            ? Math.round((periodCompletedTasks / periodRelevantTasks) * 10000) / 100
-            : (periodCreatedTasks > 0 ? Math.round((periodCompletedTasks / periodCreatedTasks) * 10000) / 100 : null);
-
-        // Status distribution items
-        const totalStatusTasks = tasksAllTime.total || 1;
-        const statusDistribution = taskStatusDistributionRaw.map((s) => ({
-            status: s._id,
-            count: s.count,
-            percentage: Math.round((s.count / totalStatusTasks) * 100),
-            color: s.color,
-        }));
-
-        // ── Process Tracked Hours & Attendance ──────────────────────────────
-        const currentTrackedHours = periodTimeTracking[0]?.totalSeconds
-            ? Math.round((periodTimeTracking[0].totalSeconds / 3600) * 100) / 100
-            : 0;
-
-        const currentAttendanceHours = periodAttendance[0]?.totalMinutes
-            ? Math.round((periodAttendance[0].totalMinutes / 60) * 100) / 100
-            : 0;
-
-        const prevTrackedHours = prevTimeTracking[0]?.totalSeconds
-            ? Math.round((prevTimeTracking[0].totalSeconds / 3600) * 100) / 100
-            : 0;
-
-        const prevAttendanceHours = prevAttendance[0]?.totalMinutes
-            ? Math.round((prevAttendance[0].totalMinutes / 60) * 100) / 100
-            : 0;
-
-        // ── Process Comparisons ──────────────────────────────────────────────
-        const completedComp = DashboardDateRangeService.calculatePercentageChange(
-            periodCompletedTasks,
-            prevCompletedTasks
-        );
-        const createdComp = DashboardDateRangeService.calculatePercentageChange(
-            periodCreatedTasks,
-            prevCreatedTasks
-        );
-        const hoursComp = DashboardDateRangeService.calculatePercentageChange(
-            currentTrackedHours,
-            prevTrackedHours
-        );
-        const attendanceComp = DashboardDateRangeService.calculatePercentageChange(
-            currentAttendanceHours,
-            prevAttendanceHours
-        );
-        const projectComp = DashboardDateRangeService.calculatePercentageChange(
-            periodProj.completedInPeriod,
-            prevPeriodProjectStats
-        );
-
-        // ── Process Workload Summary ─────────────────────────────────────────
-        const seenUsers = new Set<string>();
-        const validMembers = activeMembersRaw.filter((m) => {
-            if (!m.userId || !m.userId.isActive || m.userId.status === 'DEACTIVATED') return false;
-            const uId = String(m.userId._id);
-            if (seenUsers.has(uId)) return false;
-            seenUsers.add(uId);
-            return true;
+        const statusCounts = statusAgg.map((s) => s.count as number);
+        const statusPercents = distributePercentages(statusCounts);
+        const statusDistribution = statusAgg.map((s, i) => {
+            const info = s._id ? S.nameById.get(String(s._id)) : undefined;
+            return {
+                status: info?.name || 'No status',
+                count: s.count,
+                percentage: statusPercents[i],
+                color: info?.color || '#6B7280',
+            };
         });
 
-        const totalMembers = validMembers.length;
-        const averageTasksPerMember = totalMembers > 0
-            ? Math.round((openTasks / totalMembers) * 10) / 10
-            : 0;
+        const relevantTasks = periodCompletedTasks + outstandingAtPeriodEnd;
+        const periodCompletionRate = pct(periodCompletedTasks, relevantTasks);
+
+        // ── Hours ────────────────────────────────────────────────────────────
+        const trackedHours = secondsToHours(periodSessions.reduce((a, s) => a + s.seconds, 0));
+        const prevTrackedHours = secondsToHours(prevSessions.reduce((a, s) => a + s.seconds, 0));
+        const attendanceHours = round2((periodAttendance[0]?.totalMinutes || 0) / 60);
+        const prevAttendanceHours = round2((prevAttendance[0]?.totalMinutes || 0) / 60);
+
+        // ── Workload summary (same thresholds as the workload endpoint) ──────
+        const seen = new Set<string>();
+        const memberIds: string[] = [];
+        for (const m of activeMembersRaw) {
+            if (!m.userId || !m.userId.isActive || m.userId.status === 'DEACTIVATED') continue;
+            const id = String(m.userId._id);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            memberIds.push(id);
+        }
+        const loadMap = new Map<string, { open: number; overdue: number }>();
+        perAssigneeOpen.forEach((r) => loadMap.set(String(r._id), { open: r.open, overdue: r.overdue }));
+        let overloaded = 0;
+        let balanced = 0;
+        let underCapacity = 0;
+        let memberOpenTotal = 0;
+        for (const id of memberIds) {
+            const l = loadMap.get(id) || { open: 0, overdue: 0 };
+            memberOpenTotal += l.open;
+            const c = classifyWorkload(l.open, l.overdue);
+            if (c === 'overloaded') overloaded++;
+            else if (c === 'balanced') balanced++;
+            else underCapacity++;
+        }
+
+        const cmp = (current: number, previous: number) => ({
+            current,
+            previous,
+            ...DashboardDateRangeService.calculatePercentageChange(current, previous),
+        });
 
         return {
             meta: {
@@ -518,67 +345,48 @@ export class CompanyOverviewAnalytics {
                 total: proj.total,
                 onHold: proj.onHold,
                 delayed: proj.delayed,
-                periodDue: periodProj.dueInPeriod,
-                periodCompleted: periodProj.completedInPeriod,
+                periodDue: proj.periodDue,
+                periodCompleted: proj.periodDueCompleted,
                 periodDeliveryRate,
                 lifetimeDeliveryRate,
-                deliveryRate: displayDeliveryRate,
+                deliveryRate,
             },
             tasks: {
-                total: tasksAllTime.total,
-                completed: tasksAllTime.completed,
-                open: openTasks,
-                overdue: tasksAllTime.overdue,
-                pending: pendingTasks,
-                inProgress: tasksAllTime.inProgress,
-                cancelled: tasksAllTime.cancelled,
-                overduePercentage,
-                completionRate: taskCompletionRate,
+                total: t.total,
+                completed: t.completed,
+                open: t.open,
+                overdue: t.overdue,
+                pending,
+                inProgress: t.inProgress,
+                cancelled: t.cancelled,
+                overduePercentage: pct0(t.overdue, t.open),
+                completionRate: pct0(t.completed, t.total - t.cancelled),
                 statusDistribution,
             },
             workloadSummary: {
-                totalMembers,
-                overloaded: 0, // Enriched via workload endpoint
-                balanced: totalMembers,
-                underCapacity: 0,
-                unassignedTasks: unassignedTasksCount,
-                averageTasksPerMember,
+                totalMembers: memberIds.length,
+                overloaded,
+                balanced,
+                underCapacity,
+                unassignedTasks: unassignedOpenTasks,
+                averageTasksPerMember: memberIds.length > 0 ? round1(memberOpenTotal / memberIds.length) : 0,
             },
             periodMetrics: {
                 completedTasks: periodCompletedTasks,
                 createdTasks: periodCreatedTasks,
                 dueTasks: periodDueTasks,
-                relevantTasks: periodRelevantTasks,
+                relevantTasks,
                 completionRate: periodCompletionRate,
-                trackedHours: currentTrackedHours,
-                attendanceHours: currentAttendanceHours,
+                trackedHours,
+                attendanceHours,
             },
             comparisons: {
-                completedTasks: {
-                    current: periodCompletedTasks,
-                    previous: prevCompletedTasks,
-                    ...completedComp,
-                },
-                createdTasks: {
-                    current: periodCreatedTasks,
-                    previous: prevCreatedTasks,
-                    ...createdComp,
-                },
-                trackedHours: {
-                    current: currentTrackedHours,
-                    previous: prevTrackedHours,
-                    ...hoursComp,
-                },
-                attendanceHours: {
-                    current: currentAttendanceHours,
-                    previous: prevAttendanceHours,
-                    ...attendanceComp,
-                },
-                projectsCompleted: {
-                    current: periodProj.completedInPeriod,
-                    previous: prevPeriodProjectStats,
-                    ...projectComp,
-                },
+                completedTasks: cmp(periodCompletedTasks, prevCompletedTasks),
+                createdTasks: cmp(periodCreatedTasks, prevCreatedTasks),
+                trackedHours: cmp(trackedHours, prevTrackedHours),
+                attendanceHours: cmp(attendanceHours, prevAttendanceHours),
+                projectsCompleted: cmp(proj.finishedInPeriod, proj.finishedInPrevPeriod),
+                overdueTasks: cmp(t.overdue, overdueAtPrevEnd),
             },
         };
     }

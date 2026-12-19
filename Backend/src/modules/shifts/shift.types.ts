@@ -1,4 +1,6 @@
 import { Document, Types } from 'mongoose';
+import type { WeekOffRule, ShiftRotation } from './work-schedule';
+
 
 // ─── Shift Interfaces ──────────────────────────────────────────────────────────
 
@@ -13,6 +15,8 @@ export interface IShift {
     gracePeriodMinutes: number; // e.g. 10 mins
     earlyCheckoutGracePeriodMinutes: number; // e.g. 5 mins
     workingDays: number[]; // 1 = Monday ... 7 = Sunday
+    weekOffRules?: WeekOffRule[];
+    rotation?: ShiftRotation | null;
     breakDurationMinutes?: number; // unpaid break included in the shift span
     halfDayThresholdMinutes?: number;
     fullDayThresholdMinutes?: number;
@@ -58,6 +62,8 @@ export interface CreateShiftDto {
     gracePeriodMinutes?: number;
     earlyCheckoutGracePeriodMinutes?: number;
     workingDays?: number[];
+    weekOffRules?: WeekOffRule[];
+    rotation?: ShiftRotation | null;
     breakDurationMinutes?: number;
     halfDayThresholdMinutes?: number;
     fullDayThresholdMinutes?: number;
@@ -76,6 +82,8 @@ export interface UpdateShiftDto {
     gracePeriodMinutes?: number;
     earlyCheckoutGracePeriodMinutes?: number;
     workingDays?: number[];
+    weekOffRules?: WeekOffRule[];
+    rotation?: ShiftRotation | null;
     breakDurationMinutes?: number;
     halfDayThresholdMinutes?: number;
     fullDayThresholdMinutes?: number;
@@ -139,12 +147,18 @@ export interface ResolvedEmployeeShift {
     gracePeriodMinutes: number;
     earlyCheckoutGracePeriodMinutes: number;
     workingDays: number[];
+    weekOffRules?: WeekOffRule[];
+    rotation?: ShiftRotation | null;
     breakDurationMinutes?: number;
     halfDayThresholdMinutes?: number;
     fullDayThresholdMinutes?: number;
     overtimeThresholdMinutes?: number;
     isAssigned: boolean;
+    /** ASSIGNMENT = their own assignment, DEFAULT = company default shift, FALLBACK = oldest active shift (no default set). */
+    source?: 'ASSIGNMENT' | 'DEFAULT' | 'FALLBACK';
     assignmentId?: string;
+    effectiveFrom?: string;
+    effectiveTo?: string | null;
 }
 
 export interface ShiftOverviewCounts {

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { catchAsync } from '../../../utils/catchAsync';
 import { SubscriptionService } from './subscription.service';
+import { PlanChangeRequestService } from './plan-change-request.service';
 import { sendSuccess } from '../../../utils/response';
 import {
     CreateSubscriptionInput,
@@ -17,17 +18,47 @@ export class SubscriptionController {
         const result = await SubscriptionService.getCompanySubscription(companyId);
 
         if (!result) {
-            return sendSuccess(res, 'No subscription found for this company', {
+            // No live subscription: still return the last one + history (e.g. when it was stopped).
+            const history = await SubscriptionService.getLastSubscriptionWithHistory(companyId);
+            const planRequests = await PlanChangeRequestService.listForCompany(companyId).catch(() => []);
+            return sendSuccess(res, 'No active subscription for this company', {
                 hasSubscription: false,
                 subscription: null,
-                events: [],
+                lastSubscription: history.lastSubscription,
+                events: history.events,
+                planRequests,
             });
         }
 
+        const planRequests = await PlanChangeRequestService.listForCompany(companyId).catch(() => []);
         sendSuccess(res, 'Subscription retrieved successfully', {
             hasSubscription: true,
             ...result,
+            planRequests,
         });
+    });
+
+    static listPlanRequests = catchAsync(async (req: Request, res: Response) => {
+        const { companyId } = req.params as { companyId: string };
+        const items = await PlanChangeRequestService.listForCompany(companyId);
+        sendSuccess(res, 'Plan requests retrieved', items);
+    });
+
+    /** Body: { immediate?: boolean (default true), note?: string } */
+    static approvePlanRequest = catchAsync(async (req: Request, res: Response) => {
+        const { companyId, requestId } = req.params as { companyId: string; requestId: string };
+        const adminId = (req as any).user.userId;
+        const { immediate, note } = (req.body || {}) as { immediate?: boolean; note?: string };
+        const request = await PlanChangeRequestService.approve(companyId, requestId, adminId, { immediate, note });
+        sendSuccess(res, immediate === false ? 'Approved: the plan changes when the current period ends' : 'Approved: plan changed', request);
+    });
+
+    /** Body: { note: string } — shown to the company. */
+    static rejectPlanRequest = catchAsync(async (req: Request, res: Response) => {
+        const { companyId, requestId } = req.params as { companyId: string; requestId: string };
+        const adminId = (req as any).user.userId;
+        const request = await PlanChangeRequestService.reject(companyId, requestId, adminId, (req.body || {}).note);
+        sendSuccess(res, 'Request declined', request);
     });
 
     static createSubscription = catchAsync(async (req: Request<any, any, CreateSubscriptionInput>, res: Response) => {
@@ -87,10 +118,33 @@ export class SubscriptionController {
     static cancelSubscription = catchAsync(async (req: Request<any, any, CancelSubscriptionInput>, res: Response) => {
         const { companyId } = req.params as any;
         const adminId = (req as any).user.userId;
-        const { cancelImmediate, reason } = req.body;
+        const { cancelImmediate, reason, effectiveAt } = req.body;
 
-        const sub = await SubscriptionService.cancelSubscription(companyId, adminId, cancelImmediate, reason);
-        sendSuccess(res, 'Subscription cancelled successfully', sub, 200);
+        const sub = await SubscriptionService.cancelSubscription(companyId, adminId, cancelImmediate, reason, effectiveAt);
+        const message = effectiveAt
+            ? 'Subscription stop scheduled successfully'
+            : cancelImmediate
+              ? 'Subscription stopped successfully'
+              : 'Subscription will be cancelled at the end of the billing period';
+        sendSuccess(res, message, sub, 200);
+    });
+
+    static renewSubscription = catchAsync(async (req: Request, res: Response) => {
+        const { companyId } = req.params as any;
+        const adminId = (req as any).user.userId;
+        const result = await SubscriptionService.renewSubscription(companyId, adminId);
+        const message =
+            result.outcome === 'STOP_REMOVED'
+                ? 'Scheduled stop removed — the plan continues as normal'
+                : `Subscription reactivated until ${new Date(result.activeUntil as any).toDateString()}`;
+        sendSuccess(res, message, result, 200);
+    });
+
+    static removeScheduledStop = catchAsync(async (req: Request, res: Response) => {
+        const { companyId } = req.params as any;
+        const adminId = (req as any).user.userId;
+        const sub = await SubscriptionService.removeScheduledStop(companyId, adminId);
+        sendSuccess(res, 'Scheduled stop removed', sub, 200);
     });
 
     static grantComplimentaryPlan = catchAsync(async (req: Request<any, any, ComplimentarySubscriptionInput>, res: Response) => {

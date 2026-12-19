@@ -2,11 +2,33 @@ import { Types } from 'mongoose';
 import { AuthSession } from '../../auth/session/auth-session.model';
 import { AuditLog } from '../../audit-logs/audit-log.model';
 import { AuditAction } from '../../audit-logs/audit-log.types';
+import { AuditLogService } from '../../audit-logs/audit-log.service';
+import { AppError } from '../../../utils/AppError';
 import { User } from '../../users/user.model';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../shared/pagination.util';
 import { SecuritySummaryData } from './security.types';
 
 export class SuperAdminSecurityService {
+    /** Revokes one sign-in session (refresh token). Access tokens expire within 15 min. */
+    public static async revokeSession(sessionId: string, actorUserId: string) {
+        if (!Types.ObjectId.isValid(sessionId)) throw AppError.badRequest('Invalid session ID');
+        const session = await AuthSession.findById(sessionId).populate('userId', 'email companyId').lean();
+        if (!session) throw AppError.notFound('Session not found');
+        if ((session as any).revokedAt) throw AppError.badRequest('Session is already revoked');
+
+        await AuthSession.updateOne({ _id: session._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+        const user: any = (session as any).userId;
+        await AuditLogService.log({
+            action: AuditAction.SESSION_REVOKED,
+            actorId: actorUserId,
+            targetUserId: user?._id ? String(user._id) : null,
+            companyId: user?.companyId ? String(user.companyId) : null,
+            success: true,
+            description: `Super Admin revoked a session of ${user?.email ?? 'a user'}`,
+        });
+        return { id: sessionId, revoked: true };
+    }
+
     /**
      * Platform security metrics summary.
      */

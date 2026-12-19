@@ -8,6 +8,18 @@ export interface RoleSeedResult {
     total: number;
 }
 
+/**
+ * Action permissions every member (User / EMPLOYEE / MANAGER roles) has by default.
+ * A Company Admin turns them off per member via PUT /v1/company/users/permissions
+ * (stored as user.revokedPermissions). Keep in sync with web MemberPermissionsPanel
+ * and mobile manageablePermissions.ts (defaultOn).
+ */
+export const DEFAULT_ON_MEMBER_PERMISSION_NAMES = [
+    'PROJECT_CREATE',
+    'PROJECT_UPDATE',
+    'QUICK_MEETING_CREATE',
+];
+
 export const BASE_MEMBER_PERMISSION_NAMES = [
     'DASHBOARD_READ',
     'PROJECT_READ',
@@ -15,6 +27,7 @@ export const BASE_MEMBER_PERMISSION_NAMES = [
     'MEETING_READ',
     'REPORT_READ',
     'NOTIFICATION_SOUND_READ',
+    ...DEFAULT_ON_MEMBER_PERMISSION_NAMES,
 ];
 
 /**

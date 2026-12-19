@@ -67,14 +67,13 @@ const paymentAttemptSchema = new Schema<IPaymentAttemptDocument>(
             default: 'test',
             required: true,
         },
+        // No default: an unset id must stay *missing*, never null (see the unique indexes below).
         providerOrderId: {
             type: String,
-            default: null,
             trim: true,
         },
         providerPaymentId: {
             type: String,
-            default: null,
             trim: true,
         },
         providerSubscriptionId: {
@@ -211,16 +210,18 @@ paymentAttemptSchema.index(
     { unique: true }
 );
 
-// 2. Provider Payment ID uniqueness (sparse so nulls are allowed before payment happens)
+// 2. Provider Payment ID uniqueness, only for real ids. A *sparse* unique index still indexes an
+//    explicit null, so the second unpaid attempt collided with the first and every "Pay now" failed
+//    with a 409 ("Idempotency conflict on concurrent creation"). Partial = attempts without an id are free.
 paymentAttemptSchema.index(
     { providerPaymentId: 1 },
-    { unique: true, sparse: true }
+    { unique: true, name: 'providerPaymentId_unique_when_set', partialFilterExpression: { providerPaymentId: { $type: 'string' } } }
 );
 
-// 3. Provider Order ID uniqueness (sparse)
+// 3. Provider Order ID uniqueness, only for real ids (same reason).
 paymentAttemptSchema.index(
     { providerOrderId: 1 },
-    { unique: true, sparse: true }
+    { unique: true, name: 'providerOrderId_unique_when_set', partialFilterExpression: { providerOrderId: { $type: 'string' } } }
 );
 
 // 4. Billing obligation index for checking active obligations

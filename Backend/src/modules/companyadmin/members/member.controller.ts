@@ -9,7 +9,7 @@ export const updateMemberStatus = catchAsync(async (req: AuthenticatedRequest, r
     const { memberId } = req.params;
     const { status } = req.body;
 
-    const result = await MemberService.updateMemberStatus(companyId, memberId as string, status);
+    const result = await MemberService.updateMemberStatus(companyId, memberId as string, status, req.user?.userId as string);
     return sendSuccess(res, 'Member status updated', result);
 });
 

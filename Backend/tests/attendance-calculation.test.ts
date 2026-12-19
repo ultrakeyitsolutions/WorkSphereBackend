@@ -290,13 +290,10 @@ describe('Attendance Calculation Service - Unit Tests', () => {
 
     describe('Timesheet Calculator Null-Safety', () => {
         it('should safely return zero metrics without crashing when attendance record has null checkInTime', () => {
-            const mockAttendance: any = {
-                actual: { firstCheckIn: null, lastCheckOut: null, workedMinutes: 0 },
-                checkInTime: null,
-                checkOutTime: null,
-            };
+            const mockAttendance = { attendanceId: 'a1', checkIn: null, checkOut: null, workedMinutes: 0, scheduledMinutes: null };
+            const day = { date: '2026-05-01', start: new Date('2026-05-01T00:00:00Z'), end: new Date('2026-05-01T23:59:59.999Z') };
 
-            const metrics = TimesheetCalculatorService.calculateDayMetrics(mockAttendance, []);
+            const metrics = TimesheetCalculatorService.calculateDayMetrics(mockAttendance, [], day);
             expect(metrics.totalWorkHours).toBe(0);
             expect(metrics.productionHours).toBe(0);
             expect(metrics.idleHours).toBe(0);

@@ -32,6 +32,8 @@ export interface IAttendancePolicies {
     autoCheckOutTime?: string; // HH:mm format, e.g. "20:00"
     overtimeThresholdMinutes: number;
     halfDayThresholdMinutes: number;
+    compOffEnabled: boolean;
+    compOffExpiryDays: number; // 0 = never expires
 }
 
 export interface ISecurityPolicies {

@@ -11,10 +11,30 @@ import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import { AuthSession } from '../../auth/session/auth-session.model';
 import { SessionService } from '../../auth/session/session.service';
+import { getSocketServer } from '../../../sockets/socket-server';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../shared/pagination.util';
 import { UserStatisticsData, UserEffectivePermissionsData } from './users.types';
 import { AppError } from '../../../utils/AppError';
 import { SuperAdminNotificationService } from '../notifications/super-admin-notification.service';
+import { randomInt } from 'crypto';
+import { hashPassword } from '../../../utils/password';
+import { sendPlatformEmail } from '../shared/platform-messaging';
+import { computeEffectivePermissions } from '../../permissions/effective-permissions';
+
+const STRONG_PASSWORD = [/[A-Z]/, /[a-z]/, /[0-9]/, /[^A-Za-z0-9]/];
+
+/** 14-char temporary password that always meets the strong-password rules. */
+function generateTemporaryPassword(): string {
+    const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '!@#$%&*?'];
+    const all = sets.join('');
+    const chars = sets.map((set) => set[randomInt(set.length)]);
+    while (chars.length < 14) chars.push(all[randomInt(all.length)]);
+    for (let i = chars.length - 1; i > 0; i--) {
+        const j = randomInt(i + 1);
+        [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join('');
+}
 
 export class SuperAdminUsersService {
     /**
@@ -264,24 +284,9 @@ export class SuperAdminUsersService {
             throw AppError.notFound('User not found');
         }
 
-        const role = user.role as any;
-        const roleName = role?.name || 'MEMBER';
-
-        const baseRolePermissions: string[] = (role?.permissions || [])
-            .map((p: any) => (typeof p === 'object' && p ? p.name : p))
-            .filter(Boolean);
-
-        const grantedPermissions: string[] = ((user as any).grantedPermissions || [])
-            .map((p: any) => (typeof p === 'object' && p ? p.name : p))
-            .filter(Boolean);
-
-        const revokedPermissions: string[] = ((user as any).revokedPermissions || [])
-            .map((p: any) => (typeof p === 'object' && p ? p.name : p))
-            .filter(Boolean);
-
-        const effectiveSet = new Set(baseRolePermissions);
-        grantedPermissions.forEach((p) => effectiveSet.add(p));
-        revokedPermissions.forEach((p) => effectiveSet.delete(p));
+        const { roleName: resolvedRoleName, baseRolePermissions, grantedPermissions, revokedPermissions, effectivePermissions } =
+            computeEffectivePermissions(user);
+        const roleName = resolvedRoleName || 'MEMBER';
 
         return {
             userId,
@@ -289,13 +294,109 @@ export class SuperAdminUsersService {
             baseRolePermissions,
             grantedPermissions,
             revokedPermissions,
-            effectivePermissions: Array.from(effectiveSet),
+            effectivePermissions,
         };
     }
 
     /**
      * Updates user status (ACTIVE, INACTIVE, SUSPENDED) with synchronization.
      */
+    /**
+     * Signs a user out everywhere: revokes every refresh session and drops live
+     * sockets. (Already-issued access tokens expire on their own within 15 min.)
+     */
+    public static async forceLogout(userId: string, actorUserId: string) {
+        if (!Types.ObjectId.isValid(userId)) throw AppError.badRequest('Invalid user ID');
+        const user = await User.findById(userId).select('email companyId').lean();
+        if (!user) throw AppError.notFound('User not found');
+
+        const revoked = await SessionService.revokeAllUserSessions(userId);
+        getSocketServer()?.in(`user:${userId}`).disconnectSockets(true);
+
+        await AuditLogService.log({
+            action: AuditAction.ALL_SESSIONS_REVOKED,
+            actorId: actorUserId,
+            targetUserId: userId,
+            companyId: (user as any).companyId ? String((user as any).companyId) : null,
+            success: true,
+            description: `Super Admin signed out ${(user as any).email} from all devices (${revoked} sessions)`,
+        });
+        return { revokedSessions: revoked };
+    }
+
+    /**
+     * Sets a temporary password for any non-Super-Admin user. The user must pick
+     * a new one at next sign-in, and every existing session is ended.
+     * When no password is given, a strong one is generated and returned once.
+     */
+    public static async resetUserPassword(
+        userId: string,
+        actorUserId: string,
+        opts: { password?: string; sendEmail?: boolean }
+    ) {
+        if (!Types.ObjectId.isValid(userId)) throw AppError.badRequest('Invalid user ID');
+        if (userId === actorUserId) throw AppError.badRequest('Use Change password to update your own password.');
+
+        const user = await User.findById(userId).populate('role');
+        if (!user) throw AppError.notFound('User not found');
+        const roleName = (user.role as any)?.name || '';
+        if (roleName === 'SUPER_ADMIN') throw AppError.forbidden("Super Admin passwords can't be reset here.");
+
+        const provided = opts.password?.trim();
+        if (provided && (provided.length < 8 || !STRONG_PASSWORD.every((r) => r.test(provided)))) {
+            throw AppError.badRequest('Password needs 8+ characters with upper and lower case letters, a number and a symbol.');
+        }
+        const temporaryPassword = provided || generateTemporaryPassword();
+
+        user.password = await hashPassword(temporaryPassword);
+        (user as any).mustChangePassword = true;
+        await user.save();
+
+        const revoked = await SessionService.revokeAllUserSessions(userId);
+        getSocketServer()?.in(`user:${userId}`).disconnectSockets(true);
+
+        let emailed = false;
+        if (opts.sendEmail && user.email) {
+            const result = await sendPlatformEmail({
+                to: [user.email],
+                subject: 'Your WorkSphere password was reset',
+                title: 'Your password was reset',
+                message:
+                    `Hi ${user.name || 'there'},
+
+A platform administrator reset your password. ` +
+                    `Sign in with this temporary password, then choose a new one:
+
+${temporaryPassword}
+
+` +
+                    `If you didn't expect this, contact your company administrator.`,
+                actionUrl: '/auth/login',
+                actionLabel: 'Sign in',
+                companyId: user.companyId ? String(user.companyId) : null,
+                category: 'password-reset',
+            });
+            emailed = result.sent > 0;
+        }
+
+        await AuditLogService.log({
+            action: AuditAction.PASSWORD_RESET,
+            actorId: actorUserId,
+            targetUserId: userId,
+            targetEmail: user.email,
+            companyId: user.companyId ? String(user.companyId) : null,
+            success: true,
+            description: `Super Admin reset the password of ${user.email}${emailed ? ' (emailed)' : ''}; ${revoked} sessions ended`,
+        });
+
+        return {
+            // Only echo a password the Super Admin didn't type themselves.
+            temporaryPassword: provided ? null : temporaryPassword,
+            emailed,
+            revokedSessions: revoked,
+        };
+    }
+
     public static async updateUserStatus(userId: string, status: string, actorUserId: string) {
         if (!Types.ObjectId.isValid(userId)) {
             throw AppError.badRequest('Invalid user ID');
@@ -305,6 +406,10 @@ export class SuperAdminUsersService {
         const normalized = status ? status.toUpperCase() : '';
         if (!validStatuses.includes(normalized)) {
             throw AppError.badRequest(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
+        }
+
+        if (userId === actorUserId) {
+            throw AppError.badRequest("You can't change your own account status.");
         }
 
         const user = await User.findById(userId).populate('role');
@@ -330,6 +435,8 @@ export class SuperAdminUsersService {
 
         if (!isActive) {
             await SessionService.revokeAllUserSessions(String(user._id)).catch(() => {});
+            // Drop live connections too, so open tabs stop receiving data right away.
+            getSocketServer()?.in(`user:${String(user._id)}`).disconnectSockets(true);
         }
 
         // If this user is an admin of a company, synchronize company status

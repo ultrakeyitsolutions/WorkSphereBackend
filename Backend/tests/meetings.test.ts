@@ -788,10 +788,36 @@ describe('Quick Meeting System Tests', () => {
 
             await MeetingSchedulerJob.processReminders();
 
+            // Atomic claim: the flag is part of the filter, so only one server instance wins.
             expect(mocks.meetingUpdateOne).toHaveBeenCalledWith(
-                { _id: expect.anything() },
+                { _id: expect.anything(), reminded15Min: { $ne: true } },
                 { $set: { reminded15Min: true } }
             );
+            expect(mocks.participantFind).toHaveBeenCalled();
+        });
+
+        it('does not send a reminder another instance already claimed', async () => {
+            const startAt = new Date(Date.now() + 12 * 60 * 1000);
+            mocks.meetingFind.mockReturnValue({
+                lean: vi.fn().mockResolvedValue([
+                    {
+                        _id: new Types.ObjectId(MEETING_OBJECT_ID),
+                        companyId: new Types.ObjectId(COMPANY_ID),
+                        organizerId: new Types.ObjectId(ORGANIZER_ID),
+                        title: 'Already claimed',
+                        scheduledStartAt: startAt,
+                        status: MeetingStatus.ACCEPTED,
+                        reminded15Min: false,
+                        reminded5Min: false,
+                    },
+                ]),
+            });
+            mocks.meetingUpdateOne.mockResolvedValue({ modifiedCount: 0 });
+            mocks.participantFind.mockClear();
+
+            await MeetingSchedulerJob.processReminders();
+
+            expect(mocks.participantFind).not.toHaveBeenCalled();
         });
     });
 });

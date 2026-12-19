@@ -3,6 +3,7 @@ import { User } from './user.model';
 import { IUser } from './user.types';
 import { Role } from '../roles/role.model';
 import { Permission } from '../permissions/permission.model';
+import { computeEffectivePermissions } from '../permissions/effective-permissions';
 
 export class UserService {
     static async findByEmail(email: string) {
@@ -13,7 +14,7 @@ export class UserService {
 
         // A. User.findOne({ email }) without any populate
         const userStart = performance.now();
-        const user = await User.findOne({ email });
+        const user = await User.findOne({ email }, '+password');
         const userQueryTime = performance.now() - userStart;
 
         if (!user) {
@@ -138,21 +139,7 @@ export class UserService {
             return true;
         }
 
-        const baseRolePermissions: string[] = (role?.permissions || []).map(
-            (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-        ).filter(Boolean);
-
-        const grantedPermissions: string[] = ((user as any).grantedPermissions || []).map(
-            (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-        ).filter(Boolean);
-
-        const revokedPermissions: string[] = ((user as any).revokedPermissions || []).map(
-            (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-        ).filter(Boolean);
-
-        const effectivePermissionsSet = new Set(baseRolePermissions);
-        grantedPermissions.forEach(perm => effectivePermissionsSet.add(perm));
-        revokedPermissions.forEach(perm => effectivePermissionsSet.delete(perm));
+        const effectivePermissionsSet = new Set(computeEffectivePermissions(user).effectivePermissions);
 
         return effectivePermissionsSet.has(requiredPermission);
     }

@@ -2,6 +2,7 @@
     import { AuthenticatedRequest } from '../modules/auth/auth.types';
     import { sendError } from '../utils/response';
     import { UserService } from '../modules/users/user.service';
+    import { computeEffectivePermissions } from '../modules/permissions/effective-permissions';
 
     export const authorizeRoles = (...allowedRoles: string[]) => {
         return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -43,23 +44,8 @@
                     return next();
                 }
 
-                const baseRolePermissions: string[] = (role.permissions || []).map(
-                    (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-                ).filter(Boolean);
+                const effectivePermissions = computeEffectivePermissions(user).effectivePermissions;
 
-                const grantedPermissions: string[] = ((user as any).grantedPermissions || []).map(
-                    (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-                ).filter(Boolean);
-
-                const revokedPermissions: string[] = ((user as any).revokedPermissions || []).map(
-                    (perm: any) => (typeof perm === 'object' && perm ? perm.name : '')
-                ).filter(Boolean);
-
-                const effectivePermissionsSet = new Set(baseRolePermissions);
-                grantedPermissions.forEach(perm => effectivePermissionsSet.add(perm));
-                revokedPermissions.forEach(perm => effectivePermissionsSet.delete(perm));
-
-                const effectivePermissions = Array.from(effectivePermissionsSet);
 
                 const hasAllPermissions = requiredPermissions.every((perm) =>
                     effectivePermissions.includes(perm)

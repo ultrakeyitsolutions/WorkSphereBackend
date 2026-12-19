@@ -13,6 +13,9 @@ router.get('/summary', SuperAdminSecurityController.getSummary);
 // GET /api/superadmin/security/sessions
 router.get('/sessions', SuperAdminSecurityController.listSessions);
 
+// DELETE /api/superadmin/security/sessions/:sessionId — revoke one session
+router.delete('/sessions/:sessionId', SuperAdminSecurityController.revokeSession);
+
 // GET /api/superadmin/security/events
 router.get('/events', SuperAdminSecurityController.listEvents);
 

@@ -4,7 +4,7 @@ import Redis from 'ioredis';
 import { getSocketServer } from '../../../sockets/socket-server';
 import { FeatureAccessService, FeatureFlagKey } from './feature-access.service';
 import { MONITORING_SOCKET_EVENTS } from '../live-monitoring/live-monitoring.types';
-import { getRedisClient } from '../../../config/redis';
+import { getRedisClient, deleteKeysByPattern } from '../../../config/redis';
 import { ModuleKey } from '../module-access/module-access.types';
 import { VALID_MODULE_KEYS } from '../module-access/module-access.constants';
 
@@ -377,11 +377,7 @@ export class FeatureRevocationService {
                     ];
                     await redis.del(...keys).catch(() => {});
                 } else {
-                    const pattern = `worksphere:cache:module_access:${normalizedCompanyId}:*`;
-                    const keys = await redis.keys(pattern).catch(() => []);
-                    if (keys.length > 0) {
-                        await redis.del(...keys).catch(() => {});
-                    }
+                    await deleteKeysByPattern(redis, `worksphere:cache:module_access:${normalizedCompanyId}:*`);
                 }
             }
         } catch (err: any) {
@@ -562,13 +558,8 @@ export class FeatureRevocationService {
     private static async invalidateCompanyModuleAccessCache(companyId: string): Promise<void> {
         try {
             const redis = getRedisClient();
-            if (!redis || typeof redis.keys !== 'function') return;
-
-            const pattern = `worksphere:cache:module_access:${companyId}:*`;
-            const keys = await redis.keys(pattern).catch(() => []);
-            if (keys.length > 0) {
-                await redis.del(...keys).catch(() => {});
-            }
+            if (!redis) return;
+            await deleteKeysByPattern(redis, `worksphere:cache:module_access:${companyId}:*`);
         } catch {
             // Cache invalidation failures must never block revocation delivery
         }

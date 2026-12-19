@@ -1,143 +1,55 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../auth/auth.types';
+import { AppError } from '../../utils/AppError';
 import { PerformanceService } from './performance.service';
 
+type Loader = (req: AuthenticatedRequest) => Promise<unknown>;
+
 /**
- * GET /api/v1/company/users/:userId/performance
- * Returns high-level performance overview summary metrics.
+ * Wraps a loader with consistent auth + error handling.
+ * Known errors (AppError) keep their status; anything else is a 500 with a generic message.
  */
-export const getPerformanceSummary = async (req: AuthenticatedRequest, res: Response) => {
+const handle = (fallbackMessage: string, load: Loader) => async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.user) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
     try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Unauthorized' });
-        }
-
-        const targetUserId = req.params.userId as string;
-        const query = req.query as any;
-
-        const summary = await PerformanceService.getPerformanceSummary(req.user, targetUserId, query);
-
-        return res.status(200).json({
-            success: true,
-            data: summary,
-        });
+        const data = await load(req);
+        return res.status(200).json({ success: true, data });
     } catch (err: any) {
-        const status = err.statusCode || (err.message?.includes('Forbidden') ? 403 : err.message?.includes('not found') ? 404 : 500);
+        const status = err instanceof AppError || typeof err?.statusCode === 'number' ? err.statusCode : 500;
+        if (status >= 500) console.error(`[performance] ${fallbackMessage}:`, err);
         return res.status(status).json({
             success: false,
-            message: err.message || 'Failed to fetch performance summary',
+            message: status >= 500 ? fallbackMessage : err.message,
         });
     }
 };
 
-/**
- * GET /api/v1/company/users/:userId/performance/timeline
- * Returns paginated chronological event timeline.
- */
-export const getPerformanceTimeline = async (req: AuthenticatedRequest, res: Response) => {
-    try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Unauthorized' });
-        }
+const target = (req: AuthenticatedRequest) => String(req.params.userId);
+const q = (req: AuthenticatedRequest) => req.query as any;
 
-        const targetUserId = req.params.userId as string;
-        const query = req.query as any;
+/** GET /api/v1/company/users/:userId/performance */
+export const getPerformanceSummary = handle('Failed to fetch performance summary', (req) =>
+    PerformanceService.getPerformanceSummary(req.user!, target(req), q(req))
+);
 
-        const timeline = await PerformanceService.getTimeline(req.user, targetUserId, query);
+/** GET /api/v1/company/users/:userId/performance/timeline */
+export const getPerformanceTimeline = handle('Failed to fetch performance timeline', (req) =>
+    PerformanceService.getTimeline(req.user!, target(req), q(req))
+);
 
-        return res.status(200).json({
-            success: true,
-            data: timeline,
-        });
-    } catch (err: any) {
-        const status = err.statusCode || (err.message?.includes('Forbidden') ? 403 : 500);
-        return res.status(status).json({
-            success: false,
-            message: err.message || 'Failed to fetch performance timeline',
-        });
-    }
-};
+/** GET /api/v1/company/users/:userId/performance/tasks */
+export const getPerformanceTasks = handle('Failed to fetch performance task breakdown', (req) =>
+    PerformanceService.getTasks(req.user!, target(req), q(req))
+);
 
-/**
- * GET /api/v1/company/users/:userId/performance/tasks
- * Returns paginated task breakdown list.
- */
-export const getPerformanceTasks = async (req: AuthenticatedRequest, res: Response) => {
-    try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Unauthorized' });
-        }
+/** GET /api/v1/company/users/:userId/performance/meetings */
+export const getPerformanceMeetings = handle('Failed to fetch performance meeting breakdown', (req) =>
+    PerformanceService.getMeetings(req.user!, target(req), q(req))
+);
 
-        const targetUserId = req.params.userId as string;
-        const query = req.query as any;
-
-        const tasksResult = await PerformanceService.getTasks(req.user, targetUserId, query);
-
-        return res.status(200).json({
-            success: true,
-            data: tasksResult,
-        });
-    } catch (err: any) {
-        const status = err.statusCode || (err.message?.includes('Forbidden') ? 403 : 500);
-        return res.status(status).json({
-            success: false,
-            message: err.message || 'Failed to fetch performance task breakdown',
-        });
-    }
-};
-
-/**
- * GET /api/v1/company/users/:userId/performance/meetings
- * Returns paginated meeting breakdown list.
- */
-export const getPerformanceMeetings = async (req: AuthenticatedRequest, res: Response) => {
-    try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Unauthorized' });
-        }
-
-        const targetUserId = req.params.userId as string;
-        const query = req.query as any;
-
-        const meetingsResult = await PerformanceService.getMeetings(req.user, targetUserId, query);
-
-        return res.status(200).json({
-            success: true,
-            data: meetingsResult,
-        });
-    } catch (err: any) {
-        const status = err.statusCode || (err.message?.includes('Forbidden') ? 403 : 500);
-        return res.status(status).json({
-            success: false,
-            message: err.message || 'Failed to fetch performance meeting breakdown',
-        });
-    }
-};
-
-/**
- * GET /api/v1/company/users/:userId/performance/daily
- * Returns day-by-day trend metrics.
- */
-export const getPerformanceDaily = async (req: AuthenticatedRequest, res: Response) => {
-    try {
-        if (!req.user) {
-            return res.status(401).json({ success: false, message: 'Unauthorized' });
-        }
-
-        const targetUserId = req.params.userId as string;
-        const query = req.query as any;
-
-        const dailyResult = await PerformanceService.getDailyTrends(req.user, targetUserId, query);
-
-        return res.status(200).json({
-            success: true,
-            data: dailyResult,
-        });
-    } catch (err: any) {
-        const status = err.statusCode || (err.message?.includes('Forbidden') ? 403 : 500);
-        return res.status(status).json({
-            success: false,
-            message: err.message || 'Failed to fetch performance daily trends',
-        });
-    }
-};
+/** GET /api/v1/company/users/:userId/performance/daily */
+export const getPerformanceDaily = handle('Failed to fetch performance daily trends', (req) =>
+    PerformanceService.getDailyTrends(req.user!, target(req), q(req))
+);

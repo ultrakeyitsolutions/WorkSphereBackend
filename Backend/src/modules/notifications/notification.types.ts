@@ -105,6 +105,16 @@ export const NOTIFICATION_TYPES: Record<string, NotificationTypeDefinition> = {
         allowedVariables: ['actorName', 'recipientName', 'projectName'],
         defaultEnabled: true,
     },
+    /** Sent to company admins whenever a project, task or member is deleted, with the reason. */
+    ITEM_DELETED: {
+        category: 'SYSTEM',
+        defaultTitle: 'Item Deleted',
+        defaultMessage: '{{actorName}} deleted {{itemType}} "{{itemName}}". Reason: {{reason}}',
+        defaultStyle: 'WARNING',
+        icon: 'trash-2',
+        allowedVariables: ['actorName', 'recipientName', 'itemType', 'itemName', 'reason'],
+        defaultEnabled: true,
+    },
 
     // ── SPRINT ────────────────────────────────────────────────────────────────
     SPRINT_CREATED: {
@@ -830,6 +840,24 @@ export const NOTIFICATION_TYPES: Record<string, NotificationTypeDefinition> = {
         allowedVariables: ['recipientName', 'companyName', 'planName', 'actorName', 'reason', 'periodEnd'],
         defaultEnabled: true,
     },
+    PLAN_CHANGE_REQUEST_APPROVED: {
+        category: 'SUBSCRIPTION',
+        defaultTitle: 'Plan Change Approved',
+        defaultMessage: 'Your request to move to {{planName}} was approved. {{outcome}}',
+        defaultStyle: 'SUCCESS',
+        icon: 'check-circle',
+        allowedVariables: ['recipientName', 'companyName', 'planName', 'outcome', 'note'],
+        defaultEnabled: true,
+    },
+    PLAN_CHANGE_REQUEST_REJECTED: {
+        category: 'SUBSCRIPTION',
+        defaultTitle: 'Plan Change Declined',
+        defaultMessage: 'Your request to move to {{planName}} was declined: {{note}}',
+        defaultStyle: 'WARNING',
+        icon: 'x-circle',
+        allowedVariables: ['recipientName', 'companyName', 'planName', 'note'],
+        defaultEnabled: true,
+    },
     PLAN_UPGRADE_REQUESTED: {
         category: 'SUBSCRIPTION',
         defaultTitle: 'Plan Upgrade Requested',
@@ -989,6 +1017,16 @@ export const NOTIFICATION_TYPES: Record<string, NotificationTypeDefinition> = {
     },
 
     // ── SUPERADMIN: SUBSCRIPTION & PAYMENTS ────────────────────────────────────
+    PLAN_DOWNGRADE_REQUESTED: {
+        category: 'SUBSCRIPTION_PAYMENTS',
+        defaultTitle: 'Downgrade Requested',
+        defaultMessage: '"{{companyName}}" asked to move from {{fromPlanName}} to {{planName}} now: {{reason}}',
+        defaultStyle: 'WARNING',
+        defaultPriority: 'HIGH',
+        icon: 'arrow-down-circle',
+        allowedVariables: ['companyName', 'fromPlanName', 'planName', 'reason', 'actorName'],
+        defaultEnabled: true,
+    },
     SUBSCRIPTION_PURCHASED: {
         category: 'SUBSCRIPTION_PAYMENTS',
         defaultTitle: 'New Subscription Purchased',

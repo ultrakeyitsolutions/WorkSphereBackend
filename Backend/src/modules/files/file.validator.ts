@@ -1,5 +1,14 @@
 import { z } from 'zod';
 import { StorageLimits, StorageAllowedTypes } from '../super-admin/storage/storage-config.types';
+import { MB, formatBytes, limitMbToBytes, DEFAULT_FILE_LIMITS_MB } from '../../utils/file-size';
+
+export type FileCategory = 'image' | 'document' | 'audio' | 'video';
+
+/** Per-file byte limit for a category (Super Admin → Storage → Limits), never "no limit". */
+export const categoryLimitBytes = (limits: Partial<StorageLimits> | undefined, category: FileCategory): number => {
+    const key = `${category}MaxSizeMB` as keyof StorageLimits;
+    return limitMbToBytes(limits?.[key], DEFAULT_FILE_LIMITS_MB[key]);
+};
 
 export const DANGEROUS_EXTENSIONS = new Set([
     'exe', 'bat', 'cmd', 'sh', 'bash', 'vbs', 'js', 'mjs', 'cjs',
@@ -53,20 +62,16 @@ export const validateUploadedFile = (
         };
     }
 
-    // 4. Max size check
-    let maxMB = 15;
-    if (category === 'image') maxMB = limits.imageMaxSizeMB;
-    else if (category === 'document') maxMB = limits.documentMaxSizeMB;
-    else if (category === 'audio') maxMB = limits.audioMaxSizeMB;
-    else if (category === 'video') maxMB = limits.videoMaxSizeMB;
-
-    const maxBytes = maxMB * 1024 * 1024;
-    const currentMB = Number((fileSizeBytes / (1024 * 1024)).toFixed(2));
+    // 4. Max size check. A missing/zero/invalid stored limit used to make this
+    // check pass for ANY size; it now falls back to the default for the category.
+    const maxBytes = categoryLimitBytes(limits, category);
+    const maxMB = maxBytes / MB;
+    const currentMB = Number((fileSizeBytes / MB).toFixed(4));
 
     if (fileSizeBytes > maxBytes) {
         return {
             valid: false,
-            error: `File size (${currentMB} MB) exceeds the configured maximum limit of ${maxMB} MB for ${category} files.`,
+            error: `File size (${formatBytes(fileSizeBytes)}) exceeds the configured maximum limit of ${formatBytes(maxBytes)} for ${category} files.`,
             limitMB: maxMB,
             currentSizeMB: currentMB,
             category,

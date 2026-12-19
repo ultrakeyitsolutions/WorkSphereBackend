@@ -1,3 +1,4 @@
+﻿import { buildSearchRegex } from '../../utils/regex';
 import { Types } from 'mongoose';
 import { Release } from './release.model';
 import { ReleaseStatus } from './release.types';
@@ -10,6 +11,56 @@ import { AuditAction } from '../audit-logs/audit-log.types';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
 
 export class ReleaseService {
+    /**
+     * Keep "Ready to ship" in step with the release's tasks. Call after anything that can finish,
+     * reopen, add or remove a task of the release.
+     *  - Planned / In progress, and every task (at least one) is done → Ready to ship.
+     *  - Ready to ship, and a task is no longer done (or none are left) → In progress.
+     * Released and cancelled releases are left alone.
+     */
+    static async syncReadiness(companyId: string, projectId: string, releaseId: string | Types.ObjectId | null | undefined, actorId?: string) {
+        if (!releaseId || !Types.ObjectId.isValid(String(releaseId))) return;
+        const release = await Release.findOne({
+            _id: new Types.ObjectId(String(releaseId)),
+            projectId: new Types.ObjectId(projectId),
+            companyId: new Types.ObjectId(companyId),
+        });
+        if (!release) return;
+        if (release.status === ReleaseStatus.RELEASED || release.status === ReleaseStatus.CANCELLED) return;
+
+        const stats = await Task.aggregate([
+            { $match: { projectId: new Types.ObjectId(projectId), releaseId: release._id, isArchived: false } },
+            { $group: { _id: null, total: { $sum: 1 }, done: { $sum: { $cond: [{ $eq: ['$progress', 100] }, 1, 0] } } } },
+        ]);
+        const total = stats[0]?.total || 0;
+        const done = stats[0]?.done || 0;
+        const allDone = total > 0 && done === total;
+
+        if (allDone && (release.status === ReleaseStatus.PLANNED || release.status === ReleaseStatus.IN_PROGRESS)) {
+            release.status = ReleaseStatus.READY_TO_SHIP;
+            await release.save();
+            AuditLogService.log({
+                action: AuditAction.RELEASE_READY,
+                actorId: actorId || String(release.createdBy),
+                companyId,
+                metadata: { projectId, releaseId: String(release._id), version: release.version },
+                description: `Release "${release.name}" (${release.version}) has 100% completed tasks and is READY_TO_SHIP`,
+            });
+            NotificationEventBus.getInstance().publish({
+                type: 'RELEASE_READY',
+                companyId,
+                actorId: actorId || String(release.createdBy),
+                projectId,
+                entityId: String(release._id),
+                entityType: 'RELEASE',
+                metadata: { releaseName: release.name, version: release.version, projectId },
+            });
+        } else if (!allDone && release.status === ReleaseStatus.READY_TO_SHIP) {
+            release.status = ReleaseStatus.IN_PROGRESS;
+            await release.save();
+        }
+    }
+
     /**
      * Create a new Release.
      */
@@ -26,6 +77,7 @@ export class ReleaseService {
             status?: ReleaseStatus;
             releaseNotes?: string | null;
             sprintIds?: string[];
+            taskIds?: string[];
         }
     ) {
         const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
@@ -42,6 +94,9 @@ export class ReleaseService {
 
         if (existingVersion) {
             throw AppError.conflict(`Release version "${data.version}" already exists in this project`);
+        }
+        if (data.status === ReleaseStatus.RELEASED) {
+            throw AppError.badRequest('Create the release first, then publish it when its tasks are done.');
         }
 
         const sprintObjectIds = (data.sprintIds || [])
@@ -61,6 +116,33 @@ export class ReleaseService {
             sprintIds: sprintObjectIds,
             createdBy: new Types.ObjectId(userId),
         });
+
+        // Put the chosen tasks in this release. Tasks that already shipped in a published release keep it.
+        const taskObjectIds = Array.from(new Set(data.taskIds || []))
+            .filter((id) => Types.ObjectId.isValid(id))
+            .map((id) => new Types.ObjectId(id));
+        let addedTasks = 0;
+        let addedDone = 0;
+        if (taskObjectIds.length > 0) {
+            const shipped = await Release.find({ projectId: new Types.ObjectId(projectId), status: ReleaseStatus.RELEASED })
+                .select('_id')
+                .lean();
+            const taskFilter = {
+                _id: { $in: taskObjectIds },
+                projectId: new Types.ObjectId(projectId),
+                companyId: new Types.ObjectId(companyId),
+                isArchived: false,
+                releaseId: { $nin: shipped.map((r) => r._id) },
+            };
+            // Open releases the tasks are leaving, so their "Ready to ship" state can be refreshed.
+            const leaving = await Task.distinct('releaseId', { ...taskFilter, releaseId: { $nin: [...shipped.map((r) => r._id), null] } });
+            const result = await Task.updateMany(taskFilter, { $set: { releaseId: release._id } });
+            addedTasks = result.modifiedCount || 0;
+            addedDone = await Task.countDocuments({ releaseId: release._id, isArchived: false, progress: 100 });
+            for (const rid of [...leaving, release._id]) {
+                await this.syncReadiness(companyId, projectId, rid as any, userId).catch(() => {});
+            }
+        }
 
         const populated = await Release.findById(release._id)
             .populate('createdBy', 'name email avatar')
@@ -94,8 +176,8 @@ export class ReleaseService {
 
         return {
             ...populated,
-            progress: 0,
-            taskStats: { total: 0, completed: 0 },
+            progress: addedTasks > 0 ? Math.round((addedDone / addedTasks) * 100) : 0,
+            taskStats: { total: addedTasks, completed: addedDone },
         };
     }
 
@@ -134,7 +216,7 @@ export class ReleaseService {
         };
 
         if (query.status) filter.status = query.status;
-        if (query.version) filter.version = { $regex: query.version.trim(), $options: 'i' };
+        if (query.version) filter.version = buildSearchRegex(query.version);
 
         if (query.startDate || query.targetDate) {
             if (query.startDate) filter.startDate = { $gte: new Date(query.startDate) };
@@ -326,6 +408,10 @@ export class ReleaseService {
         // Prevent invalid status transitions: RELEASED release cannot return to IN_PROGRESS
         if (release.status === ReleaseStatus.RELEASED && data.status && data.status !== ReleaseStatus.RELEASED) {
             throw AppError.conflict('Already published release cannot be moved back to an unreleased status');
+        }
+        // Publishing checks the tasks, records the date and keeps a snapshot, so it must go through Publish.
+        if (data.status === ReleaseStatus.RELEASED && release.status !== ReleaseStatus.RELEASED) {
+            throw AppError.badRequest('Use Publish to release a version.');
         }
 
         if (data.version && data.version.trim() !== release.version) {
@@ -778,8 +864,8 @@ export class ReleaseService {
                                 {
                                     $and: [
                                         { $lt: ['$progress', 100] },
-                                        { $ne: ['$dueDate', null] },
-                                        { $lt: ['$dueDate', now] },
+                                        { $ne: [{ $ifNull: ['$dueDate', { $ifNull: ['$deliveryDate', null] }] }, null] },
+                                        { $lt: [{ $ifNull: ['$dueDate', { $ifNull: ['$deliveryDate', null] }] }, now] },
                                     ],
                                 },
                                 1,

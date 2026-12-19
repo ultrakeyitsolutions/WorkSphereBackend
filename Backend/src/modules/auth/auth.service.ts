@@ -1,10 +1,12 @@
 import { performance } from 'perf_hooks';
+import { deliverMail } from '../companyadmin/settings/company-mail-delivery.service';
 import crypto from 'crypto';
 import argon2 from 'argon2';
 import { UserService } from '../users/user.service';
 import { Role } from '../roles/role.model';
 import { Company } from '../super-admin/companies/company.model';
 import { hashPassword, comparePassword } from '../../utils/password';
+import { TokenRevocationService } from '../../services/token-revocation.service';
 import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../../utils/tokens';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
@@ -12,31 +14,44 @@ import { Request } from 'express';
 import { CompanyProfileService } from '../companyadmin/profile/company-profile.service';
 import { MfaService } from './mfa/mfa.service';
 import { SessionService } from './session/session.service';
+import { AuthSession } from './session/auth-session.model';
 import { PasswordReset } from './password-reset.model';
-import { getMailTransporter, mailDefaults } from '../../config/mail';
 import { env } from '../../config/env';
 import { maskEmail } from '../../utils/mask.util';
 import { ImpersonationSession } from '../super-admin/impersonation/impersonation.model';
 import { ImpersonationStatus } from '../super-admin/impersonation/impersonation.types';
 import { User } from '../users/user.model';
 import { AppError } from '../../utils/AppError';
+import { runInBackground } from '../../utils/background';
+import { LoginThrottleService } from './login-throttle.service';
 import CompanyMember from '../companyadmin/invitations/company-member.model';
 import { getRedisClient } from '../../config/redis';
 import { getSocketServer } from '../../sockets/socket-server';
 import { SuperAdminNotificationService } from '../super-admin/notifications/super-admin-notification.service';
 import { WhiteLabelService } from '../super-admin/white-label/white-label.service';
 import { TenantMembership } from '../super-admin/white-label/tenant-membership.model';
+import { extractTenantSlugFromRequest } from '../../utils/tenant-url.util';
+import { computeEffectivePermissions } from '../permissions/effective-permissions';
+
+/** Login step timings: silent unless LOG_LOGIN_TIMING=true (they used to print on every login). */
+const logLoginTiming = (line: string) => {
+    if (process.env.LOG_LOGIN_TIMING === 'true') console.log(line);
+};
+
+let dummyPasswordHash: Promise<string> | null = null;
+/** A real argon2 hash of a random value, made once, to time-match unknown-email logins. */
+const getDummyPasswordHash = () => (dummyPasswordHash ??= hashPassword(crypto.randomBytes(16).toString('hex')));
 
 export class AuthService {
-    private static failedLoginAttempts = new Map<string, { count: number; firstAttempt: number }>();
     static async register(data: any) {
         const existingUser = await UserService.findByEmail(data.email);
         if (existingUser) {
             throw new Error('Email is already registered');
         }
 
-        // Role resolution or creation
-        const roleName = data.roleName || 'User';
+        // Self-registration always gets the basic 'User' role. Any role sent by
+        // the client is ignored; elevated roles are only granted by admins.
+        const roleName = 'User';
         let role = await Role.findOne({ name: roleName });
         if (!role) {
             role = new Role({ name: roleName });
@@ -58,13 +73,26 @@ export class AuthService {
     static async login(data: any, req?: Request) {
         const totalStart = performance.now();
 
+        // Per-account lockout (shared across workers via Redis). Checked before
+        // any lookup so a locked email gets the same answer whether or not it exists.
+        const lock = await LoginThrottleService.getStatus(data.email);
+        if (lock.locked) {
+            const minutes = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60));
+            throw new AppError(
+                `Too many failed sign-in attempts. Please try again in ${minutes} minute${minutes === 1 ? '' : 's'} or reset your password.`,
+                429,
+                { code: 'ACCOUNT_TEMPORARILY_LOCKED', retryAfterSeconds: lock.retryAfterSeconds }
+            );
+        }
+
         const findByEmailStart = performance.now();
         const user = await UserService.findByEmail(data.email);
-        console.log(
-            `[LOGIN] findByEmail: ${(performance.now() - findByEmailStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] findByEmail: ${(performance.now() - findByEmailStart).toFixed(2)}ms`);
 
         if (!user) {
+            // Same work as a real password check, so the response time doesn't
+            // reveal whether the email is registered.
+            await comparePassword(String(data.password || ''), await getDummyPasswordHash());
             // Log failed login attempt
             const auditStart = performance.now();
             await AuditLogService.log({
@@ -74,14 +102,60 @@ export class AuthService {
                 description: `Failed login attempt for email: ${data.email} — user not found`,
                 req,
             });
-            console.log(
-                `[LOGIN] auditLog (user not found): ${(performance.now() - auditStart).toFixed(2)}ms`
-            );
-            console.log(
-                `[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`
-            );
+            logLoginTiming(`[LOGIN] auditLog (user not found): ${(performance.now() - auditStart).toFixed(2)}ms`);
+            await LoginThrottleService.recordFailure(data.email);
+            logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
             throw new Error('Invalid email or password');
         }
+
+        // The password is checked BEFORE the account status, so "suspended" /
+        // "deactivated" / workspace answers are only given to someone who knows
+        // the password, and can't be used to discover which emails exist.
+        const pwdStart = performance.now();
+        const isMatch = await comparePassword(data.password, user.password || '');
+        logLoginTiming(`[LOGIN] password verification: ${(performance.now() - pwdStart).toFixed(2)}ms`);
+
+        if (!isMatch) {
+            const auditStart = performance.now();
+            await AuditLogService.log({
+                action: AuditAction.USER_LOGIN_FAILED,
+                actorId: String(user._id),
+                actorEmail: user.email,
+                actorRole: (user.role as any)?.name ?? null,
+                companyId: user.companyId ? String(user.companyId) : null,
+                success: false,
+                description: `Failed login — wrong password for: ${user.email}`,
+                req,
+            });
+            logLoginTiming(`[LOGIN] auditLog (wrong password): ${(performance.now() - auditStart).toFixed(2)}ms`);
+
+            // Count the failure (drives the lockout) and alert once the threshold is hit
+            const now = Date.now();
+            const failedCount = await LoginThrottleService.recordFailure(data.email);
+            const record = { count: failedCount };
+
+            if (record.count >= LoginThrottleService.maxAttempts()) {
+                SuperAdminNotificationService.dispatch({
+                    type: 'MULTIPLE_FAILED_LOGIN_ATTEMPTS',
+                    priority: 'HIGH',
+                    companyId: user.companyId ? String(user.companyId) : null,
+                    actorId: String(user._id),
+                    eventId: `fail_login_${user._id}_${Math.floor(now / (5 * 60 * 1000))}`,
+                    metadata: {
+                        userEmail: user.email,
+                        failedCount: record.count,
+                        ip: req?.ip || (req?.socket as any)?.remoteAddress || 'Unknown IP',
+                        timeWindow: '15 minutes',
+                    },
+                }).catch(() => {});
+            }
+
+            logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
+            throw new Error('Invalid email or password');
+        }
+
+        // Reset failed login counter on successful password verification
+        await LoginThrottleService.reset(data.email);
 
         if (user.isDeleted || user.deletedAt || !user.isActive || user.status === 'DEACTIVATED' || user.status === 'SUSPENDED' || (user as any).accountStatus === 'SUSPENDED') {
             const auditStart = performance.now();
@@ -118,12 +192,8 @@ export class AuthService {
                     device: (req?.headers?.['user-agent'] as string) || 'Unknown Device',
                 },
             }).catch(() => {});
-            console.log(
-                `[LOGIN] auditLog (deactivated/suspended/deleted): ${(performance.now() - auditStart).toFixed(2)}ms`
-            );
-            console.log(
-                `[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`
-            );
+            logLoginTiming(`[LOGIN] auditLog (deactivated/suspended/deleted): ${(performance.now() - auditStart).toFixed(2)}ms`);
+            logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
 
             if (isSuspended) {
                 const suspensionMsg = isCompanyAdmin
@@ -149,7 +219,14 @@ export class AuthService {
 
         // ─── Multi-Tenant Workspace Resolution & Membership Verification ─────────
         let companyDoc: any = null;
-        const requestedWorkspace = (data.workspace || data.tenantSlug || req?.headers?.['x-tenant-slug'] || req?.headers?.['x-workspace']) as string | undefined;
+        const explicitWorkspace = (data.workspace || data.tenantSlug || req?.headers?.['x-tenant-slug'] || req?.headers?.['x-workspace']) as string | undefined;
+        // The subdomain the user is actually on ({slug}.uworksphere.com) wins: a page on
+        // company A's subdomain can never be used to sign in to company B.
+        const hostWorkspace = extractTenantSlugFromRequest(req);
+        if (hostWorkspace && explicitWorkspace && explicitWorkspace.toLowerCase().trim() !== hostWorkspace) {
+            throw new AppError('You do not belong to this organization workspace.', 403, { code: 'CROSS_TENANT_ACCESS_DENIED' });
+        }
+        const requestedWorkspace = hostWorkspace || explicitWorkspace;
         const requestedTenantId = (data.tenantId || req?.headers?.['x-tenant-id']) as string | undefined;
         const requestedDomain = data.domain as string | undefined;
 
@@ -178,6 +255,11 @@ export class AuthService {
         }
 
         const roleName = (user.role as any)?.name ?? '';
+
+        // Super Admin authentication stays on the main portal, never a company subdomain.
+        if (hostWorkspace && roleName === 'SUPER_ADMIN') {
+            throw new AppError('Super Admins sign in on the main portal.', 403, { code: 'SUPERADMIN_MAIN_PORTAL_ONLY' });
+        }
 
         if (targetCompany) {
             // Validate user's membership in the target company
@@ -272,74 +354,13 @@ export class AuthService {
             }
         }
 
-        const pwdStart = performance.now();
-        const isMatch = await comparePassword(data.password, user.password || '');
-        console.log(
-            `[LOGIN] password verification: ${(performance.now() - pwdStart).toFixed(2)}ms`
-        );
-
-        if (!isMatch) {
-            const auditStart = performance.now();
-            await AuditLogService.log({
-                action: AuditAction.USER_LOGIN_FAILED,
-                actorId: String(user._id),
-                actorEmail: user.email,
-                actorRole: (user.role as any)?.name ?? null,
-                companyId: user.companyId ? String(user.companyId) : null,
-                success: false,
-                description: `Failed login — wrong password for: ${user.email}`,
-                req,
-            });
-            console.log(
-                `[LOGIN] auditLog (wrong password): ${(performance.now() - auditStart).toFixed(2)}ms`
-            );
-
-            // Track failed login attempts and dispatch alert upon threshold breach
-            const now = Date.now();
-            const emailKey = user.email.toLowerCase();
-            const record = this.failedLoginAttempts.get(emailKey) || { count: 0, firstAttempt: now };
-            if (now - record.firstAttempt > 15 * 60 * 1000) {
-                record.count = 0;
-                record.firstAttempt = now;
-            }
-            record.count += 1;
-            this.failedLoginAttempts.set(emailKey, record);
-
-            if (record.count >= 5) {
-                SuperAdminNotificationService.dispatch({
-                    type: 'MULTIPLE_FAILED_LOGIN_ATTEMPTS',
-                    priority: 'HIGH',
-                    companyId: user.companyId ? String(user.companyId) : null,
-                    actorId: String(user._id),
-                    eventId: `fail_login_${user._id}_${Math.floor(now / (5 * 60 * 1000))}`,
-                    metadata: {
-                        userEmail: user.email,
-                        failedCount: record.count,
-                        ip: req?.ip || (req?.socket as any)?.remoteAddress || 'Unknown IP',
-                        timeWindow: '15 minutes',
-                    },
-                }).catch(() => {});
-            }
-
-            console.log(
-                `[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`
-            );
-            throw new Error('Invalid email or password');
-        }
-
-        // Reset failed login counter on successful password verification
-        this.failedLoginAttempts.delete(user.email.toLowerCase());
 
         // ─── MFA Gate ────────────────────────────────────────────────────────────
         if (user.mfaEnabled) {
             const mfaStart = performance.now();
             const challengeId = await MfaService.createChallenge(user._id, 'LOGIN');
-            console.log(
-                `[LOGIN] mfaChallenge: ${(performance.now() - mfaStart).toFixed(2)}ms`
-            );
-            console.log(
-                `[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`
-            );
+            logLoginTiming(`[LOGIN] mfaChallenge: ${(performance.now() - mfaStart).toFixed(2)}ms`);
+            logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
             return {
                 status: 'MFA_REQUIRED',
                 challengeId,
@@ -347,9 +368,7 @@ export class AuthService {
         }
 
         const authResponse = await this.generateAuthSessionResponse(user, req, null, companyDoc);
-        console.log(
-            `[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
         return authResponse;
     }
 
@@ -366,21 +385,13 @@ export class AuthService {
         if (!companyDoc && user.companyId) {
             const compStart = performance.now();
             companyDoc = await Company.findById(user.companyId);
-            console.log(
-                `[LOGIN] findCompany: ${(performance.now() - compStart).toFixed(2)}ms`
-            );
+            logLoginTiming(`[LOGIN] findCompany: ${(performance.now() - compStart).toFixed(2)}ms`);
         }
 
         const userRole = (user.role as any)?.name || 'User';
 
-        const rolePermissions = ((user.role as any)?.permissions || []).map((p: any) => p.name).filter(Boolean);
-        const grantedPermissions = ((user as any).grantedPermissions || []).map((p: any) => p.name).filter(Boolean);
-        const revokedPermissions = ((user as any).revokedPermissions || []).map((p: any) => p.name).filter(Boolean);
-
-        const effectivePermissionsSet = new Set(rolePermissions);
-        grantedPermissions.forEach((p: string) => effectivePermissionsSet.add(p));
-        revokedPermissions.forEach((p: string) => effectivePermissionsSet.delete(p));
-        const finalPermissions = Array.from(effectivePermissionsSet);
+        // Role + default-on member permissions + admin grants − admin revokes.
+        const finalPermissions = computeEffectivePermissions(user).effectivePermissions;
 
         const effectiveCompanyId = companyDoc ? String(companyDoc._id) : (user.companyId ? String(user.companyId) : undefined);
         const effectiveTenantId = companyDoc?.tenantId || (user.companyId ? String(user.companyId) : undefined);
@@ -398,9 +409,7 @@ export class AuthService {
         const tokenStart = performance.now();
         const accessToken = generateAccessToken(payload);
         const refreshToken = generateRefreshToken(payload);
-        console.log(
-            `[LOGIN] token generation: ${(performance.now() - tokenStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] token generation: ${(performance.now() - tokenStart).toFixed(2)}ms`);
 
         // ─── Create Auth Session ─────────────────────────────────────────────
         const sessionStart = performance.now();
@@ -410,9 +419,7 @@ export class AuthService {
             mfaVerifiedAt: mfaVerifiedAt || (user.mfaEnabled ? new Date() : null),
             req,
         });
-        console.log(
-            `[LOGIN] createSession: ${(performance.now() - sessionStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] createSession: ${(performance.now() - sessionStart).toFixed(2)}ms`);
 
         // ─── Successful login audit ──────────────────────────────────────────
         const auditStart = performance.now();
@@ -426,17 +433,13 @@ export class AuthService {
             description: `User logged in: ${user.email}`,
             req,
         });
-        console.log(
-            `[LOGIN] auditLog: ${(performance.now() - auditStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] auditLog: ${(performance.now() - auditStart).toFixed(2)}ms`);
 
         const subStart = performance.now();
         const subscriptionData = companyDoc
             ? await CompanyProfileService.getCompanySubscription(String(companyDoc._id))
             : null;
-        console.log(
-            `[LOGIN] subscription: ${(performance.now() - subStart).toFixed(2)}ms`
-        );
+        logLoginTiming(`[LOGIN] subscription: ${(performance.now() - subStart).toFixed(2)}ms`);
 
         let whiteLabelBranding: any = null;
         if (companyDoc) {
@@ -459,6 +462,8 @@ export class AuthService {
                 tenantId: effectiveTenantId,
                 tenantSlug: effectiveTenantSlug,
                 mfaEnabled: !!user.mfaEnabled,
+                // Set when a Super Admin reset this password: the app must ask for a new one.
+                mustChangePassword: !!(user as any).mustChangePassword,
             },
             company: companyDoc
                 ? {
@@ -625,17 +630,45 @@ export class AuthService {
 
         // ─── Company Member Status Check for non-admin users ─────────────────────
         const roleName = (user.role as any)?.name ?? '';
-        if (user.companyId && roleName !== 'SUPER_ADMIN' && roleName !== 'COMPANY_ADMIN' && roleName !== 'Admin') {
-            const member = await CompanyMember.findOne({ userId: user._id, companyId: user.companyId });
+        const memberCompanyId = decoded.companyId || user.companyId;
+        if (memberCompanyId && roleName !== 'SUPER_ADMIN' && roleName !== 'COMPANY_ADMIN' && roleName !== 'Admin') {
+            const member = await CompanyMember.findOne({ userId: user._id, companyId: memberCompanyId });
             if (member && (member.status === 'SUSPENDED' || member.status === 'INACTIVE')) {
                 throw new AppError('User account is suspended', 403);
             }
         }
 
         // ─── Company Status Check ────────────────────────────────────────────────
+        // Keep the session bound to the company it was issued for (multi-company
+        // users), not silently switch to user.companyId on refresh.
         let companyDoc: any = null;
-        if (user.companyId) {
-            const company = await Company.findById(user.companyId);
+        const isImpersonatedRefresh = !!(decoded.isImpersonating || decoded.sessionType === 'IMPERSONATION' || decoded.impersonationSessionId);
+        const boundCompanyId: string | undefined = isImpersonatedRefresh
+            ? (user.companyId ? String(user.companyId) : undefined)
+            : (decoded.companyId ? String(decoded.companyId) : (user.companyId ? String(user.companyId) : undefined));
+
+        if (boundCompanyId && roleName !== 'SUPER_ADMIN' && String(user.companyId || '') !== boundCompanyId) {
+            const [cm, tm] = await Promise.all([
+                CompanyMember.findOne({ userId: user._id, companyId: boundCompanyId, status: 'ACTIVE' }),
+                TenantMembership.findOne({ userId: user._id, companyId: boundCompanyId, status: 'ACTIVE' }),
+            ]);
+            if (!cm && !tm) throw new AppError('You no longer have access to this organization.', 403);
+        }
+
+        // Refreshing from a company subdomain: the token must belong to that company.
+        const refreshHostSlug = extractTenantSlugFromRequest(req);
+        if (refreshHostSlug) {
+            if (roleName === 'SUPER_ADMIN' && !isImpersonatedRefresh) {
+                throw new AppError('Super Admins sign in on the main portal.', 403, { code: 'SUPERADMIN_MAIN_PORTAL_ONLY' });
+            }
+            const hostCompany = await Company.findOne({ slug: refreshHostSlug, status: { $ne: 'DELETED' } }).select('_id');
+            if (!hostCompany || String(hostCompany._id) !== String(boundCompanyId || '')) {
+                throw new AppError('This session belongs to a different organization workspace.', 403, { code: 'CROSS_TENANT_ACCESS_DENIED' });
+            }
+        }
+
+        if (boundCompanyId) {
+            const company = await Company.findById(boundCompanyId);
             if (!company) {
                 throw new AppError('Your organization account is not found.', 401);
             }
@@ -650,20 +683,16 @@ export class AuthService {
 
         const userRole = (user.role as any)?.name || 'User';
 
-        const rolePermissions = ((user.role as any)?.permissions || []).map((p: any) => p.name).filter(Boolean);
-        const grantedPermissions = ((user as any).grantedPermissions || []).map((p: any) => p.name).filter(Boolean);
-        const revokedPermissions = ((user as any).revokedPermissions || []).map((p: any) => p.name).filter(Boolean);
-        
-        const effectivePermissionsSet = new Set(rolePermissions);
-        grantedPermissions.forEach((p: string) => effectivePermissionsSet.add(p));
-        revokedPermissions.forEach((p: string) => effectivePermissionsSet.delete(p));
-        const finalPermissions = Array.from(effectivePermissionsSet);
+        // Role + default-on member permissions + admin grants − admin revokes.
+        const finalPermissions = computeEffectivePermissions(user).effectivePermissions;
 
         const payload: any = {
             userId: String(user._id),
             email: user.email,
             role: userRole,
-            companyId: user.companyId ? String(user.companyId) : undefined,
+            companyId: companyDoc ? String(companyDoc._id) : undefined,
+            tenantId: companyDoc ? (companyDoc.tenantId || String(companyDoc._id)) : undefined,
+            tenantSlug: companyDoc?.slug,
         };
 
         if (decoded.isImpersonating || decoded.sessionType === 'IMPERSONATION' || decoded.impersonationSessionId) {
@@ -748,7 +777,6 @@ export class AuthService {
     private static async sendPasswordResetOtpEmail(toEmail: string, otp: string, userName?: string): Promise<boolean> {
         const maskedRecipient = maskEmail(toEmail);
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Password Reset Verification Code';
             const name = userName || 'User';
 
@@ -801,14 +829,15 @@ export class AuthService {
 
             console.log(`[AuthService] Attempting to dispatch password reset email: recipient=${maskedRecipient}, driver=${env.MAIL_DRIVER}, host=${env.MAIL_HOST}:${env.MAIL_PORT}, encryption=${env.MAIL_ENCRYPTION}`);
 
-            const info = await transporter.sendMail({
-                from: mailDefaults.from,
+            const info = await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account',
                 to: toEmail,
                 subject,
                 html,
             });
 
-            console.log(`[AuthService] Password reset email successfully delivered to SMTP server: recipient=${maskedRecipient}, messageId=${info.messageId || 'N/A'}, response=${info.response || 'OK'}`);
+            console.log(`[AuthService] Password reset email successfully delivered to SMTP server: recipient=${maskedRecipient}, messageId=${info.messageId || 'N/A'}, mode=${info.senderMode}${info.fallbackUsed ? ' (platform fallback)' : ''}`);
             return true;
         } catch (error: any) {
             console.error('[AuthService] Failed to send password reset email:', {
@@ -834,7 +863,6 @@ export class AuthService {
     private static async sendPasswordChangedNotificationEmail(toEmail: string, userName?: string): Promise<boolean> {
         const maskedRecipient = maskEmail(toEmail);
         try {
-            const transporter = getMailTransporter();
             const subject = 'WorkSphere: Your Password Has Been Changed';
             const name = userName || 'User';
 
@@ -877,8 +905,9 @@ export class AuthService {
 
             console.log(`[AuthService] Attempting to dispatch password changed notification email: recipient=${maskedRecipient}`);
 
-            const info = await transporter.sendMail({
-                from: mailDefaults.from,
+            const info = await deliverMail({
+                resolveCompanyFromRecipient: true,
+                category: 'account',
                 to: toEmail,
                 subject,
                 html,
@@ -901,6 +930,40 @@ export class AuthService {
     /**
      * Request password reset: generates 6-digit numeric OTP, hashes with Argon2, and sends email
      */
+    /**
+     * Logged-in password change (also used for the forced change after a Super
+     * Admin reset). Signs out every other device; the current one stays signed in.
+     */
+    static async changePassword(userId: string, currentPassword: string, newPassword: string, currentRefreshToken?: string) {
+        const user = await User.findById(userId, '+password');
+        if (!user || !user.isActive) throw new AppError('User not found', 404);
+        const ok = await comparePassword(currentPassword, user.password || '');
+        if (!ok) throw new AppError('Current password is incorrect', 400, { code: 'INVALID_CURRENT_PASSWORD' });
+        if (await comparePassword(newPassword, user.password || '')) {
+            throw new AppError('New password must be different from the current one', 400);
+        }
+        user.password = await hashPassword(newPassword);
+        (user as any).mustChangePassword = false;
+        await user.save();
+
+        const keepHash = currentRefreshToken ? SessionService.hashToken(currentRefreshToken) : null;
+        await AuthSession.updateMany(
+            { userId: user._id, revokedAt: null, ...(keepHash ? { refreshTokenHash: { $ne: keepHash } } : {}) },
+            { $set: { revokedAt: new Date() } }
+        );
+        // Access tokens issued before the change stop working now (this device
+        // simply refreshes with the session it kept).
+        TokenRevocationService.revokeUserTokens(String(user._id));
+        await AuditLogService.log({
+            action: AuditAction.PASSWORD_CHANGED,
+            actorId: String(user._id),
+            actorEmail: user.email,
+            success: true,
+            description: `Password changed: ${user.email}`,
+        }).catch(() => {});
+        return { changed: true };
+    }
+
     static async requestPasswordReset(email: string, _req?: Request) {
         const normalizedEmail = email.trim().toLowerCase();
         const masked = maskEmail(normalizedEmail);
@@ -931,13 +994,16 @@ export class AuthService {
             usedAt: null,
         });
 
-        // Send email
-        const emailSent = await this.sendPasswordResetOtpEmail(user.email, otp, user.name);
-        if (!emailSent) {
-            console.error(`[AuthService] Password reset OTP saved to database for ${masked}, but email dispatch FAILED.`);
-        } else {
-            console.log(`[AuthService] Password reset OTP successfully generated and email dispatched to ${masked}.`);
-        }
+        // Send email after responding — the reply is the same either way, and
+        // waiting for SMTP made this request take seconds.
+        runInBackground('password reset OTP email', async () => {
+            const emailSent = await this.sendPasswordResetOtpEmail(user.email, otp, user.name);
+            if (!emailSent) {
+                console.error(`[AuthService] Password reset OTP saved to database for ${masked}, but email dispatch FAILED.`);
+            } else {
+                console.log(`[AuthService] Password reset OTP successfully generated and email dispatched to ${masked}.`);
+            }
+        });
 
         return {
             message: 'If an account exists with this email, a 6-digit password reset code has been sent.',
@@ -999,8 +1065,10 @@ export class AuthService {
             console.warn('[AuthService] Session revocation failed during password reset:', sessionErr);
         }
 
-        // Send confirmation email
-        await this.sendPasswordChangedNotificationEmail(user.email, user.name);
+        // Send confirmation email (in the background; the response doesn't depend on it)
+        runInBackground('password changed email', () =>
+            this.sendPasswordChangedNotificationEmail(user.email, user.name)
+        );
 
         // Audit log
         await AuditLogService.log({

@@ -15,7 +15,22 @@ export class StatusService {
         await Status.insertMany(statuses, { ordered: false });
     }
 
-    static async listStatuses(companyId: string) {
+    /**
+     * Make sure the company has its default task statuses (New, In Progress, Completed, Archive).
+     * Nothing ever called seedDefaultStatuses, so companies had none. Does nothing once one exists.
+     */
+    static async ensureDefaultStatuses(companyId: string, userId?: string | null) {
+        if (await Status.exists({ companyId })) return;
+        if (!userId) return; // createdBy is required; the next call with a user will seed them
+        try {
+            await this.seedDefaultStatuses(companyId, userId);
+        } catch (e: any) {
+            if (e?.code !== 11000 && !e?.writeErrors) throw e;
+        }
+    }
+
+    static async listStatuses(companyId: string, userId?: string | null) {
+        await this.ensureDefaultStatuses(companyId, userId);
         const statuses = await Status.find({ companyId, isActive: true })
             .sort({ orderIndex: 1 })
             .lean();

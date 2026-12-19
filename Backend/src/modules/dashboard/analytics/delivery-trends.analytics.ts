@@ -1,15 +1,36 @@
 import { Types } from 'mongoose';
 import { Task } from '../../tasks/task.model';
-import { TimeTracking } from '../../task-tracking/time-tracking.model';
 import { Project } from '../../companyadmin/projects/project.model';
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
+import { ResolvedDateRange, CompanyDeliveryTrendsData, DeliveryTrendBucket } from '../dashboard.types';
 import {
-    ResolvedDateRange,
-    CompanyDeliveryTrendsData,
-    DeliveryTrendBucket,
-} from '../dashboard.types';
-import { DashboardDateRangeService } from '../services/dashboard-date-range.service';
+    and,
+    buildTaskContext,
+    buildTimeBuckets,
+    fetchTrackedSessions,
+    inBucket,
+    isTaskCompleted,
+    pct,
+    pickInterval,
+    secondsToHours,
+    TaskFilter,
+    taskCompletedAt,
+    taskDueAt,
+} from '../utils/dashboard-metrics';
 
+/**
+ * Delivery momentum chart.
+ *
+ * Per bucket (day / week / month in the company timezone):
+ *   plannedTasks     = tasks whose due date falls in the bucket (cancelled excluded)
+ *   plannedCompleted = of those, how many are completed (at any time)
+ *   completedTasks   = tasks actually completed during the bucket (throughput)
+ *   completionRate   = plannedCompleted / plannedTasks × 100, always 0–100; null when nothing was due
+ *   trackedHours     = time-tracking sessions started in the bucket
+ *   projectsPlanned / projectsCompleted = projects due / finished in the bucket
+ *
+ * Interval auto-selects: ≤14 days → day, ≤92 days → week, otherwise month.
+ */
 export class DeliveryTrendsAnalytics {
     public static async getTrends(
         companyId: Types.ObjectId,
@@ -18,127 +39,70 @@ export class DeliveryTrendsAnalytics {
         filterProjectId?: Types.ObjectId,
         now = new Date()
     ): Promise<CompanyDeliveryTrendsData> {
-        const daysCount = dateRange.days.length;
-        let interval: 'day' | 'week' | 'month' = 'day';
+        const interval = pickInterval(dateRange.days.length, requestedInterval);
+        const timeBuckets = buildTimeBuckets(dateRange, interval);
+        const ctx = await buildTaskContext(companyId, filterProjectId);
+        const S = ctx.statuses;
+        const { startDate, endDate } = dateRange;
 
-        if (requestedInterval === 'month' || requestedInterval === 'week' || requestedInterval === 'day') {
-            interval = requestedInterval;
-        } else {
-            if (daysCount > 60) {
-                interval = 'month';
-            } else if (daysCount > 14) {
-                interval = 'week';
-            } else {
-                interval = 'day';
-            }
-        }
-
-        const buckets = this.buildBuckets(dateRange, interval);
-
-        const taskMatch: any = {
-            companyId,
-            isArchived: { $ne: true },
-            isDeleted: { $ne: true },
-        };
-        if (filterProjectId) {
-            taskMatch.projectId = filterProjectId;
-        }
-
-        const projectMatch: any = {
+        const projectMatch: Record<string, unknown> = {
             companyId,
             deletedAt: null,
-            status: { $ne: ProjectStatus.ARCHIVED },
+            isArchived: { $ne: true },
+            status: { $nin: [ProjectStatus.ARCHIVED, ProjectStatus.CANCELLED] },
         };
-        if (filterProjectId) {
-            projectMatch._id = filterProjectId;
-        }
+        if (filterProjectId) projectMatch._id = filterProjectId;
 
-        // Parallel queries for tasks, time tracking, and projects within the entire period
-        const [plannedResults, completedResults, timeTrackingResults, projectsDueResults, projectsCompletedResults] = await Promise.all([
-            Task.find({
-                ...taskMatch,
-                dueDate: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            })
-                .select('_id dueDate')
+        const [plannedDocs, completedDocs, sessions, projectsDue, projectsDone] = await Promise.all([
+            Task.find(and(ctx.taskBase, TaskFilter.notCancelled(S), TaskFilter.dueBetween(startDate, endDate)))
+                .select('_id dueDate deliveryDate completedDate statusId updatedAt')
                 .lean(),
-            Task.find({
-                ...taskMatch,
-                completedDate: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            })
-                .select('_id completedDate')
+            Task.find(and(ctx.taskBase, TaskFilter.completedBetween(S, startDate, endDate)))
+                .select('_id completedDate statusId updatedAt')
                 .lean(),
-            TimeTracking.find({
-                companyId,
-                startedAt: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-                ...(filterProjectId ? { projectId: filterProjectId } : {}),
-            })
-                .select('_id startedAt workedSeconds')
-                .lean(),
-            Project.find({
-                ...projectMatch,
-                endDate: { $gte: dateRange.startDate, $lte: dateRange.endDate },
-            })
+            fetchTrackedSessions(ctx, startDate, endDate, {}, now),
+            Project.find({ ...projectMatch, endDate: { $gte: startDate, $lte: endDate } })
                 .select('_id endDate')
                 .lean(),
             Project.find({
                 ...projectMatch,
                 status: ProjectStatus.COMPLETED,
                 $or: [
-                    { actualEndDate: { $gte: dateRange.startDate, $lte: dateRange.endDate } },
-                    { actualEndDate: null, updatedAt: { $gte: dateRange.startDate, $lte: dateRange.endDate } },
+                    { actualEndDate: { $gte: startDate, $lte: endDate } },
+                    { actualEndDate: null, updatedAt: { $gte: startDate, $lte: endDate } },
                 ],
             })
                 .select('_id actualEndDate updatedAt')
                 .lean(),
         ]);
 
-        // Bin records into buckets
-        for (const bucket of buckets) {
-            const bStart = new Date(bucket.periodStart).getTime();
-            const bEnd = new Date(bucket.periodEnd).getTime();
+        const buckets: DeliveryTrendBucket[] = timeBuckets.map((b) => {
+            const planned = plannedDocs.filter((t) => inBucket(taskDueAt(t), b));
+            const plannedCompleted = planned.filter((t) => isTaskCompleted(t, S)).length;
+            const completedTasks = completedDocs.filter((t) => inBucket(taskCompletedAt(t, S), b)).length;
+            const seconds = sessions.filter((s) => inBucket(s.startedAt, b)).reduce((a, s) => a + s.seconds, 0);
 
-            // Tasks planned & completed
-            bucket.plannedTasks = plannedResults.filter((t) => {
-                const due = t.dueDate ? new Date(t.dueDate).getTime() : 0;
-                return due >= bStart && due <= bEnd;
-            }).length;
+            return {
+                date: b.date,
+                label: b.label,
+                periodStart: b.periodStart,
+                periodEnd: b.periodEnd,
+                plannedTasks: planned.length,
+                plannedCompleted,
+                completedTasks,
+                completionRate: pct(plannedCompleted, planned.length),
+                trackedHours: secondsToHours(seconds),
+                projectsPlanned: projectsDue.filter((p) => inBucket(p.endDate ? new Date(p.endDate) : null, b)).length,
+                projectsCompleted: projectsDone.filter((p) => {
+                    const d = p.actualEndDate || (p as { updatedAt?: Date }).updatedAt;
+                    return inBucket(d ? new Date(d) : null, b);
+                }).length,
+            };
+        });
 
-            bucket.completedTasks = completedResults.filter((t) => {
-                const comp = t.completedDate ? new Date(t.completedDate).getTime() : 0;
-                return comp >= bStart && comp <= bEnd;
-            }).length;
-
-            bucket.completionRate = bucket.plannedTasks > 0
-                ? Math.round((bucket.completedTasks / bucket.plannedTasks) * 10000) / 100
-                : (bucket.completedTasks > 0 ? 100 : null);
-
-            // Tracked work hours
-            const bucketSeconds = timeTrackingResults
-                .filter((tt) => {
-                    const st = tt.startedAt ? new Date(tt.startedAt).getTime() : 0;
-                    return st >= bStart && st <= bEnd;
-                })
-                .reduce((acc, tt) => acc + (tt.workedSeconds || 0), 0);
-            bucket.trackedHours = Math.round((bucketSeconds / 3600) * 100) / 100;
-
-            // Projects planned & completed
-            bucket.projectsPlanned = projectsDueResults.filter((p) => {
-                const due = p.endDate ? new Date(p.endDate).getTime() : 0;
-                return due >= bStart && due <= bEnd;
-            }).length;
-
-            bucket.projectsCompleted = projectsCompletedResults.filter((p) => {
-                const compDate = p.actualEndDate || (p as any).updatedAt || p.endDate;
-                const comp = compDate ? new Date(compDate).getTime() : 0;
-                return comp >= bStart && comp <= bEnd;
-            }).length;
-        }
-
-        const totalPlanned = buckets.reduce((acc, b) => acc + b.plannedTasks, 0);
-        const totalCompleted = buckets.reduce((acc, b) => acc + b.completedTasks, 0);
-        const overallCompletionRate = totalPlanned > 0
-            ? Math.round((totalCompleted / totalPlanned) * 10000) / 100
-            : (totalCompleted > 0 ? 100 : null);
+        const totalPlanned = buckets.reduce((a, b) => a + b.plannedTasks, 0);
+        const totalPlannedCompleted = buckets.reduce((a, b) => a + (b.plannedCompleted || 0), 0);
+        const totalCompleted = buckets.reduce((a, b) => a + b.completedTasks, 0);
 
         return {
             meta: {
@@ -153,100 +117,11 @@ export class DeliveryTrendsAnalytics {
             },
             summary: {
                 totalPlanned,
+                totalPlannedCompleted,
                 totalCompleted,
-                overallCompletionRate,
+                overallCompletionRate: pct(totalPlannedCompleted, totalPlanned),
             },
             buckets,
         };
-    }
-
-    private static buildBuckets(
-        dateRange: ResolvedDateRange,
-        interval: 'day' | 'week' | 'month'
-    ): DeliveryTrendBucket[] {
-        const buckets: DeliveryTrendBucket[] = [];
-        const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        const tz = dateRange.timezone;
-
-        if (interval === 'day') {
-            // Build 1 bucket per day using dateRange.days
-            for (const dayStr of dateRange.days) {
-                const [y, m, d] = dayStr.split('-').map(Number);
-                const bStart = DashboardDateRangeService.getUtcDateForTimezone(y, m, d, 0, 0, 0, 0, tz);
-                const bEnd = DashboardDateRangeService.getUtcDateForTimezone(y, m, d, 23, 59, 59, 999, tz);
-
-                const label = `${monthNames[m - 1]} ${String(d).padStart(2, '0')}`;
-
-                buckets.push({
-                    date: dayStr,
-                    label,
-                    periodStart: bStart.toISOString(),
-                    periodEnd: bEnd.toISOString(),
-                    plannedTasks: 0,
-                    completedTasks: 0,
-                    completionRate: null,
-                    trackedHours: 0,
-                    projectsPlanned: 0,
-                    projectsCompleted: 0,
-                });
-            }
-        } else if (interval === 'week') {
-            let cursor = new Date(dateRange.startDate.getTime());
-            while (cursor.getTime() <= dateRange.endDate.getTime()) {
-                const bStart = new Date(cursor.getTime());
-                const bEnd = new Date(Math.min(cursor.getTime() + 7 * 24 * 3600 * 1000 - 1, dateRange.endDate.getTime()));
-
-                const sParts = DashboardDateRangeService.getDatePartsInTimezone(bStart, tz);
-                const eParts = DashboardDateRangeService.getDatePartsInTimezone(bEnd, tz);
-
-                const dateStr = `${sParts.year}-${String(sParts.month).padStart(2, '0')}-${String(sParts.day).padStart(2, '0')}`;
-                const label = `${monthNames[sParts.month - 1]} ${sParts.day} - ${monthNames[eParts.month - 1]} ${eParts.day}`;
-
-                buckets.push({
-                    date: dateStr,
-                    label,
-                    periodStart: bStart.toISOString(),
-                    periodEnd: bEnd.toISOString(),
-                    plannedTasks: 0,
-                    completedTasks: 0,
-                    completionRate: null,
-                    trackedHours: 0,
-                    projectsPlanned: 0,
-                    projectsCompleted: 0,
-                });
-
-                cursor = new Date(cursor.getTime() + 7 * 24 * 3600 * 1000);
-            }
-        } else {
-            // Month interval
-            let cursor = new Date(dateRange.startDate.getTime());
-            while (cursor.getTime() <= dateRange.endDate.getTime()) {
-                const parts = DashboardDateRangeService.getDatePartsInTimezone(cursor, tz);
-                const bStart = DashboardDateRangeService.getUtcDateForTimezone(parts.year, parts.month, 1, 0, 0, 0, 0, tz);
-                const lastDay = new Date(Date.UTC(parts.year, parts.month, 0)).getUTCDate();
-                const bEnd = DashboardDateRangeService.getUtcDateForTimezone(parts.year, parts.month, lastDay, 23, 59, 59, 999, tz);
-
-                const dateStr = `${parts.year}-${String(parts.month).padStart(2, '0')}`;
-                const label = `${monthNames[parts.month - 1]} ${parts.year}`;
-
-                buckets.push({
-                    date: dateStr,
-                    label,
-                    periodStart: bStart.toISOString(),
-                    periodEnd: bEnd.toISOString(),
-                    plannedTasks: 0,
-                    completedTasks: 0,
-                    completionRate: null,
-                    trackedHours: 0,
-                    projectsPlanned: 0,
-                    projectsCompleted: 0,
-                });
-
-                // Advance cursor by ~31 days
-                cursor = new Date(bEnd.getTime() + 1000);
-            }
-        }
-
-        return buckets;
     }
 }

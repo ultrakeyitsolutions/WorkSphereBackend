@@ -7,20 +7,31 @@ const router = Router();
 
 router.use(authenticate);
 
-// List and get teams accessible to authenticated users
+/*
+ * Who can do what is decided in TeamService against the caller:
+ *  - list / view       : admins see all teams; others see teams they lead, manage, belong to or are assigned to
+ *  - create            : admins, and members with Manager access (they become the lead)
+ *  - edit / members /
+ *    projects / perf   : admins, or the team's own lead / managers
+ *  - delete / lead     : admins only (below)
+ *
+ * Managers are invited with the system role "User", so the old role-name check
+ * (authorizeRoles('MANAGER', 'Manager')) refused every manager.
+ */
+const ADMIN_ONLY = authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'ADMIN');
+
 router.get('/', TeamController.getTeams);
 router.get('/:teamId', TeamController.getTeamById);
 
-// Admin / Manager management operations
-router.post('/', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.createTeam);
-router.put('/:teamId', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.updateTeam);
-router.delete('/:teamId', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin'), TeamController.deleteTeam);
-router.post('/:teamId/members', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.addTeamMembers);
-router.delete('/:teamId/members', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.removeTeamMembers);
-router.post('/:teamId/projects', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.linkTeamProjects);
-router.delete('/:teamId/projects', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.unlinkTeamProjects);
-router.post('/:teamId/transfer-lead', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin'), TeamController.transferTeamLead);
-router.post('/:teamId/transfer-members', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.transferTeamMembers);
-router.get('/:teamId/performance', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin', 'MANAGER', 'Manager'), TeamController.getTeamPerformance);
+router.post('/', TeamController.createTeam);
+router.put('/:teamId', TeamController.updateTeam);
+router.delete('/:teamId', ADMIN_ONLY, TeamController.deleteTeam);
+router.post('/:teamId/members', TeamController.addTeamMembers);
+router.delete('/:teamId/members', TeamController.removeTeamMembers);
+router.post('/:teamId/projects', TeamController.linkTeamProjects);
+router.delete('/:teamId/projects', TeamController.unlinkTeamProjects);
+router.post('/:teamId/transfer-lead', ADMIN_ONLY, TeamController.transferTeamLead);
+router.post('/:teamId/transfer-members', TeamController.transferTeamMembers);
+router.get('/:teamId/performance', TeamController.getTeamPerformance);
 
 export default router;

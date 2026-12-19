@@ -126,13 +126,14 @@ const whiteLabelSettingsSchema = new Schema<IWhiteLabelSettingsDocument>(
             default: () => ({ ...DEFAULT_WHITE_LABEL_LOGIN }),
         },
         // emailBranding field intentionally removed — feature not supported.
+        // Uniqueness is enforced by the partial index below, not `unique/sparse` here:
+        // a sparse index still indexes explicit `null`, so every company without a
+        // custom domain collided with the first one (E11000 on registration).
         customDomain: {
             type: String,
             default: null,
             trim: true,
             lowercase: true,
-            sparse: true,
-            unique: true,
         },
         domainVerificationStatus: {
             type: String,
@@ -163,6 +164,18 @@ const whiteLabelSettingsSchema = new Schema<IWhiteLabelSettingsDocument>(
 );
 
 whiteLabelSettingsSchema.index({ customDomain: 1, domainVerificationStatus: 1 });
+
+/** Name of the index that keeps real custom domains unique. Null / missing domains are not indexed. */
+export const CUSTOM_DOMAIN_UNIQUE_INDEX = 'customDomain_unique_when_set';
+
+whiteLabelSettingsSchema.index(
+    { customDomain: 1 },
+    {
+        name: CUSTOM_DOMAIN_UNIQUE_INDEX,
+        unique: true,
+        partialFilterExpression: { customDomain: { $type: 'string' } },
+    }
+);
 
 export const WhiteLabelSettings = model<IWhiteLabelSettingsDocument>(
     'WhiteLabelSettings',

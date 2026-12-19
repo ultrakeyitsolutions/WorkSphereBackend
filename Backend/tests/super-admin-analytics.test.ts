@@ -13,6 +13,11 @@ import { Message } from '../src/modules/chat/message.model';
 import { Call } from '../src/modules/calls/call.model';
 import superAdminRouter from '../src/modules/super-admin';
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/users/user.model', () => ({
     User: {
         countDocuments: vi.fn(),

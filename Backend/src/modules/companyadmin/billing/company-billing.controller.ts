@@ -10,8 +10,10 @@ import { Plan } from '../../super-admin/plans/plans.model';
 import { Notification } from '../../notifications/notification.model';
 import { PaymentAttemptState } from '../../payments/models/payment-attempt.types';
 import { PaymentOutboxService } from '../../payments/services/payment-outbox.service';
+import { PlanChangeRequestService } from '../../super-admin/subscriptions/plan-change-request.service';
 import { Types } from 'mongoose';
 import { env } from '../../../config/env';
+import { SubscriptionService } from '../../super-admin/subscriptions/subscription.service';
 
 const paymentService = new PaymentService();
 
@@ -221,6 +223,75 @@ export class CompanyBillingController {
             upgradeRequest,
             201
         );
+    });
+
+    /**
+     * POST /api/v1/company/billing/plan-change-requests  { planId, reason }
+     * Ask super admin to move to a cheaper plan now (the paid plan is still running). A reason is required.
+     */
+    static requestPlanChange = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) throw AppError.badRequest('Organization context is required');
+
+        const { planId, reason } = req.body || {};
+        if (!planId) throw AppError.badRequest('planId is required');
+
+        const { request, plan } = await PlanChangeRequestService.requestDowngrade(companyId, actorId, String(planId), reason);
+        return sendSuccess(
+            res,
+            `Your request to move to ${plan.name} was sent to the WorkSphere team. We'll let you know once it's reviewed.`,
+            request,
+            201
+        );
+    });
+
+    /** DELETE /api/v1/company/billing/plan-change-requests/:requestId */
+    static withdrawPlanChange = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) throw AppError.badRequest('Organization context is required');
+
+        const request = await PlanChangeRequestService.withdraw(companyId, actorId, String(req.params.requestId));
+        return sendSuccess(res, 'Request withdrawn', request);
+    });
+
+    /**
+     * POST /api/v1/company/billing/schedule-change  { planId }
+     * A cheaper plan while a paid plan is running: saved to start after it ends (paid then). Nothing is charged now.
+     */
+    static scheduleChange = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) {
+            throw AppError.badRequest('Authenticated user and company context required');
+        }
+        const planId = req.body?.planId;
+        if (!planId || !Types.ObjectId.isValid(planId)) {
+            throw AppError.badRequest('Choose the plan to schedule');
+        }
+
+        const { subscription, plan } = await SubscriptionService.scheduleCompanyPlanChange(companyId, planId, actorId);
+        const startsOn = new Date(subscription.currentPeriodEnd).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+        return sendSuccess(
+            res,
+            `${plan.name} is scheduled to start on ${startsOn}, after your current plan ends. You'll pay for it then.`,
+            { scheduledPlanId: planId, scheduledPlanName: plan.name, startsAt: subscription.currentPeriodEnd, requiresPayment: true }
+        );
+    });
+
+    /**
+     * DELETE /api/v1/company/billing/schedule-change
+     * Withdraws the company's scheduled plan change; the current plan simply continues.
+     */
+    static cancelScheduledChange = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) {
+            throw AppError.badRequest('Authenticated user and company context required');
+        }
+        await SubscriptionService.cancelScheduledPlanChange(companyId, actorId, 'COMPANY');
+        return sendSuccess(res, 'Scheduled plan change cancelled. Your current plan continues.', null);
     });
 
     /**

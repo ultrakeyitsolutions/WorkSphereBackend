@@ -15,5 +15,7 @@ router.get('/status', SuperAdminSystemHealthController.getHealth);
 
 // GET /api/superadmin/system-health/metrics
 router.get('/metrics', SuperAdminSystemHealthController.getMetrics);
+router.get('/errors', SuperAdminSystemHealthController.getErrors);
+router.get('/storage', SuperAdminSystemHealthController.getStorage);
 
 export default router;

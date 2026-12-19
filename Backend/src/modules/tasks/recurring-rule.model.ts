@@ -111,5 +111,7 @@ const recurringRuleSchema = new Schema<IRecurringRule>(
 );
 
 recurringRuleSchema.index({ projectId: 1, isActive: 1 });
+// Used by the recurring-task scheduler sweep.
+recurringRuleSchema.index({ isActive: 1, nextOccurrence: 1 });
 
 export const RecurringRule = model<IRecurringRule>('RecurringRule', recurringRuleSchema);

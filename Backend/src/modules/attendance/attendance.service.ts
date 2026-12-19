@@ -1,4 +1,6 @@
 import { Types, PipelineStage } from 'mongoose';
+import { LiveSignal } from '../companyadmin/live-monitoring/services/live-signal.service';
+import { MonitoringEventType } from '../companyadmin/live-monitoring/live-monitoring.types';
 import { AppError } from '../../utils/AppError';
 import { Attendance } from './attendance.model';
 import { AttendanceEvent } from './attendance-event.model';
@@ -28,6 +30,10 @@ import { EscalationCategory, EscalationSourceModule } from '../escalation/consta
 import { AttendanceAdjustment } from './attendance-adjustment.model';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
 import CompanyMember from '../companyadmin/invitations/company-member.model';
+import { CompOffService } from './comp-off.service';
+import { HolidayResolver } from './holiday-resolver';
+import { isScheduledWorkingDay } from '../shifts/work-schedule';
+import { EmployeeShiftAssignmentService } from '../shifts/employee-shift-assignment.service';
 
 export class AttendanceService {
     /**
@@ -70,11 +76,12 @@ export class AttendanceService {
         } = shiftResolution;
 
         // 3. Resolve Holiday, Leave, and Week-Off
-        const [holiday, leave] = await Promise.all([
-            AttendanceCalculationService.resolveHoliday(companyId, cycleDate),
+        const [dayContext, leave] = await Promise.all([
+            AttendanceCalculationService.resolveDayContext(companyId, employeeId, cycleDate, shiftResolution.shift),
             AttendanceCalculationService.resolveLeave(companyId, employeeId, cycleDate),
         ]);
-        const isWeekOff = AttendanceCalculationService.resolveWeekOff(cycleDate, shiftResolution.shift);
+        const { holiday, isWeekOff } = dayContext;
+        const offDayWork = CompOffService.offDayKind(holiday, isWeekOff);
 
         // 4. Check for existing Attendance record for this cycle date
         let attendance = await Attendance.findOne({
@@ -152,7 +159,9 @@ export class AttendanceService {
                 holiday: {
                     holidayId: holiday?._id || null,
                     holidayName: holiday?.name || null,
+                    isHalfDay: !!holiday?.isHalfDay,
                 },
+                offDayWork,
                 source: dto.source || reqInfo?.source || 'WEB',
                 punchStatus,
                 isOvernight,
@@ -166,6 +175,7 @@ export class AttendanceService {
             attendance.metrics.lateMinutes = lateMinutes;
             attendance.punchStatus = punchStatus;
             attendance.shiftId = shiftResolution.shiftId;
+            attendance.offDayWork = offDayWork as any;
             if (attendance.scheduled) {
                 attendance.scheduled.shiftName = shiftName;
                 attendance.scheduled.shiftCode = shiftCode;
@@ -312,7 +322,8 @@ export class AttendanceService {
             AttendanceCalculationService.calculateEarlyLeaveAndOvertime(
                 punchTime,
                 shiftResolution.scheduledEndTime,
-                shiftResolution.earlyCheckoutGraceMinutes
+                shiftResolution.earlyCheckoutGraceMinutes,
+                shiftResolution.overtimeThresholdMinutes
             );
 
         // Calculate worked minutes net of breaks
@@ -323,14 +334,11 @@ export class AttendanceService {
         );
 
         // Calculate final status
-        const [holiday, leave] = await Promise.all([
-            AttendanceCalculationService.resolveHoliday(companyId, shiftResolution.cycleDate),
-            AttendanceCalculationService.resolveLeave(companyId, employeeId, shiftResolution.cycleDate),
+        const [dayContext, leave] = await Promise.all([
+            AttendanceCalculationService.resolveDayContext(companyId, employeeId, attendance.date, shiftResolution.shift),
+            AttendanceCalculationService.resolveLeave(companyId, employeeId, attendance.date),
         ]);
-        const isWeekOff = AttendanceCalculationService.resolveWeekOff(
-            shiftResolution.cycleDate,
-            shiftResolution.shift
-        );
+        const { holiday, isWeekOff } = dayContext;
 
         const status = AttendanceCalculationService.calculateAttendanceStatus({
             hasCheckIn: true,
@@ -351,10 +359,16 @@ export class AttendanceService {
         attendance.metrics.overtimeMinutes = overtimeMinutes;
         attendance.checkoutStatus = checkoutStatus;
         attendance.status = status;
+        attendance.offDayWork = CompOffService.offDayKind(holiday, isWeekOff) as any;
         attendance.isFinalized = true;
         if (dto.notes) attendance.notes = dto.notes;
 
         await attendance.save();
+
+        // Worked on a day off → comp-off credit (pending approval), sized by the shift's thresholds
+        CompOffService.recordFromAttendance(companyId, attendance, shiftResolution.shift).catch((err) =>
+            console.error('[AttendanceService] comp-off credit failed:', err?.message)
+        );
 
         // Record AttendanceEvent (CHECK_OUT)
         const event = await AttendanceEvent.create({
@@ -433,6 +447,13 @@ export class AttendanceService {
             source: dto.source || reqInfo?.source || 'WEB',
         });
 
+        LiveSignal.activity({
+            companyId,
+            employeeId,
+            eventType: type === AttendanceEventType.BREAK_START ? MonitoringEventType.BREAK_STARTED : MonitoringEventType.BREAK_ENDED,
+            summary: (n) => (type === AttendanceEventType.BREAK_START ? `${n} started a break` : `${n} is back from a break`),
+        });
+
         // Trigger Break Time Compliance Escalation if break concluded and duration exceeds limit
         if (type === AttendanceEventType.BREAK_END) {
             AttendanceEvent.findOne({
@@ -508,14 +529,10 @@ export class AttendanceService {
             })
                 .sort({ timestamp: 1 })
                 .lean(),
-            AttendanceCalculationService.resolveHoliday(companyId, shiftResolution.cycleDate),
+            AttendanceCalculationService.resolveDayContext(companyId, employeeId, shiftResolution.cycleDate, shiftResolution.shift),
             AttendanceCalculationService.resolveLeave(companyId, employeeId, shiftResolution.cycleDate),
         ]);
-
-        const isWeekOff = AttendanceCalculationService.resolveWeekOff(
-            shiftResolution.cycleDate,
-            shiftResolution.shift
-        );
+        const { holiday: dayHoliday, isWeekOff } = holiday;
 
         const isCheckedIn = !!(attendance?.actual?.firstCheckIn && !attendance?.actual?.lastCheckOut);
 
@@ -526,7 +543,9 @@ export class AttendanceService {
             shift: shiftResolution.shift,
             attendance: attendance || null,
             events,
-            holiday: holiday ? { id: holiday._id, name: holiday.name } : null,
+            holiday: dayHoliday
+                ? { id: dayHoliday._id, name: dayHoliday.name, type: dayHoliday.type, isHalfDay: dayHoliday.isHalfDay, halfDayPeriod: dayHoliday.halfDayPeriod }
+                : null,
             leave: leave ? { id: leave._id, type: leave.leaveType, durationType: leave.durationType } : null,
             isWeekOff,
         };
@@ -569,7 +588,7 @@ export class AttendanceService {
             throw AppError.badRequest('Calendar date range cannot exceed 90 days per query.');
         }
 
-        const [attendanceRecords, holidays, leaves, resolvedShift] = await Promise.all([
+        const [attendanceRecords, leaves, shiftsByDay] = await Promise.all([
             Attendance.find({
                 companyId: new Types.ObjectId(companyId),
                 employeeId: new Types.ObjectId(employeeId),
@@ -577,10 +596,6 @@ export class AttendanceService {
             })
                 .populate('shiftId', 'name code startTime endTime crossesMidnight breakDurationMinutes gracePeriodMinutes earlyCheckoutGracePeriodMinutes workingHours')
                 .lean(),
-            Holiday.find({
-                companyId: new Types.ObjectId(companyId),
-                date: { $gte: startDate, $lte: endDate },
-            }).lean(),
             LeaveRequest.find({
                 companyId: new Types.ObjectId(companyId),
                 employeeId: new Types.ObjectId(employeeId),
@@ -588,12 +603,16 @@ export class AttendanceService {
                 startDate: { $lte: endDate },
                 endDate: { $gte: startDate },
             }).lean(),
-            AttendanceCalculationService.resolveShiftSchedule(
-                companyId,
-                employeeId,
-                new Date(`${startDate}T12:00:00Z`)
-            ),
+            // The shift of each day (a mid-month shift change shows correctly)
+            EmployeeShiftAssignmentService.resolveShiftsForRange(companyId, employeeId, startDate, endDate),
         ]);
+        const holidayDays = await HolidayResolver.forEmployeeRange(
+            companyId,
+            employeeId,
+            startDate,
+            endDate,
+            (d) => shiftsByDay.get(d)?.shiftId || null
+        );
 
         const attendanceIds = attendanceRecords.map((a) => a._id);
 
@@ -621,8 +640,6 @@ export class AttendanceService {
         const attendanceMap = new Map<string, any>();
         attendanceRecords.forEach((att) => attendanceMap.set(att.date, att));
 
-        const holidayMap = new Map<string, any>();
-        holidays.forEach((h) => holidayMap.set(h.date, h));
 
         const adjustmentMap = new Map<string, any[]>();
         adjustments.forEach((adj: any) => {
@@ -644,18 +661,20 @@ export class AttendanceService {
         // Construct daily timeline
         const days = dateList.map((dateStr) => {
             const att = attendanceMap.get(dateStr);
-            const hol = holidayMap.get(dateStr);
+            const holidayDay = holidayDays.get(dateStr);
+            const hol = holidayDay?.holiday || null;
             const lev = leaves.find((l) => l.startDate <= dateStr && l.endDate >= dateStr);
-            const isWeekOff = AttendanceCalculationService.resolveWeekOff(dateStr, resolvedShift.shift);
+            const dayShift = shiftsByDay.get(dateStr) || null;
+            const isWeekOff = holidayDay?.workingDay ? false : !isScheduledWorkingDay(dayShift, dateStr);
 
             let dayStatus = att?.status || AttendanceStatus.PENDING;
             if (!att) {
-                if (hol) dayStatus = AttendanceStatus.HOLIDAY;
+                if (hol && !hol.isHalfDay) dayStatus = AttendanceStatus.HOLIDAY;
                 else if (lev) dayStatus = lev.durationType === 'HALF_DAY' ? AttendanceStatus.HALF_DAY : AttendanceStatus.LEAVE;
                 else if (isWeekOff) dayStatus = AttendanceStatus.WEEK_OFF;
             }
 
-            const activeShift: any = att?.shiftId || resolvedShift.shift;
+            const activeShift: any = att?.shiftId || (dayShift ? { ...dayShift, _id: dayShift.shiftId } : null);
             const attEvents: any[] = att ? (eventsMap.get(att._id.toString()) || []) : [];
             const dayAdjustments = adjustmentMap.get(dateStr) || [];
             const latestAdjustment = dayAdjustments.length > 0 ? dayAdjustments[0] : null;
@@ -736,7 +755,16 @@ export class AttendanceService {
             const earlyCheckoutGraceMinutes = att?.scheduled?.earlyCheckoutGraceMinutes ?? activeShift?.earlyCheckoutGracePeriodMinutes ?? 0;
             const isEarlyLeave = earlyLeaveMinutes > 0 || att?.checkoutStatus === 'EARLY_OUT';
 
-            const scheduledWorkingMinutes = att?.scheduled?.workingMinutes || (activeShift?.workingHours ? activeShift.workingHours * 60 : 480);
+            const shiftNetMinutes = (() => {
+                const [sh, sm] = String(activeShift?.startTime || '').split(':').map(Number);
+                const [eh, em] = String(activeShift?.endTime || '').split(':').map(Number);
+                if (![sh, sm, eh, em].every(Number.isFinite)) return 0;
+                let span = eh * 60 + em - (sh * 60 + sm);
+                if (span <= 0) span += 1440;
+                return Math.max(0, span - (activeShift?.breakDurationMinutes || 0));
+            })();
+            const scheduledWorkingMinutes =
+                att?.scheduled?.workingMinutes || shiftNetMinutes || (activeShift?.workingHours ? activeShift.workingHours * 60 : 480);
             const workedMinutes = att?.actual?.workedMinutes || 0;
             const shortfallMinutes = (dayStatus === AttendanceStatus.PRESENT || dayStatus === AttendanceStatus.HALF_DAY)
                 ? Math.max(0, scheduledWorkingMinutes - workedMinutes)
@@ -848,7 +876,8 @@ export class AttendanceService {
                 punchStatus: att?.punchStatus || 'ON_TIME',
                 checkoutStatus: att?.checkoutStatus || 'ON_TIME',
                 leave: lev ? { id: lev._id, type: lev.leaveType, durationType: lev.durationType } : null,
-                holiday: hol ? { id: hol._id, name: hol.name } : null,
+                holiday: hol ? { id: hol._id, name: hol.name, type: hol.type, isHalfDay: hol.isHalfDay, halfDayPeriod: hol.halfDayPeriod } : null,
+                isWorkingDayOverride: !!holidayDay?.workingDay,
                 isWeekOff,
                 sessions,
                 events: attEvents.map((e: any) => ({
@@ -1098,8 +1127,7 @@ export class AttendanceService {
             .lean();
 
         let finalizedCount = 0;
-        const [holiday, companyLeaves] = await Promise.all([
-            AttendanceCalculationService.resolveHoliday(companyId, dateStr),
+        const [companyLeaves] = await Promise.all([
             LeaveRequest.find({
                 companyId: companyObjId,
                 status: LeaveStatus.APPROVED,
@@ -1133,7 +1161,7 @@ export class AttendanceService {
                 new Date(`${dateStr}T12:00:00Z`),
                 timezone
             );
-            const isWeekOff = AttendanceCalculationService.resolveWeekOff(dateStr, shiftRes.shift);
+            const { holiday, isWeekOff } = await AttendanceCalculationService.resolveDayContext(companyId, empIdStr, dateStr, shiftRes.shift);
 
             const finalStatus = AttendanceCalculationService.calculateAttendanceStatus({
                 hasCheckIn: false,
@@ -1145,6 +1173,7 @@ export class AttendanceService {
                 holiday,
                 isWeekOff,
                 isShiftConcluded: true,
+                hasAssignedShift: shiftRes.isAssigned,
             });
 
             await Attendance.findOneAndUpdate(
@@ -1170,6 +1199,7 @@ export class AttendanceService {
                         holiday: {
                             holidayId: holiday?._id || null,
                             holidayName: holiday?.name || null,
+                            isHalfDay: !!holiday?.isHalfDay,
                         },
                         source: 'AUTO',
                         isFinalized: true,
@@ -1662,14 +1692,10 @@ export class AttendanceService {
             })
                 .populate('shiftId', 'name code startTime endTime crossesMidnight workingDays timezone')
                 .lean(),
-            AttendanceCalculationService.resolveHoliday(companyId, shiftResolution.cycleDate),
+            AttendanceCalculationService.resolveDayContext(companyId, employeeId, shiftResolution.cycleDate, shiftResolution.shift),
             AttendanceCalculationService.resolveLeave(companyId, employeeId, shiftResolution.cycleDate),
         ]);
-
-        const isWeekOff = AttendanceCalculationService.resolveWeekOff(
-            shiftResolution.cycleDate,
-            shiftResolution.shift
-        );
+        const { holiday: dayHoliday, isWeekOff } = holiday;
 
         const isCheckedIn = !!(attendance?.actual?.firstCheckIn && !attendance?.actual?.lastCheckOut);
         const isCheckoutRequired = isCheckedIn;
@@ -1706,11 +1732,13 @@ export class AttendanceService {
                 workedHours,
             },
             metrics: attendance?.metrics || { lateMinutes: 0, earlyLeaveMinutes: 0, overtimeMinutes: 0 },
-            status: attendance?.status || (isWeekOff ? AttendanceStatus.WEEK_OFF : (holiday ? AttendanceStatus.HOLIDAY : AttendanceStatus.PENDING)),
+            status: attendance?.status || (dayHoliday && !dayHoliday.isHalfDay ? AttendanceStatus.HOLIDAY : isWeekOff ? AttendanceStatus.WEEK_OFF : AttendanceStatus.PENDING),
             punchStatus: attendance?.punchStatus || 'ON_TIME',
             checkoutStatus: attendance?.checkoutStatus || 'ON_TIME',
             isOvernight: shiftResolution.isOvernight,
-            holiday: holiday ? { id: holiday._id.toString(), name: holiday.name } : null,
+            holiday: dayHoliday
+                ? { id: dayHoliday._id.toString(), name: dayHoliday.name, type: dayHoliday.type, isHalfDay: dayHoliday.isHalfDay, halfDayPeriod: dayHoliday.halfDayPeriod }
+                : null,
             leave: leave ? { id: leave._id.toString(), type: leave.leaveType, durationType: leave.durationType } : null,
             isWeekOff,
             attendanceId: attendance?._id ? attendance._id.toString() : null,

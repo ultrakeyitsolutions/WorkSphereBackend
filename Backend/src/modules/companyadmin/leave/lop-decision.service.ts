@@ -2,10 +2,11 @@ import mongoose, { Types } from 'mongoose';
 import { LopDecision } from './lop-decision.model';
 import { LeaveCalculatorService } from './leave-calculator.service';
 import { LeaveEmailService } from './leave-email.service';
-import { ApproveLopDecisionDto } from './leave-policy.types';
+import { ApproveLopDecisionDto, LopDecisionStatus } from './leave-policy.types';
 import { AppError } from '../../../utils/AppError';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
+import { LeaveRequest } from '../../attendance/leave.model';
 
 export class LopDecisionService {
     /**
@@ -85,7 +86,22 @@ export class LopDecisionService {
                     },
                 ],
             });
-        } else {
+                } else {
+            // A deduction closed earlier (request changed, rejected or cancelled) is proposed again.
+            if (decision.status === 'CANCELLED' || decision.status === 'REJECTED') {
+                decision.status = 'PROPOSED';
+                decision.rejectionReason = null;
+                decision.approvedBy = null;
+                decision.approvedAt = null;
+                decision.adminOverrideReason = null;
+                decision.auditTrail.push({
+                    actorId: eId,
+                    action: 'PROPOSED',
+                    reason: `System re-proposed LOP for ${lopDays} day(s)`,
+                    newAmount: calculatedDeduction,
+                    timestamp: new Date(),
+                });
+            }
             decision.lopDays = lopDays;
             decision.calculatedDeductionAmount = calculatedDeduction;
             if (decision.status === 'PROPOSED') {
@@ -195,8 +211,12 @@ export class LopDecisionService {
         });
 
         if (!decision) {
-            throw AppError.notFound('LOP decision not found.');
+                        throw AppError.notFound('LOP decision not found.');
         }
+        if (decision.status === 'REJECTED' || decision.status === 'CANCELLED') {
+            throw AppError.badRequest('This deduction is already closed and can no longer be changed.');
+        }
+        await this.assertLeaveStillOpen(companyId, decision.leaveRequestId);
 
         const prevAmount = decision.finalDeductionAmount;
         let adjusted = false;
@@ -247,6 +267,41 @@ export class LopDecisionService {
         return decision;
     }
 
+        /** A deduction can't be finalised for a leave that was rejected or cancelled. */
+    private static async assertLeaveStillOpen(companyId: string, leaveRequestId: unknown) {
+        if (!leaveRequestId || mongoose.connection.readyState !== 1) return;
+        const leave = await LeaveRequest.findOne({ _id: leaveRequestId, companyId: new Types.ObjectId(companyId) })
+            .select('status')
+            .lean();
+        if (leave && (leave.status === 'REJECTED' || leave.status === 'CANCELLED')) {
+            throw AppError.badRequest(`The leave for this deduction was ${String(leave.status).toLowerCase()}, so there is nothing to deduct.`);
+        }
+    }
+
+    /**
+     * Closes every still-open deduction of a leave (when it is rejected, cancelled or changed).
+     * `months` limits it to those months; `includeApproved` also reverses finalised ones (cancelling an approved leave).
+     */
+    static async closeForLeave(
+        companyId: string,
+        leaveRequestId: string,
+        status: 'REJECTED' | 'CANCELLED',
+        reason: string,
+        options: { months?: string[]; includeApproved?: boolean } = {}
+    ) {
+        if (mongoose.connection.readyState !== 1) return;
+        const open: LopDecisionStatus[] = options.includeApproved ? ['PROPOSED', 'APPROVED', 'ADJUSTED'] : ['PROPOSED'];
+        await LopDecision.updateMany(
+            {
+                companyId: new Types.ObjectId(companyId),
+                leaveRequestId: new Types.ObjectId(leaveRequestId),
+                status: { $in: open },
+                ...(options.months ? { month: { $in: options.months } } : {}),
+            },
+            { $set: { status, rejectionReason: reason } }
+        );
+    }
+
     /**
      * Reject a proposed LOP decision.
      */
@@ -262,7 +317,10 @@ export class LopDecisionService {
         });
 
         if (!decision) {
-            throw AppError.notFound('LOP decision not found.');
+                        throw AppError.notFound('LOP decision not found.');
+        }
+        if (decision.status !== 'PROPOSED') {
+            throw AppError.badRequest('Only a deduction that is still waiting for review can be waived.');
         }
 
         decision.status = 'REJECTED';

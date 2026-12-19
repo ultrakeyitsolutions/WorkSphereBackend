@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Request } from 'express';
 import { AuthSession, IAuthSessionDocument } from './auth-session.model';
 import mongoose, { Types, ClientSession } from 'mongoose';
+import { TokenRevocationService } from '../../../services/token-revocation.service';
 
 export class SessionService {
     /**
@@ -169,6 +170,8 @@ export class SessionService {
                 query.session(session);
             }
             const result = await query;
+            // Also refuse the user's current access tokens, not just their refresh tokens.
+            TokenRevocationService.revokeUserTokens(userId);
             return result.modifiedCount;
         } catch (err) {
             console.error('[SessionService] Failed to revoke all user sessions:', err);

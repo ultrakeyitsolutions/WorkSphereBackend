@@ -42,6 +42,8 @@ export const cancelSubscriptionSchema = z.object({
     body: z.object({
         cancelImmediate: z.boolean().default(false),
         reason: z.string().optional(),
+        /** Stop at this exact moment (ISO-8601 with offset). Takes precedence over cancelImmediate. */
+        effectiveAt: z.string().datetime({ offset: true }).optional(),
     }),
 });
 

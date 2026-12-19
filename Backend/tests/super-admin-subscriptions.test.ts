@@ -8,6 +8,11 @@ import { Payment } from '../src/modules/super-admin/subscriptions/payment.model'
 import { Company } from '../src/modules/super-admin/companies/company.model';
 import superAdminRouter from '../src/modules/super-admin';
 
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/super-admin/subscriptions/subscription.model', () => ({
     Subscription: {
         find: vi.fn(),

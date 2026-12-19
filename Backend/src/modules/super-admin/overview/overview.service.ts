@@ -5,6 +5,7 @@ import { ProjectStatus } from '../../companyadmin/projects/project.types';
 import { Subscription } from '../subscriptions/subscription.model';
 import { SubscriptionStatus } from '../subscriptions/subscription.types';
 import { OverviewSummaryData } from './overview.types';
+import { liveSubscriptionFilter, expiredSubscriptionFilter } from '../subscriptions/subscription-status.util';
 
 export class OverviewService {
     public static async getSummary(): Promise<OverviewSummaryData> {
@@ -42,9 +43,9 @@ export class OverviewService {
             Project.countDocuments({ deletedAt: null, status: ProjectStatus.COMPLETED }),
 
             // Subscriptions
-            Subscription.countDocuments({ status: SubscriptionStatus.ACTIVE }),
-            Subscription.countDocuments({ status: SubscriptionStatus.TRIALING }),
-            Subscription.countDocuments({ status: SubscriptionStatus.EXPIRED }),
+            Subscription.countDocuments(liveSubscriptionFilter(SubscriptionStatus.ACTIVE)),
+            Subscription.countDocuments(liveSubscriptionFilter(SubscriptionStatus.TRIALING)),
+            Subscription.countDocuments(expiredSubscriptionFilter()),
             Subscription.countDocuments({ status: SubscriptionStatus.CANCELLED }),
         ]);
 

@@ -6,6 +6,7 @@ import { SessionService } from '../src/modules/auth/session/session.service';
 import argon2 from 'argon2';
 import { resetPasswordSchema } from '../src/modules/auth/auth.schema';
 
+
 // Mock mailer
 const mockSendMail = vi.fn().mockResolvedValue({ messageId: 'test_msg_id' });
 vi.mock('../src/config/mail', () => ({
@@ -81,6 +82,7 @@ describe('Forgot Password & Reset Password Service', () => {
 
     it('Step 1 (Forgot Password): Generates 6-digit numeric OTP and emails it', async () => {
         const result = await AuthService.requestPasswordReset(mockEmail);
+        await vi.waitFor(() => expect(mockSendMail).toHaveBeenCalled(), { timeout: 3000 });
 
         expect(result.message).toContain('If an account exists with this email, a 6-digit password reset code has been sent.');
         expect(PasswordReset.create).toHaveBeenCalledTimes(1);
@@ -111,6 +113,7 @@ describe('Forgot Password & Reset Password Service', () => {
     it('Step 2 (Reset Password): Resets password with valid code and strong password, revokes sessions, and burns OTP', async () => {
         // First request password reset
         await AuthService.requestPasswordReset(mockEmail);
+        await vi.waitFor(() => expect(mockSendMail).toHaveBeenCalled(), { timeout: 3000 });
         const mailCall = mockSendMail.mock.calls[0][0];
         const extractedOtp = mailCall.html.match(/class="otp-code">(\d{6})<\/div>/)[1];
 
@@ -138,8 +141,8 @@ describe('Forgot Password & Reset Password Service', () => {
         // Sessions revoked across all devices
         expect(SessionService.revokeAllUserSessions).toHaveBeenCalledWith(mockUser._id);
 
-        // Confirmation email sent
-        expect(mockSendMail).toHaveBeenCalledTimes(1);
+        // Confirmation email sent (in the background)
+        await vi.waitFor(() => expect(mockSendMail).toHaveBeenCalledTimes(1), { timeout: 3000 });
         expect(mockSendMail.mock.calls[0][0].subject).toContain('Your Password Has Been Changed');
     }, 15000);
 

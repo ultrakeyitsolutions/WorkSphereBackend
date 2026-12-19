@@ -23,6 +23,11 @@ export const env = {
     PORT: parseInt(process.env.PORT || '5000', 10),
     APP_URL: (process.env.APP_URL || 'https://uworksphere.com').replace(/\/+$/, ''),
 
+    // Per-company subdomains ({slug}.uworksphere.com). Turn on ONLY after wildcard DNS
+    // (*.uworksphere.com), wildcard TLS and the web server are set up — otherwise
+    // invite links fail with DNS_PROBE_FINISHED_NXDOMAIN.
+    TENANT_SUBDOMAINS_ENABLED: (process.env.TENANT_SUBDOMAINS_ENABLED || 'false').toLowerCase() === 'true',
+
     MONGODB_URI: (process.env.MONGODB_URI || 'mongodb://localhost:27017/worksphere_test') as string,
     JWT_ACCESS_SECRET: (process.env.JWT_ACCESS_SECRET || 'test_access_secret_1234567890') as string,
     JWT_REFRESH_SECRET: (process.env.JWT_REFRESH_SECRET || 'test_refresh_secret_1234567890') as string,
@@ -93,3 +98,33 @@ export const env = {
     PAYMENT_GATEWAY_PROVIDER: (process.env.PAYMENT_GATEWAY_PROVIDER || 'RAZORPAY') as string,
 };
 
+
+/**
+ * Warn loudly at startup when production runs with secrets that look like the
+ * example values. A guessable JWT secret lets anyone sign their own
+ * SUPER_ADMIN token; a guessable Razorpay webhook secret lets anyone fake a
+ * payment. Set STRICT_SECRETS=true to refuse to start instead of warning.
+ */
+function checkProductionSecrets(): void {
+    if (env.NODE_ENV !== 'production') return;
+    const looksWeak = (v: string, minLength: number) =>
+        !v || v.length < minLength || /^(your|change|replace|example|secret|test|placeholder)/i.test(v);
+    const problems: string[] = [];
+    if (looksWeak(env.JWT_ACCESS_SECRET, 32)) problems.push('JWT_ACCESS_SECRET');
+    if (looksWeak(env.JWT_REFRESH_SECRET, 32)) problems.push('JWT_REFRESH_SECRET');
+    if (env.JWT_ACCESS_SECRET && env.JWT_ACCESS_SECRET === env.JWT_REFRESH_SECRET) {
+        problems.push('JWT_REFRESH_SECRET (same as JWT_ACCESS_SECRET)');
+    }
+    if (env.RAZORPAY_WEBHOOK_SECRET && looksWeak(env.RAZORPAY_WEBHOOK_SECRET, 12)) {
+        problems.push('RAZORPAY_WEBHOOK_SECRET');
+    }
+    if (problems.length === 0) return;
+    const message =
+        `[Security] Weak or example secrets in production: ${problems.join(', ')}. ` +
+        `Generate new ones with: node -e "console.log(require('crypto').randomBytes(64).toString('hex'))" ` +
+        `(the Razorpay webhook secret comes from the Razorpay dashboard).`;
+    if (process.env.STRICT_SECRETS === 'true') throw new Error(message);
+    console.error('\n' + '!'.repeat(80) + '\n' + message + '\n' + '!'.repeat(80) + '\n');
+}
+
+checkProductionSecrets();

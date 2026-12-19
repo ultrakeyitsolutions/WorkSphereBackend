@@ -13,6 +13,7 @@ import { notificationSoundRoutes } from '../notification-sounds';
 import globalSearchRoutes from './global-search/global-search.routes';
 import paymentsRoutes from './payments/super-admin-payment.routes';
 import superAdminNotificationRoutes from './notifications/super-admin-notification.routes';
+import announcementRoutes from './announcements/announcement.routes';
 
 const router = Router();
 
@@ -31,6 +32,7 @@ router.use('/system-health', systemHealthRoutes);
 router.use('/notification-sounds', notificationSoundRoutes);
 router.use('/global-search', globalSearchRoutes);
 router.use('/notifications', superAdminNotificationRoutes);
+router.use('/announcements', announcementRoutes);
 
 export default router;
 

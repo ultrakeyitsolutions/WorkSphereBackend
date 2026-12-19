@@ -46,7 +46,7 @@ export const deleteEmployee = catchAsync(async (req: AuthenticatedRequest, res: 
     const companyId = req.user?.companyId as string;
     const { memberId } = req.params;
 
-    const result = await MemberService.deleteMember(companyId, memberId as string);
+    const result = await MemberService.deleteMember(companyId, memberId as string, req.user?.userId as string, req.body?.reason, req.user?.role);
     return sendSuccess(res, 'Employee deleted', result);
 });
 

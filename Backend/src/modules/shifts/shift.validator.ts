@@ -1,8 +1,31 @@
 import { z } from 'zod';
+import { validateSchedulePattern } from './work-schedule';
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 export const idSchema = z.string().regex(objectIdRegex, 'Invalid MongoDB ObjectId');
 const timeFormatRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+const weekOffRuleSchema = z.object({
+    weekday: z.number().int().min(1).max(7),
+    weeks: z.array(z.number().int().refine((w) => w === -1 || (w >= 1 && w <= 5), 'Weeks must be 1-5 or -1 (last)')).min(1).max(6),
+    type: z.enum(['OFF', 'WORKING']).default('OFF'),
+});
+
+const rotationSchema = z
+    .object({
+        type: z.enum(['NONE', 'ALTERNATE_WEEKS', 'DAY_CYCLE']),
+        anchorDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Rotation start date must be YYYY-MM-DD').nullable().optional(),
+        weekPatterns: z.array(z.array(z.number().int().min(1).max(7)).max(7)).max(8).optional(),
+        onDays: z.number().int().min(1).max(31).optional(),
+        offDays: z.number().int().min(0).max(31).optional(),
+    })
+    .nullable();
+
+/** Cross-field checks shared by create & update (rotation needs its own fields). */
+const checkPattern = (body: any, ctx: z.RefinementCtx) => {
+    const message = validateSchedulePattern({ weekOffRules: body.weekOffRules, rotation: body.rotation });
+    if (message) ctx.addIssue({ code: 'custom', message, path: ['rotation'] });
+};
 
 export const createShiftSchema = z.object({
     body: z.object({
@@ -14,6 +37,8 @@ export const createShiftSchema = z.object({
         gracePeriodMinutes: z.number().min(0).max(240).optional().default(10),
         earlyCheckoutGracePeriodMinutes: z.number().min(0).max(240).optional().default(5),
         workingDays: z.array(z.number().min(1).max(7)).optional().default([1, 2, 3, 4, 5]),
+        weekOffRules: z.array(weekOffRuleSchema).max(14).optional().default([]),
+        rotation: rotationSchema.optional(),
         breakDurationMinutes: z.number().min(0).max(240).optional().default(0),
         halfDayThresholdMinutes: z.number().min(0).optional().default(240),
         fullDayThresholdMinutes: z.number().min(0).optional().default(480),
@@ -21,7 +46,7 @@ export const createShiftSchema = z.object({
         isActive: z.boolean().optional().default(true),
         isDefault: z.boolean().optional().default(false),
         description: z.string().trim().max(500).optional().default(''),
-    }),
+    }).superRefine(checkPattern),
 });
 
 export const updateShiftSchema = z.object({
@@ -37,6 +62,8 @@ export const updateShiftSchema = z.object({
         gracePeriodMinutes: z.number().min(0).max(240).optional(),
         earlyCheckoutGracePeriodMinutes: z.number().min(0).max(240).optional(),
         workingDays: z.array(z.number().min(1).max(7)).optional(),
+        weekOffRules: z.array(weekOffRuleSchema).max(14).optional(),
+        rotation: rotationSchema.optional(),
         breakDurationMinutes: z.number().min(0).max(240).optional(),
         halfDayThresholdMinutes: z.number().min(0).optional(),
         fullDayThresholdMinutes: z.number().min(0).optional(),
@@ -44,7 +71,7 @@ export const updateShiftSchema = z.object({
         isActive: z.boolean().optional(),
         isDefault: z.boolean().optional(),
         description: z.string().trim().max(500).optional(),
-    }),
+    }).superRefine(checkPattern),
 });
 
 export const shiftParamSchema = z.object({

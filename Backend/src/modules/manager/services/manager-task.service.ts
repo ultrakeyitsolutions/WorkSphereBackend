@@ -8,20 +8,26 @@ import { Project } from '../../companyadmin/projects/project.model';
 import { User } from '../../users/user.model';
 import { TaskService } from '../../tasks/task.service';
 import { NotificationEventBus } from '../../notifications/notification.event-bus';
+import { buildManagerAnalyticsContext, classifyTask, addDaysYmd } from './manager-analytics.context';
+import { TaskFilter } from '../../dashboard/utils/dashboard-metrics';
 
 export class ManagerTaskService {
     /**
-     * Get tasks with comprehensive filtering strictly within manager's scope
+     * Get tasks with comprehensive filtering strictly within manager's scope.
+     * Uses the same task definitions as the manager dashboard (see manager-analytics.context.ts).
      */
     public static async getTasks(
         scope: ManagerAccessScope,
         query: {
             page?: number;
             limit?: number;
+            teamId?: string;
             projectId?: string;
             employeeId?: string;
             statusId?: string;
             priority?: string;
+            /** open | completed | overdue | blocked | due_today | due_week | unassigned */
+            state?: string;
             isOverdue?: boolean;
             isBlocked?: boolean;
             isReopened?: boolean;
@@ -34,68 +40,100 @@ export class ManagerTaskService {
         const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
         const skip = (page - 1) * limit;
 
-        // Base scope match
-        const filter: any = {
-            companyId: scope.companyId,
-            $or: [
-                { projectId: { $in: scope.allAccessibleProjectIds } },
-                { assignedToId: { $in: scope.allAccessibleEmployeeIds } },
-                { createdBy: scope.managerId },
-            ],
-        };
+        // Team / employee / project filters are validated against the manager's scope here.
+        const ctx = await buildManagerAnalyticsContext(scope, {
+            teamId: query.teamId || undefined,
+            employeeId: query.employeeId || undefined,
+            projectId: query.projectId || undefined,
+        });
+        const S = ctx.statuses;
+        const and: Record<string, unknown>[] = [...((ctx.taskFilter.$and as Record<string, unknown>[]) || [])];
 
-        if (query.projectId) {
-            if (!Types.ObjectId.isValid(query.projectId)) throw AppError.badRequest('Invalid projectId');
-            await TeamAccessService.assertProjectAccess(scope.companyId.toString(), scope.managerId.toString(), query.projectId);
-            filter.projectId = new Types.ObjectId(query.projectId);
-            delete filter.$or;
-        }
-
-        if (query.employeeId) {
-            if (!Types.ObjectId.isValid(query.employeeId)) throw AppError.badRequest('Invalid employeeId');
-            await TeamAccessService.assertEmployeeAccess(scope.companyId.toString(), scope.managerId.toString(), query.employeeId);
-            filter.assignedToId = new Types.ObjectId(query.employeeId);
-        }
-
-        if (query.statusId && Types.ObjectId.isValid(query.statusId)) {
-            filter.statusId = new Types.ObjectId(query.statusId);
-        }
-
-        if (query.priority) {
-            filter.priority = query.priority.toUpperCase();
-        }
-
-        if (query.isBlocked) {
-            filter.priority = { $in: ['BLOCKER', 'CRITICAL'] };
-        }
-
-        if (query.isReopened) {
-            filter.isReopen = true;
-        }
-
-        if (query.isOverdue) {
-            filter.dueDate = { $lt: new Date() };
-            filter.progress = { $lt: 100 };
-        }
-
-        if (query.search && query.search.trim()) {
-            const regex = new RegExp(query.search.trim(), 'i');
-            filter.$and = filter.$and || [];
-            filter.$and.push({
-                $or: [{ title: regex }, { taskNumber: regex }, { ticketId: regex }],
+        // Tasks the manager created themselves stay visible in the unfiltered list.
+        if (!query.teamId && !query.employeeId && !query.projectId) {
+            and.splice(0, 1, {
+                $or: [
+                    { projectId: { $in: ctx.projectIds } },
+                    { assignedToId: { $in: ctx.employeeIds } },
+                    { createdBy: scope.managerId },
+                ],
             });
         }
 
-        const sortObj: any = {};
-        const sortBy = query.sortBy || 'createdAt';
-        sortObj[sortBy] = query.sortOrder === 'asc' ? 1 : -1;
+        if (query.statusId) {
+            if (!Types.ObjectId.isValid(query.statusId)) throw AppError.badRequest('Invalid statusId');
+            and.push({ statusId: new Types.ObjectId(query.statusId) });
+        }
+
+        if (query.priority) {
+            const priority = String(query.priority).toUpperCase();
+            if (!['LOW', 'MEDIUM', 'HIGH', 'URGENT'].includes(priority)) throw AppError.badRequest('Invalid priority');
+            and.push({ priority });
+        }
+
+        if (query.isReopened) and.push({ isReopen: true });
+
+        // Due-day boundaries in the company timezone. Due dates are stored as UTC midnight
+        // for date-only values, so "before today" means before today's UTC midnight.
+        const todayStartUtc = new Date(`${ctx.todayYmd}T00:00:00.000Z`);
+        const tomorrowStartUtc = new Date(`${addDaysYmd(ctx.todayYmd, 1)}T00:00:00.000Z`);
+        const weekEndUtc = new Date(`${addDaysYmd(ctx.todayYmd, 8)}T00:00:00.000Z`);
+        const dueBetween = (from: Date | null, to: Date) => {
+            const range: Record<string, Date> = { $lt: to };
+            if (from) range.$gte = from;
+            return { $or: [{ dueDate: range }, { dueDate: null, deliveryDate: range }] };
+        };
+
+        const state = query.isOverdue ? 'overdue' : query.isBlocked ? 'blocked' : String(query.state || '').toLowerCase();
+        const open = TaskFilter.open(S);
+        switch (state) {
+            case '':
+            case 'all':
+                and.push(TaskFilter.notCancelled(S));
+                break;
+            case 'open':
+                and.push(open);
+                break;
+            case 'completed':
+                and.push(TaskFilter.completed(S));
+                break;
+            case 'overdue':
+                and.push(open, dueBetween(null, todayStartUtc));
+                break;
+            case 'blocked':
+                and.push(open, { statusId: { $in: S.blockedIds } });
+                break;
+            case 'due_today':
+                and.push(open, dueBetween(todayStartUtc, tomorrowStartUtc));
+                break;
+            case 'due_week':
+                and.push(open, dueBetween(todayStartUtc, weekEndUtc));
+                break;
+            case 'unassigned':
+                and.push(open, { assignedToId: null });
+                break;
+            default:
+                throw AppError.badRequest('Invalid state filter');
+        }
+
+        const search = String(query.search || '').trim().slice(0, 100);
+        if (search) {
+            const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+            and.push({ $or: [{ title: regex }, { taskNumber: regex }, { ticketId: regex }] });
+        }
+
+        const filter: Record<string, unknown> = { companyId: scope.companyId, isArchived: { $ne: true }, $and: and };
+
+        const SORTABLE = new Set(['createdAt', 'updatedAt', 'dueDate', 'priority', 'progress', 'title', 'completedDate']);
+        const sortBy = SORTABLE.has(String(query.sortBy)) ? String(query.sortBy) : 'createdAt';
+        const sortObj: Record<string, 1 | -1> = { [sortBy]: query.sortOrder === 'asc' ? 1 : -1, _id: -1 };
 
         const [tasks, total] = await Promise.all([
             Task.find(filter)
                 .populate('projectId', 'name status priority')
                 .populate('assignedToId', 'name email avatar')
                 .populate('createdBy', 'name email avatar')
-                .populate('statusId', 'name isCompleted')
+                .populate('statusId', 'name color')
                 .populate('stageId', 'name orderIndex')
                 .sort(sortObj)
                 .skip(skip)
@@ -105,26 +143,43 @@ export class ManagerTaskService {
         ]);
 
         return {
-            tasks: tasks.map((t: any) => ({
-                id: t._id,
-                title: t.title,
-                itemNumber: t.itemNumber,
-                taskNumber: t.taskNumber,
-                ticketId: t.ticketId,
-                project: t.projectId ? { id: t.projectId._id, name: t.projectId.name } : null,
-                assignedTo: t.assignedToId ? { id: t.assignedToId._id, name: t.assignedToId.name, email: t.assignedToId.email, avatar: t.assignedToId.avatar } : null,
-                createdBy: t.createdBy ? { id: t.createdBy._id, name: t.createdBy.name, avatar: t.createdBy.avatar } : null,
-                status: t.statusId ? { id: t.statusId._id, name: t.statusId.name, isCompleted: t.statusId.isCompleted } : null,
-                stage: t.stageId ? { id: t.stageId._id, name: t.stageId.name } : null,
-                priority: t.priority,
-                progress: t.progress,
-                dueDate: t.dueDate,
-                deliveryDate: t.deliveryDate,
-                estimatedTime: t.estimatedTime,
-                actualHours: t.actualHours,
-                isReopen: !!t.isReopen,
-                createdAt: t.createdAt,
-            })),
+            tasks: tasks.map((t: any) => {
+                const c = classifyTask(
+                    {
+                        ...t,
+                        projectId: t.projectId?._id ?? t.projectId,
+                        assignedToId: t.assignedToId?._id ?? t.assignedToId,
+                        statusId: t.statusId?._id ?? t.statusId,
+                    },
+                    ctx
+                );
+                return {
+                    id: t._id,
+                    title: t.title,
+                    itemNumber: t.itemNumber,
+                    taskNumber: t.taskNumber,
+                    ticketId: t.ticketId,
+                    project: t.projectId ? { id: t.projectId._id, name: t.projectId.name } : null,
+                    assignedTo: t.assignedToId ? { id: t.assignedToId._id, name: t.assignedToId.name, email: t.assignedToId.email, avatar: t.assignedToId.avatar } : null,
+                    createdBy: t.createdBy ? { id: t.createdBy._id, name: t.createdBy.name, avatar: t.createdBy.avatar } : null,
+                    status: t.statusId ? { id: t.statusId._id, name: t.statusId.name, color: t.statusId.color, isCompleted: c.isCompleted } : null,
+                    stage: t.stageId ? { id: t.stageId._id, name: t.stageId.name } : null,
+                    state: c.state,
+                    isOverdue: c.isOverdue,
+                    daysOverdue: c.daysOverdue,
+                    dueDay: c.dueDay,
+                    priority: t.priority,
+                    criticality: t.criticality,
+                    progress: t.progress,
+                    dueDate: t.dueDate,
+                    deliveryDate: t.deliveryDate,
+                    completedDate: t.completedDate || null,
+                    estimatedTime: t.estimatedTime,
+                    actualHours: t.actualHours,
+                    isReopen: !!t.isReopen,
+                    createdAt: t.createdAt,
+                };
+            }),
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
         };
     }

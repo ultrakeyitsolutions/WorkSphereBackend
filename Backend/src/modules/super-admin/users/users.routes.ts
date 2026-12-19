@@ -10,6 +10,9 @@ router.use(requireSuperAdmin);
 // GET /api/superadmin/users
 router.get('/', SuperAdminUsersController.listUsers);
 
+// GET /api/superadmin/users/move-options/:companyId (before /:userId so it isn't captured)
+router.get('/move-options/:companyId', SuperAdminUsersController.moveOptions);
+
 // GET /api/superadmin/users/:userId
 router.get('/:userId', SuperAdminUsersController.getUserDetails);
 
@@ -24,5 +27,14 @@ router.get('/:userId/permissions', SuperAdminUsersController.getUserPermissions)
 
 // PATCH /api/superadmin/users/:userId/status
 router.patch('/:userId/status', SuperAdminUsersController.updateUserStatus);
+
+// POST /api/superadmin/users/:userId/logout-all — revoke every session
+router.post('/:userId/logout-all', SuperAdminUsersController.forceLogout);
+
+// POST /api/superadmin/users/:userId/reset-password — temporary password + forced change
+router.post('/:userId/reset-password', SuperAdminUsersController.resetPassword);
+
+// POST /api/superadmin/users/:userId/move — move to another company
+router.post('/:userId/move', SuperAdminUsersController.moveUser);
 
 export default router;

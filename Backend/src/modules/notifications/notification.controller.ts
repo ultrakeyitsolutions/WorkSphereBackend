@@ -22,7 +22,10 @@ export const getNotifications = async (req: AuthenticatedRequest, res: Response)
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 20;
 
-        const result = await service.getUserNotifications(userId, companyId, page, limit);
+        const rawIsRead = req.query.isRead;
+        const isRead = rawIsRead === 'true' ? true : rawIsRead === 'false' ? false : undefined;
+
+        const result = await service.getUserNotifications(userId, companyId, page, limit, isRead);
 
         return res.status(200).json({
             success: true,

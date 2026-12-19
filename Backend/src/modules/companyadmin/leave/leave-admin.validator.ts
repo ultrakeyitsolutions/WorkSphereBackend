@@ -73,6 +73,35 @@ export const setEmployeeLopOverrideSchema = z.object({
     }).passthrough(),
 });
 
+const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD');
+
+/** Body of a leave application (new or changed). Half day = one date with a morning/afternoon pick. */
+const leaveApplicationBody = z
+    .object({
+        leaveType: leaveTypeEnum,
+        durationType: z.enum(['FULL_DAY', 'HALF_DAY']).optional(),
+        halfDayPeriod: z.enum(['FIRST_HALF', 'SECOND_HALF']).nullable().optional(),
+        startDate: ymd,
+        endDate: ymd,
+        reason: z.string().trim().min(3, 'Please add a short reason (at least 3 characters).').max(1000),
+    })
+    .refine((b) => b.startDate <= b.endDate, { message: 'The end date can’t be before the start date.', path: ['endDate'] })
+    .refine((b) => b.durationType !== 'HALF_DAY' || b.startDate === b.endDate, {
+        message: 'A half day must be a single date.',
+        path: ['endDate'],
+    })
+    .refine((b) => b.durationType !== 'HALF_DAY' || !!b.halfDayPeriod, {
+        message: 'Choose which half of the day.',
+        path: ['halfDayPeriod'],
+    });
+
+export const applyLeaveSchema = z.object({ body: leaveApplicationBody });
+
+export const resubmitLeaveSchema = z.object({
+    params: z.object({ id: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid leave ID') }),
+    body: leaveApplicationBody,
+});
+
 export const leavePreviewSchema = z.object({
     query: z.object({
         leaveType: leaveTypeEnum,

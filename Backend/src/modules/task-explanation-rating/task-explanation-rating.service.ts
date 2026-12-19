@@ -2,6 +2,7 @@ import { Types } from 'mongoose';
 import { TaskExplanationRating, getRatingLabel, ITaskExplanationRating } from './task-explanation-rating.model';
 import { Task } from '../tasks/task.model';
 import { ProjectService } from '../companyadmin/projects/project.service';
+import { ProjectSettings } from '../companyadmin/projects/project.model';
 import { AppError } from '../../utils/AppError';
 
 export interface RatingSummary {
@@ -39,6 +40,12 @@ export class TaskExplanationRatingService {
 
         const canAccess = await ProjectService.canAccessProject(companyId, userId, task.projectId.toString());
         if (!canAccess) throw AppError.forbidden('UNAUTHORIZED_PROJECT_ACCESS');
+
+        // Project setting "Allow explanations"
+        const settings = await ProjectSettings.findOne({ projectId: task.projectId }).select('allowExplanation').lean();
+        if (settings && settings.allowExplanation === false) {
+            throw new AppError('Explanations are turned off for this project.', 403, { code: 'EXPLANATIONS_DISABLED' });
+        }
 
         const ratingLabel = getRatingLabel(rating);
 

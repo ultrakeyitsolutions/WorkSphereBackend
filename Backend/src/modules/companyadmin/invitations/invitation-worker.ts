@@ -1,4 +1,5 @@
 import { invitationEmailQueue } from './invitation-queue.service';
+import { jobStartupDelayMs } from '../../../utils/background';
 
 let invitationWorkerInterval: NodeJS.Timeout | null = null;
 
@@ -35,10 +36,12 @@ export class InvitationEmailWorker {
             return;
         }
 
-        // Run immediately on start to clear any pending queue (e.g. after restart).
-        this.processTick().catch((err) => {
-            console.error('[InvitationEmailWorker] Initial tick error:', err);
-        });
+        // First tick shortly after boot (not during it) to clear any pending queue.
+        setTimeout(() => {
+            this.processTick().catch((err) => {
+                console.error('[InvitationEmailWorker] Initial tick error:', err);
+            });
+        }, jobStartupDelayMs()).unref?.();
 
         invitationWorkerInterval = setInterval(() => {
             this.processTick().catch((err) => {

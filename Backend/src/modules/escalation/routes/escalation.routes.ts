@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { authenticate } from '../../../middleware/auth.middleware';
 import { authorizeRoles } from '../../../middleware/authorization.middleware';
 import { validateRequest } from '../../../middleware/validateRequest';
@@ -17,29 +16,24 @@ import {
     caseOverrideRequestSchema,
     caseExplanationRequestSchema,
 } from '../validators/escalation.validator';
+import { uploadSingle } from '../../../middleware/upload.middleware';
 
 const router = Router();
 
-// Configure multer memory storage with strict 10MB limit and allowed file types
-const evidenceUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 10 * 1024 * 1024 },
-    fileFilter: (_req, file, cb) => {
-        const allowedMimes = [
-            'image/jpeg',
-            'image/png',
-            'image/webp',
-            'application/pdf',
-            'application/msword',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        ];
-        if (allowedMimes.includes(file.mimetype)) {
-            cb(null, true);
-        } else {
-            cb(new Error('Invalid file type. Only JPG, PNG, WEBP, PDF, and DOC/DOCX files are supported.'));
-        }
-    },
-});
+// Evidence: images, PDF and Word documents. Size limit comes from
+// Super Admin → Storage → Limits (checked again per category in FileService).
+const evidenceFileFilter = (_req: any, file: Express.Multer.File, cb: (err: Error | null, ok?: boolean) => void) => {
+    const allowedMimes = [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'application/pdf',
+        'application/msword',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ];
+    if (allowedMimes.includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Invalid file type. Only JPG, PNG, WEBP, PDF, and DOC/DOCX files are supported.'));
+};
 
 // All escalation routes require authentication
 router.use(authenticate);
@@ -55,7 +49,7 @@ router.post(
 );
 router.post(
     '/my-escalations/:id/evidence',
-    evidenceUpload.single('file'),
+    ...uploadSingle('file', evidenceFileFilter),
     EscalationController.uploadEvidence
 );
 

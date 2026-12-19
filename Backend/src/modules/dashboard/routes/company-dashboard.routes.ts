@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { authenticate } from '../../../middleware/auth.middleware';
 import { authorizeRoles } from '../../../middleware/authorization.middleware';
 import { validateRequest } from '../../../middleware/validateRequest';
+import { cacheCompanyResponse } from '../../../middleware/response-cache.middleware';
+import { requireFeature } from '../../../middleware/entitlement.middleware';
 import { CompanyDashboardController } from '../controllers/company-dashboard.controller';
 import { MemberDashboardController } from '../controllers/member-dashboard.controller';
 import {
@@ -19,6 +21,10 @@ const router = Router();
 router.use(authenticate);
 router.use(authorizeRoles('COMPANY_ADMIN', 'Admin', 'SUPER_ADMIN'));
 
+// Company-wide analytics (same for every admin of a company): cache 60 s per
+// company + query. Placed after the plan/validation checks on each route.
+const companyDashboardCache = cacheCompanyResponse('company-dashboard', 60);
+
 /**
  * @route   GET /api/v1/company/dashboard/analytics
  * @desc    Centralized company dashboard analytics combining overview, trends, health, workload, attention & milestones
@@ -28,6 +34,7 @@ router.get(
     '/analytics',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(deliveryTrendsQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getAnalytics
 );
 
@@ -39,10 +46,10 @@ router.get(
 router.get(
     '/overview',
     validateRequest(companyOverviewQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getOverview
 );
 
-import { requireFeature } from '../../../middleware/entitlement.middleware';
 
 /**
  * @route   GET /api/v1/company/dashboard/delivery-trends
@@ -53,6 +60,7 @@ router.get(
     '/delivery-trends',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(deliveryTrendsQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getDeliveryTrends
 );
 
@@ -65,6 +73,7 @@ router.get(
     '/project-health',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(projectHealthQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getProjectHealth
 );
 
@@ -77,6 +86,7 @@ router.get(
     '/workload',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(workloadQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getWorkload
 );
 
@@ -89,6 +99,7 @@ router.get(
     '/attention',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(attentionQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getAttention
 );
 
@@ -101,6 +112,7 @@ router.get(
     '/milestones',
     requireFeature('DASHBOARD_ANALYTICS'),
     validateRequest(milestonesQuerySchema),
+    companyDashboardCache,
     CompanyDashboardController.getMilestones
 );
 

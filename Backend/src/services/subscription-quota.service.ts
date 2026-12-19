@@ -9,6 +9,7 @@ import { QuotaReservation, QuotaResourceType } from '../modules/super-admin/enti
 import { EntitlementService } from './entitlement.service';
 import { AppError } from '../utils/AppError';
 import { Company } from '../modules/super-admin/companies/company.model';
+import { formatBytes, storageUnitBytes } from '../utils/file-size';
 
 export { QuotaResourceType } from '../modules/super-admin/entitlements/quota-reservation.model';
 
@@ -63,6 +64,8 @@ export interface ReconciliationReport {
     staleReservationsCleaned: number;
     summaries: CompanyQuotaSummary[];
 }
+
+export { storageUnitBytes };
 
 export class SubscriptionQuotaService {
 
@@ -329,14 +332,9 @@ export class SubscriptionQuotaService {
 
         // ── STORAGE ACCOUNTING (Byte-Level Precision) ──
         if (resource === 'storage') {
-            const ONE_GB = 1024 * 1024 * 1024;
-            const ONE_MB = 1024 * 1024;
+            const multiplier = storageUnitBytes(unit);
 
-            let multiplier = ONE_GB;
-            if (unit.toUpperCase() === 'MB') multiplier = ONE_MB;
-            else if (unit.toUpperCase() === 'BYTES' || unit.toUpperCase() === 'B') multiplier = 1;
-
-            const limitBytes = configuredLimit * multiplier;
+            const limitBytes = Math.floor(configuredLimit * multiplier);
             const liveBytes = await this.getStorageUsageBytes(companyId);
             const reservedBytes = await this.getPendingReservedAmount(companyId, 'storage');
             const effectiveBytes = liveBytes + reservedBytes;
@@ -518,20 +516,19 @@ export class SubscriptionQuotaService {
 
         // 4. Verify that live usage + prior & self reservations does not exceed limit
         if (resource === 'storage') {
-            const ONE_GB = 1024 * 1024 * 1024;
-            const ONE_MB = 1024 * 1024;
-            let multiplier = ONE_GB;
-            if (check.unit?.toUpperCase() === 'MB') multiplier = ONE_MB;
-            else if (check.unit?.toUpperCase() === 'BYTES' || check.unit?.toUpperCase() === 'B') multiplier = 1;
+            const multiplier = storageUnitBytes(check.unit);
 
             const liveBytes = await this.getStorageUsageBytes(companyId);
             const totalEffectiveBytes = liveBytes + priorAndSelfReserved;
-            const limitBytes = check.limit * multiplier;
+            const limitBytes = Math.floor(check.limit * multiplier);
 
             if (totalEffectiveBytes > limitBytes) {
                 await QuotaReservation.deleteOne({ _id: reservation._id }).catch(() => {});
+                const usedBytes = liveBytes + priorAndSelfReserved - requestedAmount;
                 throw new AppError(
-                    `Your plan allows up to ${check.limit} ${check.unit} storage. Your company currently has ${Number((totalEffectiveBytes / multiplier).toFixed(2))} ${check.unit} storage.`,
+                    `Not enough storage on your plan: this file is ${formatBytes(requestedAmount)}, ` +
+                        `${formatBytes(Math.max(0, usedBytes))} of ${formatBytes(limitBytes)} is already used ` +
+                        `(${formatBytes(Math.max(0, limitBytes - usedBytes))} left).`,
                     403,
                     {
                         code: 'PLAN_LIMIT_REACHED',

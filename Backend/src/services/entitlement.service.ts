@@ -2,7 +2,7 @@ import { PlanFeature } from '../modules/super-admin/plan-features/plan-features.
 import { Feature } from '../modules/super-admin/features/features.model';
 import { Subscription } from '../modules/super-admin/subscriptions/subscription.model';
 import { SubscriptionStatus } from '../modules/super-admin/subscriptions/subscription.types';
-import { getRedisClient } from '../config/redis';
+import { getRedisClient, deleteKeysByPattern, createSubscriberConnection } from '../config/redis';
 import { FeatureAccessService } from '../modules/companyadmin/settings/feature-access.service';
 
 /**
@@ -75,7 +75,7 @@ export class EntitlementService {
         try {
             const redis = getRedisClient();
             if (!redis) return;
-            const sub = redis.duplicate();
+            const sub = createSubscriberConnection('Entitlement');
             sub.subscribe(ENTITLEMENT_INVALIDATION_REDIS_CHANNEL, (err) => {
                 if (!err) {
                     this.isSubscriberInit = true;
@@ -123,11 +123,7 @@ export class EntitlementService {
             const redis = getRedisClient();
             if (redis) {
                 if (companyId) {
-                    redis.keys(`worksphere:cache:module_access:${companyId}:*`).then((keys) => {
-                        if (keys && keys.length > 0) {
-                            redis.del(...keys).catch(() => {});
-                        }
-                    }).catch(() => {});
+                    void deleteKeysByPattern(redis, `worksphere:cache:module_access:${companyId}:*`);
                 }
                 redis.publish(
                     ENTITLEMENT_INVALIDATION_REDIS_CHANNEL,

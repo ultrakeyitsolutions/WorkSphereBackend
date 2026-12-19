@@ -30,6 +30,11 @@ import companySettingsRouter from '../src/modules/companyadmin/settings/company-
 import { authenticate } from '../src/middleware/auth.middleware';
 
 // Mock DB Models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/companyadmin/settings/company-settings.model', () => ({
     CompanySettings: {
         findOne: vi.fn(),
@@ -504,6 +509,43 @@ describe('Company Theme Customization Backend', () => {
             expect(res.status).toBe(200);
             expect(res.body.success).toBe(true);
             expect(res.body.data.light.brandPrimary).toBe('#2563EB');
+        });
+
+        it('saves brand colours as chosen — even ones that fail contrast — and never rejects them', async () => {
+            vi.mocked(CompanySettings.findOne).mockResolvedValue({
+                companyId: new Types.ObjectId(companyAId),
+                theme: DEFAULT_COMPANY_THEME,
+            } as any);
+            vi.mocked(CompanySettings.findOneAndUpdate).mockResolvedValue({ companyId: new Types.ObjectId(companyAId) } as any);
+
+            const brand = { primary: '#FFC107', secondary: '#00BCD4', text: '#FFFFFF', textSecondary: '#AAAAAA' };
+            const res = await request(app)
+                .put('/api/v1/company/settings/theme')
+                .set('Authorization', `Bearer ${companyAdminToken}`)
+                .send({ brand });
+
+            expect(res.status).toBe(200);
+            expect(res.body.data.brand).toEqual(brand);
+            const update = vi.mocked(CompanySettings.findOneAndUpdate).mock.calls[0][1] as any;
+            expect(update.$set['theme.brand']).toEqual(brand);
+        });
+
+        it('rejects a brand colour that is not a colour code (422)', async () => {
+            const res = await request(app)
+                .put('/api/v1/company/settings/theme')
+                .set('Authorization', `Bearer ${companyAdminToken}`)
+                .send({ brand: { primary: 'url(javascript:x)', secondary: '#123456' } });
+            expect(res.status).toBe(422);
+        });
+
+        it('returns the saved brand on GET', async () => {
+            vi.mocked(CompanySettings.findOne).mockResolvedValue({
+                companyId: new Types.ObjectId(companyAId),
+                theme: { ...DEFAULT_COMPANY_THEME, brand: { primary: '#6B21A8', secondary: '#0A1F44', text: null, textSecondary: null } },
+            } as any);
+            const res = await request(app).get('/api/v1/company/settings/theme').set('Authorization', `Bearer ${companyAdminToken}`);
+            expect(res.status).toBe(200);
+            expect(res.body.data.brand).toEqual({ primary: '#6B21A8', secondary: '#0A1F44', text: null, textSecondary: null });
         });
 
         it('enforces strict tenant isolation: non-Super Admin cannot target another company', async () => {

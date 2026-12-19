@@ -40,6 +40,11 @@ const {
 }));
 
 // Mock Mongoose Models
+// The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/services/super-admin-status.service', () => ({
+    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+}));
+
 vi.mock('../src/modules/payments/models/payment-attempt.model', () => ({
     PaymentAttempt: {
         create: vi.fn(),

@@ -1,7 +1,6 @@
 import { Types } from 'mongoose';
 import { EmployeeShiftAssignmentService } from '../shifts/employee-shift-assignment.service';
 import { ResolvedEmployeeShift } from '../shifts/shift.types';
-import { Holiday } from './holiday.model';
 import { LeaveRequest } from './leave.model';
 import {
     AttendanceStatus,
@@ -12,6 +11,33 @@ import {
     CheckoutStatus,
 } from './attendance.types';
 import { TimezoneUtils } from './utils/timezone.utils';
+import { HolidayResolver, AppliedHoliday } from './holiday-resolver';
+import { isScheduledWorkingDay } from '../shifts/work-schedule';
+
+/** A holiday as attendance code sees it: the stored fields plus the occurrence date. */
+export type ResolvedHoliday = IHolidayDocument & AppliedHoliday;
+
+export interface DayContext {
+    /** The day off (full or half) that applies to this person, if any. */
+    holiday: ResolvedHoliday | null;
+    /** Off by the shift's working pattern (after any WORKING_DAY override). */
+    isWeekOff: boolean;
+    /** A WORKING_DAY entry made this normally-off date a working day. */
+    isWorkingDayOverride: boolean;
+}
+
+/** How long after an overnight shift's end a punch still belongs to it (late check-outs). */
+const OVERNIGHT_TAIL_MS = 4 * 60 * 60 * 1000;
+
+const isValidTimezone = (tz?: string | null): tz is string => {
+    if (!tz || !tz.trim()) return false;
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+        return true;
+    } catch {
+        return false;
+    }
+};
 
 export interface ShiftScheduleResolution {
     shift: ResolvedEmployeeShift | null;
@@ -24,6 +50,8 @@ export interface ShiftScheduleResolution {
     scheduledWorkingMinutes: number;
     gracePeriodMinutes: number;
     earlyCheckoutGraceMinutes: number;
+    /** Minutes past the scheduled end before any overtime counts (0 = from the first minute). */
+    overtimeThresholdMinutes: number;
     isOvernight: boolean;
     isAssigned: boolean;
 }
@@ -35,7 +63,7 @@ export interface AttendanceStatusEvaluationInput {
     scheduledWorkingMinutes: number;
     halfDayThresholdMinutes: number;
     leave: ILeaveRequestDocument | null;
-    holiday: IHolidayDocument | null;
+    holiday: (IHolidayDocument & { isHalfDay?: boolean }) | null;
     isWeekOff: boolean;
     isShiftConcluded?: boolean;
     hasAssignedShift?: boolean;
@@ -49,9 +77,16 @@ export interface WorkInterval {
 
 export class AttendanceCalculationService {
     /**
-     * Resolves shift schedule & cycle date boundaries for an employee punch or calculation.
-     * Accurately supports daytime and overnight shifts (e.g. 22:00 -> 06:00).
-     * If no shift is assigned or configured, returns an explicit isAssigned: false state.
+     * The shift cycle a punch (or a moment) belongs to, with its scheduled start and end.
+     *
+     *  - Times are in the shift's own timezone (falls back to the company timezone).
+     *  - Overnight shifts: a punch belongs to YESTERDAY's overnight cycle while it is before that
+     *    cycle's end (+4h for late check-outs). When it is also near today's start, the nearer
+     *    boundary wins, so 07:00 after a 22:00-06:00 night is that night's check-out, while 08:00
+     *    before a 09:00 day shift is today's check-in.
+     *  - The shift is looked up for the cycle's own date, so a new assignment that starts
+     *    today does not swallow last night's check-out.
+     *  - scheduledWorkingMinutes excludes the shift's unpaid break.
      */
     static async resolveShiftSchedule(
         companyId: string,
@@ -59,140 +94,109 @@ export class AttendanceCalculationService {
         punchTime: Date = new Date(),
         timezone = 'Asia/Kolkata'
     ): Promise<ShiftScheduleResolution> {
-        const timeParts = TimezoneUtils.getTimeComponentsInTimezone(punchTime, timezone);
-        const resolvedShift = await EmployeeShiftAssignmentService.resolveEmployeeShift(
-            companyId,
-            employeeId,
-            punchTime
-        );
+        const companyDate = TimezoneUtils.formatDateInTimezone(punchTime, timezone);
+        let todayShift = await EmployeeShiftAssignmentService.resolveEmployeeShiftForDate(companyId, employeeId, companyDate);
 
-        if (!resolvedShift) {
+        if (!todayShift) {
             return {
                 shift: null,
                 shiftId: null,
                 shiftName: null,
                 shiftCode: null,
-                cycleDate: timeParts.dateString,
+                cycleDate: companyDate,
                 scheduledStartTime: null,
                 scheduledEndTime: null,
                 scheduledWorkingMinutes: 0,
                 gracePeriodMinutes: 0,
                 earlyCheckoutGraceMinutes: 0,
+                overtimeThresholdMinutes: 0,
                 isOvernight: false,
                 isAssigned: false,
             };
         }
 
-        const startTimeStr = resolvedShift.startTime || '09:00';
-        const endTimeStr = resolvedShift.endTime || '17:30';
-        const crossesMidnight = resolvedShift.crossesMidnight ?? false;
-        const gracePeriodMinutes = resolvedShift.gracePeriodMinutes ?? 0;
-        const earlyCheckoutGraceMinutes = resolvedShift.earlyCheckoutGracePeriodMinutes ?? 0;
-        const shiftId = resolvedShift.shiftId ? new Types.ObjectId(resolvedShift.shiftId) : null;
-        const shiftName = resolvedShift.name || null;
-        const shiftCode = resolvedShift.code || null;
-        const isAssigned = resolvedShift.isAssigned ?? true;
+        const tzOf = (sh: ResolvedEmployeeShift) => (isValidTimezone(sh.timezone) ? sh.timezone : timezone);
 
-        let cycleDate = timeParts.dateString;
-        let scheduledStartTime: Date;
-        let scheduledEndTime: Date;
-
-        if (crossesMidnight) {
-            const [sH] = startTimeStr.split(':').map(Number);
-            const currentHour = timeParts.hour;
-
-            // If current time is in the early morning part of an overnight shift (e.g., 00:00 to before start - 4h)
-            if (currentHour < sH - 4) {
-                // Belongs to yesterday's shift cycle
-                const yesterdayStr = TimezoneUtils.addDaysToDateString(timeParts.dateString, -1);
-                cycleDate = yesterdayStr;
-                scheduledStartTime = TimezoneUtils.constructDateTimeInTimezone(
-                    yesterdayStr,
-                    startTimeStr,
-                    timezone
-                );
-                scheduledEndTime = TimezoneUtils.constructDateTimeInTimezone(
-                    timeParts.dateString,
-                    endTimeStr,
-                    timezone
-                );
-            } else {
-                // Starts today and ends tomorrow morning
-                const tomorrowStr = TimezoneUtils.addDaysToDateString(timeParts.dateString, 1);
-                cycleDate = timeParts.dateString;
-                scheduledStartTime = TimezoneUtils.constructDateTimeInTimezone(
-                    timeParts.dateString,
-                    startTimeStr,
-                    timezone
-                );
-                scheduledEndTime = TimezoneUtils.constructDateTimeInTimezone(
-                    tomorrowStr,
-                    endTimeStr,
-                    timezone
-                );
-            }
-        } else {
-            // Standard daytime shift
-            cycleDate = timeParts.dateString;
-            scheduledStartTime = TimezoneUtils.constructDateTimeInTimezone(
-                timeParts.dateString,
-                startTimeStr,
-                timezone
-            );
-            scheduledEndTime = TimezoneUtils.constructDateTimeInTimezone(
-                timeParts.dateString,
-                endTimeStr,
-                timezone
-            );
+        // The calendar date in the shift's timezone may differ from the company's
+        let todayKey = TimezoneUtils.formatDateInTimezone(punchTime, tzOf(todayShift));
+        if (todayKey !== companyDate) {
+            todayShift = (await EmployeeShiftAssignmentService.resolveEmployeeShiftForDate(companyId, employeeId, todayKey)) || todayShift;
+            todayKey = TimezoneUtils.formatDateInTimezone(punchTime, tzOf(todayShift));
         }
 
-        const scheduledWorkingMinutes = Math.max(
-            0,
-            Math.round((scheduledEndTime.getTime() - scheduledStartTime.getTime()) / (60 * 1000))
-        );
+        const cycle = (sh: ResolvedEmployeeShift, dateKey: string) => {
+            const tz = tzOf(sh);
+            const start = TimezoneUtils.constructDateTimeInTimezone(dateKey, sh.startTime || '09:00', tz);
+            const endDateKey = sh.crossesMidnight ? TimezoneUtils.addDaysToDateString(dateKey, 1) : dateKey;
+            const end = TimezoneUtils.constructDateTimeInTimezone(endDateKey, sh.endTime || '17:30', tz);
+            return { shift: sh, dateKey, start, end };
+        };
+
+        let chosen = cycle(todayShift, todayKey);
+
+        const yesterdayKey = TimezoneUtils.addDaysToDateString(todayKey, -1);
+        const yesterdayShift = await EmployeeShiftAssignmentService.resolveEmployeeShiftForDate(companyId, employeeId, yesterdayKey);
+        if (yesterdayShift?.crossesMidnight) {
+            const prev = cycle(yesterdayShift, yesterdayKey);
+            const t = punchTime.getTime();
+            if (t <= prev.end.getTime() + OVERNIGHT_TAIL_MS) {
+                const sinceEnd = t - prev.end.getTime(); // negative while the night shift is still running
+                const untilStart = chosen.start.getTime() - t;
+                if (sinceEnd <= 0 || untilStart > OVERNIGHT_TAIL_MS || sinceEnd <= untilStart) chosen = prev;
+            }
+        }
+
+        const sh = chosen.shift;
+        const spanMinutes = Math.max(0, Math.round((chosen.end.getTime() - chosen.start.getTime()) / 60000));
 
         return {
-            shift: resolvedShift,
-            shiftId,
-            shiftName,
-            shiftCode,
-            cycleDate,
-            scheduledStartTime,
-            scheduledEndTime,
-            scheduledWorkingMinutes,
-            gracePeriodMinutes,
-            earlyCheckoutGraceMinutes,
-            isOvernight: crossesMidnight,
-            isAssigned,
+            shift: sh,
+            shiftId: sh.shiftId ? new Types.ObjectId(sh.shiftId) : null,
+            shiftName: sh.name || null,
+            shiftCode: sh.code || null,
+            cycleDate: chosen.dateKey,
+            scheduledStartTime: chosen.start,
+            scheduledEndTime: chosen.end,
+            scheduledWorkingMinutes: Math.max(0, spanMinutes - (sh.breakDurationMinutes || 0)),
+            gracePeriodMinutes: sh.gracePeriodMinutes ?? 0,
+            earlyCheckoutGraceMinutes: sh.earlyCheckoutGracePeriodMinutes ?? 0,
+            overtimeThresholdMinutes: Math.max(0, sh.overtimeThresholdMinutes ?? 0),
+            isOvernight: !!sh.crossesMidnight,
+            // The company default shift is a real schedule; only the "no default configured" fallback is not.
+            isAssigned: sh.source ? sh.source !== 'FALLBACK' : sh.isAssigned,
         };
     }
 
     /**
-     * Resolves whether a date is a Company Holiday.
+     * The day off that applies on dateStr. With employeeId it respects scope (shift / team / designation)
+     * and optional-holiday picks; without it only company-wide holidays count. Drafts never count.
      */
     static async resolveHoliday(
         companyId: string,
-        dateStr: string
-    ): Promise<IHolidayDocument | null> {
-        const companyObjId = new Types.ObjectId(companyId);
+        dateStr: string,
+        employeeId?: string | null,
+        shiftId?: string | null
+    ): Promise<ResolvedHoliday | null> {
+        const { holiday } = await HolidayResolver.resolveDay(companyId, employeeId || null, dateStr, shiftId);
+        return (holiday as ResolvedHoliday) || null;
+    }
 
-        // Exact date match
-        const exactHoliday = await Holiday.findOne({
-            companyId: companyObjId,
-            date: dateStr,
-        }).lean();
-
-        if (exactHoliday) return exactHoliday as IHolidayDocument;
-
-        // Recurring holiday match (same MM-DD)
-        const monthDay = dateStr.slice(5); // "MM-DD"
-        const recurringHoliday = await Holiday.findOne({
-            companyId: companyObjId,
-            isRecurring: true,
-            date: { $regex: new RegExp(`-${monthDay}$`) },
-        }).lean();
-
-        return recurringHoliday as IHolidayDocument | null;
+    /**
+     * Holiday + week-off for one person on one date, in one call. Use this everywhere a day's status is worked out.
+     */
+    static async resolveDayContext(
+        companyId: string,
+        employeeId: string | null,
+        dateStr: string,
+        shift: ResolvedEmployeeShift | null
+    ): Promise<DayContext> {
+        const day = await HolidayResolver.resolveDay(companyId, employeeId, dateStr, shift?.shiftId || null);
+        const isWorkingDayOverride = !!day.workingDay;
+        return {
+            holiday: (day.holiday as ResolvedHoliday) || null,
+            isWeekOff: isWorkingDayOverride ? false : this.resolveWeekOff(dateStr, shift),
+            isWorkingDayOverride,
+        };
     }
 
     /**
@@ -217,10 +221,12 @@ export class AttendanceCalculationService {
     /**
      * Resolves whether a given date is a Week-Off day based on shift working days.
      */
-    static resolveWeekOff(dateStr: string, shift: ResolvedEmployeeShift | null): boolean {
-        const workingDays = shift?.workingDays || [1, 2, 3, 4, 5]; // Default Mon-Fri
-        const dayOfWeek = TimezoneUtils.getDayOfWeekFromDateString(dateStr);
-        return !workingDays.includes(dayOfWeek);
+    static resolveWeekOff(
+        dateStr: string,
+        shift: Pick<ResolvedEmployeeShift, 'workingDays' | 'weekOffRules' | 'rotation'> | null
+    ): boolean {
+        // Weekdays, nth-weekday rules (2nd/4th Saturday...) and rotations: see shifts/work-schedule.ts
+        return !isScheduledWorkingDay(shift, dateStr);
     }
 
     /**
@@ -289,7 +295,8 @@ export class AttendanceCalculationService {
     static calculateEarlyLeaveAndOvertime(
         checkOutTime: Date | null,
         scheduledEndTime: Date | null,
-        earlyCheckoutGraceMinutes: number = 0
+        earlyCheckoutGraceMinutes: number = 0,
+        overtimeThresholdMinutes: number = 0
     ): {
         earlyLeaveMinutes: number;
         overtimeMinutes: number;
@@ -321,11 +328,12 @@ export class AttendanceCalculationService {
                 Math.round((endMs - checkOutMs) / (60 * 1000))
             );
         } else if (checkOutMs > endMs) {
-            checkoutStatus = 'OVERTIME';
-            overtimeMinutes = Math.max(
-                0,
-                Math.round((checkOutMs - endMs) / (60 * 1000))
-            );
+            // Staying on counts as overtime only once it passes the shift's threshold; then all of it counts.
+            const extra = Math.max(0, Math.round((checkOutMs - endMs) / (60 * 1000)));
+            if (extra > 0 && extra >= Math.max(0, overtimeThresholdMinutes || 0)) {
+                checkoutStatus = 'OVERTIME';
+                overtimeMinutes = extra;
+            }
         }
 
         return {
@@ -418,7 +426,7 @@ export class AttendanceCalculationService {
 
     /**
      * Pure calculation engine to derive the canonical AttendanceStatus based on all business criteria.
-     * Precedence: Holiday -> Approved Leave -> Week Off -> Present / Half Day -> Absent / Pending.
+     * Precedence: Holiday (worked → Present) -> Approved Leave -> Week Off -> Half-day holiday -> Present / Half Day -> Absent / Pending.
      * If employee has no assigned shift, absence is NOT assigned before confirmation.
      */
     static calculateAttendanceStatus(input: AttendanceStatusEvaluationInput): AttendanceStatus {
@@ -433,9 +441,9 @@ export class AttendanceCalculationService {
             hasAssignedShift = true,
         } = input;
 
-        // 1. Company Holiday precedence
-        if (holiday) {
-            return AttendanceStatus.HOLIDAY;
+        // 1. Full-day holiday: off, unless they worked it (then it counts as worked; comp-off may follow)
+        if (holiday && !holiday.isHalfDay) {
+            return hasCheckIn ? AttendanceStatus.PRESENT : AttendanceStatus.HOLIDAY;
         }
 
         // 2. Approved Full-day Leave precedence
@@ -451,6 +459,12 @@ export class AttendanceCalculationService {
         // 4. Week-Off precedence (if employee did not punch in)
         if (isWeekOff && !hasCheckIn) {
             return AttendanceStatus.WEEK_OFF;
+        }
+
+        // 4b. Half-day holiday: only half the shift is owed
+        if (holiday?.isHalfDay) {
+            if (hasCheckIn) return AttendanceStatus.PRESENT;
+            return isShiftConcluded ? AttendanceStatus.HALF_DAY : AttendanceStatus.HOLIDAY;
         }
 
         // 5. Check-in event exists

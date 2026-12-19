@@ -2,6 +2,8 @@ import { Meeting } from './models/meeting.model';
 import { MeetingParticipant } from './models/meeting-participant.model';
 import { MeetingStatus, ParticipantResponseStatus } from './meeting.types';
 import { MeetingNotificationService } from './meeting-notification.service';
+import { jobStartupDelayMs } from '../../utils/background';
+import { withHeartbeat } from '../../utils/heartbeat';
 
 let schedulerInterval: NodeJS.Timeout | null = null;
 
@@ -50,7 +52,14 @@ export class MeetingSchedulerJob {
                 }
 
                 if (Object.keys(updates).length > 0) {
-                    await Meeting.updateOne({ _id: meeting._id }, { $set: updates });
+                    // Atomic claim: only the process whose update flips the flag sends the
+                    // reminder, so several server instances never send it twice.
+                    const flag = send5 ? 'reminded5Min' : 'reminded15Min';
+                    const claim = await Meeting.updateOne(
+                        { _id: meeting._id, [flag]: { $ne: true } },
+                        { $set: updates }
+                    );
+                    if (claim.modifiedCount === 0) continue;
 
                     // Find active participants to notify
                     const participants = await MeetingParticipant.find({
@@ -88,14 +97,16 @@ export class MeetingSchedulerJob {
             return;
         }
 
-        // Run immediately on start
-        this.processReminders().catch((err) => {
-            console.error('[MeetingSchedulerJob] Initial reminder tick error:', err);
-        });
+        // First tick after boot settles, so it doesn't compete with the first requests
+        setTimeout(() => {
+            withHeartbeat('MEETING_REMINDERS', this.processReminders()).catch((err) => {
+                console.error('[MeetingSchedulerJob] Initial reminder tick error:', err);
+            });
+        }, jobStartupDelayMs()).unref?.();
 
         // Set recurring timer
         schedulerInterval = setInterval(() => {
-            this.processReminders().catch((err) => {
+            withHeartbeat('MEETING_REMINDERS', this.processReminders()).catch((err) => {
                 console.error('[MeetingSchedulerJob] Recurring reminder tick error:', err);
             });
         }, intervalMs);

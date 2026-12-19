@@ -32,8 +32,11 @@ export class ImpersonationService {
     static async startImpersonation(
         requester: TokenPayload,
         targetUserId: string,
-        req?: Request
+        req?: Request,
+        opts: { reason?: string; readOnly?: boolean } = {}
     ): Promise<ImpersonationStartResponse> {
+        const reason = (opts.reason || '').trim().slice(0, 500);
+        const readOnly = opts.readOnly === true;
         // ── 1. Validate Authenticated Administrator Authorization ──────────────
         const actualActorId = requester.authUserId || requester.sessionUserId || requester.userId;
 
@@ -48,6 +51,11 @@ export class ImpersonationService {
 
         if (!isSuperAdmin && !isCompanyAdmin) {
             throw new AppError('Only Super Admin can impersonate users.', 403);
+        }
+
+        // Super Admins act across tenants, so every session must say why.
+        if (isSuperAdmin && reason.length < 5) {
+            throw new AppError('Give a reason (at least 5 characters) before signing in as this user.', 400);
         }
 
         if (isCompanyAdmin) {
@@ -100,6 +108,12 @@ export class ImpersonationService {
 
         const targetRoleName = (targetUser.role as any)?.name || 'User';
         const targetCompanyId = targetUser.companyId ? String(targetUser.companyId) : null;
+
+        // Nobody — including another Super Admin — may act as a Super Admin.
+        // (Company Admins are handled below so the denied attempt is audited.)
+        if (targetRoleName === 'SUPER_ADMIN' && !isCompanyAdmin) {
+            throw new AppError('Super Admin accounts cannot be impersonated', 403);
+        }
 
         // Role-Specific Impersonation Rules & Tenant Isolation
         if (isCompanyAdmin) {
@@ -195,6 +209,8 @@ export class ImpersonationService {
             expiresAt,
             ipAddress,
             userAgent,
+            reason: reason || null,
+            readOnly,
         });
 
         await session.save();
@@ -240,9 +256,11 @@ export class ImpersonationService {
                 isImpersonating: true,
                 expiresAt,
                 targetRole: targetRoleName,
+                reason: reason || null,
+                readOnly,
             },
             success: true,
-            description: `Impersonation started by ${actualAdminUser.email} as ${targetUser.email}`,
+            description: `Impersonation${readOnly ? ' (read-only)' : ''} started by ${actualAdminUser.email} as ${targetUser.email}${reason ? `. Reason: ${reason}` : ''}`,
             req,
         });
 
@@ -260,6 +278,8 @@ export class ImpersonationService {
                 sessionId,
                 expiresAt,
                 startedAt,
+                readOnly,
+                reason: reason || null,
             },
             user: {
                 id: String(targetUser._id),
@@ -439,6 +459,41 @@ export class ImpersonationService {
             company: companyInfo,
             startedAt: session.startedAt,
             expiresAt: session.expiresAt,
+            readOnly: !!session.readOnly,
+            reason: session.reason || null,
+        };
+    }
+
+    /** Past and current impersonation sessions, newest first (Super Admin screen). */
+    static async listHistory(page = 1, limit = 20) {
+        const p = Math.max(1, page);
+        const l = Math.min(100, Math.max(1, limit));
+        const [items, total] = await Promise.all([
+            ImpersonationSession.find({})
+                .sort({ startedAt: -1 })
+                .skip((p - 1) * l)
+                .limit(l)
+                .populate('originalUserId', 'name email')
+                .populate('targetUserId', 'name email')
+                .populate('targetCompanyId', 'name')
+                .lean(),
+            ImpersonationSession.countDocuments({}),
+        ]);
+        return {
+            items: items.map((s: any) => ({
+                id: String(s._id),
+                admin: s.originalUserId ? { name: s.originalUserId.name, email: s.originalUserId.email } : null,
+                target: s.targetUserId ? { name: s.targetUserId.name, email: s.targetUserId.email } : null,
+                company: s.targetCompanyId?.name ?? null,
+                status: s.status,
+                startedAt: s.startedAt,
+                endedAt: s.endedAt ?? null,
+                expiresAt: s.expiresAt ?? null,
+                ipAddress: s.ipAddress ?? null,
+                reason: s.reason ?? null,
+                readOnly: !!s.readOnly,
+            })),
+            pagination: { page: p, limit: l, total, totalPages: Math.max(1, Math.ceil(total / l)) },
         };
     }
 }

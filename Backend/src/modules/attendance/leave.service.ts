@@ -6,7 +6,9 @@ import {
     LeaveStatus,
     AttendanceStatus,
     LeaveDurationType,
+    LeaveType,
 } from './attendance.types';
+import { CompOffService } from './comp-off.service';
 import { AppError } from '../../utils/AppError';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
@@ -17,7 +19,6 @@ import { LeaveCalculatorService } from '../companyadmin/leave/leave-calculator.s
 import { LeaveBalanceService } from '../companyadmin/leave/leave-balance.service';
 import { LopDecisionService } from '../companyadmin/leave/lop-decision.service';
 import { LeaveEmailService } from '../companyadmin/leave/leave-email.service';
-import { LopDecision } from '../companyadmin/leave/lop-decision.model';
 import {
     ApproveLeaveWithBreakdownDto,
     LeavePreviewRequestDto,
@@ -125,6 +126,11 @@ export class LeaveService {
 
         if (allocation.totalDays <= 0) {
             throw AppError.badRequest('No working days found in the selected date range under company policy.');
+        }
+
+        // Comp-off leave is paid from earned comp-off credit
+        if (dto.leaveType === LeaveType.COMPENSATORY) {
+            await CompOffService.ensureAvailable(companyId, employeeId, allocation.totalDays);
         }
 
         const leave = await LeaveRequest.create({
@@ -313,15 +319,32 @@ export class LeaveService {
             throw AppError.badRequest(`Leave request is already ${leave.status.toLowerCase()}.`);
         }
 
-        // Apply admin breakdown overrides if provided
-        if (dto?.approvedPaidDays != null) {
-            leave.paidDays = Math.max(0, dto.approvedPaidDays);
+                // What was reserved while the request was pending (released below).
+        const reservedBreakdown = ((leave.monthBreakdown as any) || []).map((m: any) => ({ ...(m.toObject?.() ?? m) }));
+
+        // The admin may change how the days are counted (paid / unpaid / loss of pay).
+        const hasOverride =
+            dto?.approvedPaidDays != null || dto?.approvedUnpaidDays != null || dto?.approvedLopDays != null;
+        if (hasOverride) {
+            const paid = Math.max(0, dto?.approvedPaidDays ?? leave.paidDays ?? 0);
+            const unpaid = Math.max(0, dto?.approvedUnpaidDays ?? leave.unpaidDays ?? 0);
+            const lop = Math.max(0, dto?.approvedLopDays ?? leave.lopDays ?? 0);
+            if (Math.abs(paid + unpaid + lop - leave.totalDays) > 0.001) {
+                throw AppError.badRequest(
+                    `Paid, unpaid and loss-of-pay days must add up to ${leave.totalDays} (they add up to ${paid + unpaid + lop}).`
+                );
+            }
+            leave.paidDays = paid;
+            leave.unpaidDays = unpaid;
+            leave.lopDays = lop;
+            leave.excessDays = unpaid + lop;
+            leave.isLopProposed = lop > 0;
+            leave.monthBreakdown = splitAcrossMonths(reservedBreakdown, paid, lop) as any;
         }
-        if (dto?.approvedUnpaidDays != null) {
-            leave.unpaidDays = Math.max(0, dto.approvedUnpaidDays);
-        }
-        if (dto?.approvedLopDays != null) {
-            leave.lopDays = Math.max(0, dto.approvedLopDays);
+
+        if (leave.leaveType === LeaveType.COMPENSATORY) {
+            // Spend the comp-off now; fails (and nothing is approved) if it was used or expired meanwhile
+            await CompOffService.consumeForLeave(companyId, leave.employeeId.toString(), leave._id.toString(), leave.totalDays);
         }
 
         leave.status = LeaveStatus.APPROVED;
@@ -342,13 +365,24 @@ export class LeaveService {
 
         await leave.save();
 
-        // Commit approved balance
+                // Commit approved balance (releasing what was reserved while pending)
         await LeaveBalanceService.commitApprovedBalance(
             companyId,
             leave.employeeId.toString(),
             leave.leaveType,
-            (leave.monthBreakdown as any) || []
+            (leave.monthBreakdown as any) || [],
+            reservedBreakdown
         );
+
+        // Months that end up with no loss of pay close their proposed deduction.
+        const noLopMonths = ((leave.monthBreakdown as any) || [])
+            .filter((m: any) => !(m.proposedLopDays > 0))
+            .map((m: any) => m.month);
+        if (noLopMonths.length) {
+            await LopDecisionService.closeForLeave(companyId, leave._id.toString(), 'REJECTED', 'No loss of pay after approval.', {
+                months: noLopMonths,
+            });
+        }
 
         // Finalize or create LOP decision if applicable
         if (leave.lopDays && leave.lopDays > 0) {
@@ -394,11 +428,15 @@ export class LeaveService {
                 new Date(`${dateStr}T12:00:00Z`),
                 timezone
             );
-            const holiday = await AttendanceCalculationService.resolveHoliday(companyId, dateStr);
-            const isWeekOff = AttendanceCalculationService.resolveWeekOff(dateStr, shiftResolution.shift);
+            const { holiday, isWeekOff } = await AttendanceCalculationService.resolveDayContext(
+                companyId,
+                leave.employeeId.toString(),
+                dateStr,
+                shiftResolution.shift
+            );
 
             let attendanceStatus: AttendanceStatus;
-            if (holiday && !policy.countHolidays) {
+            if (holiday && !holiday.isHalfDay && !policy.countHolidays) {
                 attendanceStatus = AttendanceStatus.HOLIDAY;
             } else if (isWeekOff && !policy.countWeekends) {
                 attendanceStatus = AttendanceStatus.WEEK_OFF;
@@ -536,15 +574,8 @@ export class LeaveService {
             (leave.monthBreakdown as any) || []
         );
 
-        // Reject associated proposed LOP decision if present
-        if (leave.lopDecisionId) {
-            await LopDecisionService.rejectLopDecision(
-                companyId,
-                leave.lopDecisionId.toString(),
-                approverId,
-                leave.rejectionReason
-            ).catch(() => {});
-        }
+                // Close the proposed deductions of every month of this leave
+        await LopDecisionService.closeForLeave(companyId, leave._id.toString(), 'REJECTED', leave.rejectionReason || 'Leave rejected.');
 
         // Audit Log
         AuditLogService.log({
@@ -623,6 +654,10 @@ export class LeaveService {
 
         await leave.save();
 
+        if (wasApproved && leave.leaveType === LeaveType.COMPENSATORY) {
+            await CompOffService.releaseForLeave(companyId, leave._id.toString());
+        }
+
         if (wasApproved) {
             // Release consumed approved balance
             await LeaveBalanceService.releaseApprovedBalance(
@@ -650,8 +685,12 @@ export class LeaveService {
                         new Date(`${dateStr}T12:00:00Z`),
                         timezone
                     );
-                    const holiday = await AttendanceCalculationService.resolveHoliday(companyId, dateStr);
-                    const isWeekOff = AttendanceCalculationService.resolveWeekOff(dateStr, shiftRes.shift);
+                    const { holiday, isWeekOff } = await AttendanceCalculationService.resolveDayContext(
+                        companyId,
+                        employeeId,
+                        dateStr,
+                        shiftRes.shift
+                    );
 
                     const revertedStatus = AttendanceCalculationService.calculateAttendanceStatus({
                         hasCheckIn: Boolean(existingAtt.actual?.firstCheckIn),
@@ -684,11 +723,154 @@ export class LeaveService {
             );
         }
 
-        if (leave.lopDecisionId) {
-            await LopDecision.findByIdAndUpdate(leave.lopDecisionId, {
-                $set: { status: 'CANCELLED', rejectionReason: 'Leave cancelled by employee' },
-            }).catch(() => {});
+                // Every month's deduction goes; for an approved leave that includes finalised ones.
+        await LopDecisionService.closeForLeave(companyId, leave._id.toString(), 'CANCELLED', 'Leave cancelled by employee.', {
+            includeApproved: wasApproved,
+        });
+
+        return leave;
+    }
+
+        /**
+     * Employee changes a request the admin sent back ("changes requested"), or a still-pending one,
+     * and sends it for approval again. Balances, deductions and history follow the new dates.
+     */
+    static async resubmitLeave(
+        companyId: string,
+        leaveId: string,
+        employeeId: string,
+        dto: ApplyLeaveDto
+    ) {
+        const companyObjId = new Types.ObjectId(companyId);
+        const employeeObjId = new Types.ObjectId(employeeId);
+
+        const leave = await LeaveRequest.findOne({
+            _id: new Types.ObjectId(leaveId),
+            companyId: companyObjId,
+            employeeId: employeeObjId,
+        });
+        if (!leave) throw AppError.notFound('Leave request not found.');
+        if (leave.status !== LeaveStatus.CHANGES_REQUESTED && leave.status !== LeaveStatus.PENDING) {
+            throw AppError.badRequest(`A ${leave.status.toLowerCase()} leave request can't be changed.`);
         }
+        if (dto.startDate > dto.endDate) {
+            throw AppError.badRequest('Leave startDate cannot be later than endDate.');
+        }
+
+        const overlapping = await LeaveRequest.findOne({
+            _id: { $ne: leave._id },
+            companyId: companyObjId,
+            employeeId: employeeObjId,
+            status: { $in: [LeaveStatus.PENDING, LeaveStatus.APPROVED, LeaveStatus.CHANGES_REQUESTED] },
+            startDate: { $lte: dto.endDate },
+            endDate: { $gte: dto.startDate },
+        });
+        if (overlapping) {
+            throw AppError.conflict(
+                `An existing ${overlapping.status.toLowerCase()} leave request already covers ${overlapping.startDate} to ${overlapping.endDate}.`
+            );
+        }
+
+        const durationType = dto.durationType || LeaveDurationType.FULL_DAY;
+        const allocation = await LeaveCalculatorService.allocateLeaveAcrossMonths(
+            companyId,
+            employeeId,
+            dto.startDate,
+            dto.endDate,
+            durationType,
+            dto.leaveType
+        );
+        if (allocation.totalDays <= 0) {
+            throw AppError.badRequest('No working days found in the selected date range under company policy.');
+        }
+
+        // Comp-off leave is paid from earned comp-off credit
+        if (dto.leaveType === LeaveType.COMPENSATORY) {
+            await CompOffService.ensureAvailable(companyId, employeeId, allocation.totalDays);
+        }
+
+        // Undo the old reservation and deductions, then reserve for the new dates.
+        await LeaveBalanceService.releasePendingBalance(
+            companyId,
+            employeeId,
+            leave.leaveType,
+            (leave.monthBreakdown as any) || [],
+            { countAsCancelled: false }
+        );
+        await LopDecisionService.closeForLeave(companyId, leave._id.toString(), 'CANCELLED', 'Leave request was changed.');
+
+        leave.leaveType = dto.leaveType;
+        leave.durationType = durationType;
+        leave.halfDayPeriod = (durationType === LeaveDurationType.HALF_DAY ? dto.halfDayPeriod || null : null) as any;
+        leave.startDate = dto.startDate;
+        leave.endDate = dto.endDate;
+        leave.totalDays = allocation.totalDays;
+        leave.paidDays = allocation.eligiblePaidDays;
+        leave.unpaidDays = allocation.unpaidDays;
+        leave.lopDays = allocation.proposedLopDays;
+        leave.excessDays = allocation.excessDays;
+        leave.isLopProposed = allocation.isLopApplicable;
+        leave.monthBreakdown = allocation.monthBreakdown as any;
+        leave.reason = dto.reason.trim();
+        leave.status = LeaveStatus.PENDING;
+        leave.lopDecisionId = null as any;
+        (leave.revisionRequests || []).forEach((r: any) => {
+            if (r.status === 'PENDING') r.status = 'RESOLVED';
+        });
+        if (!leave.decisionHistory) leave.decisionHistory = [];
+        leave.decisionHistory.push({
+            action: 'RESUBMITTED',
+            actorId: employeeObjId,
+            timestamp: new Date(),
+            details: `Changed and resent: ${dto.leaveType} leave, ${dto.startDate} to ${dto.endDate} (${allocation.totalDays} days)`,
+            snapshot: { allocation },
+        });
+        await leave.save();
+
+        await LeaveBalanceService.reservePendingBalance(companyId, employeeId, dto.leaveType, allocation.monthBreakdown);
+
+        for (const monthItem of allocation.monthBreakdown) {
+            if (monthItem.proposedLopDays > 0) {
+                const lopDecision = await LopDecisionService.proposeLopDecision(
+                    companyId,
+                    employeeId,
+                    leave._id.toString(),
+                    monthItem.month,
+                    monthItem.proposedLopDays,
+                    dto.startDate
+                );
+                if (lopDecision && !leave.lopDecisionId) {
+                    leave.lopDecisionId = lopDecision._id;
+                    await leave.save();
+                }
+            }
+        }
+
+        AuditLogService.log({
+            action: AuditAction.LEAVE_REQUESTED,
+            actorId: employeeId,
+            companyId,
+            metadata: { leaveId: leave._id.toString(), startDate: leave.startDate, endDate: leave.endDate, resubmitted: true },
+            description: `Changed and resent leave request for ${leave.startDate} to ${leave.endDate}`,
+        });
+
+        NotificationEventBus.getInstance().publish({
+            type: 'LEAVE_REQUESTED',
+            companyId,
+            actorId: employeeId,
+            entityId: leave._id.toString(),
+            entityType: 'LEAVE',
+            metadata: {
+                startDate: leave.startDate,
+                endDate: leave.endDate,
+                leaveType: leave.leaveType,
+                reason: leave.reason,
+                totalDays: allocation.totalDays,
+                paidDays: allocation.eligiblePaidDays,
+                lopDays: allocation.proposedLopDays,
+                resubmitted: true,
+            },
+        });
 
         return leave;
     }
@@ -768,3 +950,29 @@ export class LeaveService {
     }
 }
 export default LeaveService;
+
+/**
+ * Re-spreads an approved split over the request's months, in date order: paid days first,
+ * then loss of pay, the rest unpaid. Each month keeps its own day count and calendar days.
+ */
+export function splitAcrossMonths(months: any[], paidDays: number, lopDays: number) {
+    let paidLeft = paidDays;
+    let lopLeft = lopDays;
+    return [...months]
+        .sort((a, b) => String(a.month).localeCompare(String(b.month)))
+        .map((m) => {
+            const total = Number(m.totalDays) || 0;
+            const paid = Math.min(total, paidLeft);
+            paidLeft -= paid;
+            const lop = Math.min(total - paid, lopLeft);
+            lopLeft -= lop;
+            const unpaid = total - paid - lop;
+            return {
+                ...m,
+                eligiblePaidDays: paid,
+                proposedLopDays: lop,
+                unpaidDays: unpaid,
+                excessDays: lop + unpaid,
+            };
+        });
+}

@@ -6,18 +6,17 @@ const idSchema = z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid ID format');
 export const createModuleSchema = z.object({
     params: z.object({ projectId: idSchema }),
     body: z.object({
-        name: z.string().min(1, 'Module name is required'),
-        description: z.string().optional()
+        name: z.string().trim().min(1, 'Module name is required').max(100, 'Keep the name under 100 characters'),
+        description: z.string().trim().max(500).optional()
     })
 });
 
 export const updateModuleSchema = z.object({
     params: z.object({ projectId: idSchema, moduleId: idSchema }),
     body: z.object({
-        name: z.string().min(1).optional(),
-        description: z.string().optional(),
-        orderIndex: z.number().int().optional(),
-        isActive: z.boolean().optional()
+        name: z.string().trim().min(1, 'Module name is required').max(100, 'Keep the name under 100 characters').optional(),
+        description: z.string().trim().max(500).optional(),
+        orderIndex: z.number().int().optional()
     })
 });
 

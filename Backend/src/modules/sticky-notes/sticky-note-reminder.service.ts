@@ -3,6 +3,8 @@ import { StickyNote } from './sticky-note.model';
 import { UpcomingRemindersFilter, UpcomingTimeframe } from './sticky-note.types';
 import { NotificationService } from '../notifications/notification.service';
 import { User } from '../users/user.model';
+import { jobStartupDelayMs } from '../../utils/background';
+import { withHeartbeat } from '../../utils/heartbeat';
 
 let reminderInterval: NodeJS.Timeout | null = null;
 
@@ -199,14 +201,16 @@ export class StickyNoteReminderJob {
             return;
         }
 
-        // Run initial tick
-        StickyNoteReminderService.processDueReminders().catch((err) => {
-            console.error('[StickyNoteReminderJob] Initial reminder tick error:', err);
-        });
+        // First tick after boot settles, so it doesn't compete with the first requests
+        setTimeout(() => {
+            withHeartbeat('STICKY_NOTE_REMINDERS', StickyNoteReminderService.processDueReminders()).catch((err) => {
+                console.error('[StickyNoteReminderJob] Initial reminder tick error:', err);
+            });
+        }, jobStartupDelayMs()).unref?.();
 
         // Setup recurring interval
         reminderInterval = setInterval(() => {
-            StickyNoteReminderService.processDueReminders().catch((err) => {
+            withHeartbeat('STICKY_NOTE_REMINDERS', StickyNoteReminderService.processDueReminders()).catch((err) => {
                 console.error('[StickyNoteReminderJob] Recurring reminder tick error:', err);
             });
         }, intervalMs);

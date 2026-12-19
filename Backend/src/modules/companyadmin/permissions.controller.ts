@@ -7,6 +7,8 @@ import { Permission } from '../permissions/permission.model';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { Types } from 'mongoose';
+import { getSocketServer } from '../../sockets/socket-server';
+import { getRedisClient } from '../../config/redis';
 
 export class PermissionsController {
     static async updateBulkPermissions(req: AuthenticatedRequest, res: Response) {
@@ -34,7 +36,13 @@ export class PermissionsController {
                 return sendError(res, 'A permission cannot be both granted and revoked in the same request', 400);
             }
 
+            // Must match the permission lists in web MemberPermissionsPanel and mobile
+            // manageablePermissions.ts. Each is also checked below for scope COMPANY_MEMBER
+            // and assignableBy COMPANY_ADMIN.
             const ALLOWED_PERMISSIONS = [
+                'PROJECT_CREATE',
+                'PROJECT_UPDATE',
+                'PROJECT_DELETE',
                 'QUICK_MEETING_CREATE',
                 'LIVE_MONITORING_READ',
                 'USER_REVIEW_READ'
@@ -122,6 +130,32 @@ export class PermissionsController {
                     grantedPermissions: user.grantedPermissions,
                     revokedPermissions: user.revokedPermissions
                 });
+            }
+
+            // Grants: drop cached permissions and tell the affected users' apps to refresh
+            // (revokes are broadcast by FeatureRevocationService below).
+            if (finalGrants.length > 0) {
+                try {
+                    const redis = getRedisClient();
+                    if (redis) {
+                        await redis.del(...userIds.map((u: string) => `worksphere:cache:permissions:${u}`)).catch(() => {});
+                    }
+                } catch {}
+                try {
+                    const io = getSocketServer();
+                    if (io) {
+                        userIds.forEach((uId: string) => {
+                            io.to(`user:${uId}`).emit('user:permissions_updated', {
+                                companyId: String(requester.companyId),
+                                userId: uId,
+                                grantedPermissions: finalGrants,
+                                timestamp: Date.now(),
+                            });
+                        });
+                    }
+                } catch (emitErr: any) {
+                    console.warn('[PermissionsController] Grant broadcast error:', emitErr?.message);
+                }
             }
 
             // Log Audit

@@ -1,7 +1,11 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
 import { verifyAccessToken } from '../utils/tokens';
-import { env } from '../config/env';
+import { TokenRevocationService } from '../services/token-revocation.service';
+import { SuperAdminStatusService } from '../services/super-admin-status.service';
+import { corsOriginCallback } from '../utils/cors-origin.util';
+import { extractTenantSlugFromRequest } from '../utils/tenant-url.util';
+import { TenantResolverService } from '../services/tenant-resolver.service';
 import { User } from '../modules/users/user.model';
 import { Company } from '../modules/super-admin/companies/company.model';
 import CompanyMember from '../modules/companyadmin/invitations/company-member.model';
@@ -10,6 +14,8 @@ import { registerChatHandlers } from '../modules/chat/chat.socket';
 import { registerCallHandlers } from '../modules/calls/call.socket';
 import { registerLiveMonitoringHandlers } from '../modules/companyadmin/live-monitoring/live-monitoring.socket';
 import { RealtimeEventService } from '../modules/companyadmin/live-monitoring/services/realtime-event.service';
+import { LiveSignal } from '../modules/companyadmin/live-monitoring/services/live-signal.service';
+import { EmployeePresenceService } from '../modules/companyadmin/live-monitoring/services/employee-presence.service';
 import { MONITORING_SOCKET_EVENTS } from '../modules/companyadmin/live-monitoring/live-monitoring.types';
 import { FeatureRevocationService } from '../modules/companyadmin/settings/feature-revocation.service';
 import { CompanyThemeRealtimeService } from '../modules/companyadmin/settings/company-theme-realtime.service';
@@ -21,27 +27,65 @@ export const getSocketServer = (): Server | null => {
     return ioInstance;
 };
 
-export const initSocketServer = (httpServer: HttpServer): Server => {
-    const allowedOrigins = (env.CORS_ORIGIN || '')
-        .split(',')
-        .map((o) => o.trim())
-        .filter(Boolean);
+/**
+ * Sockets are authenticated once, at connect. Every SOCKET_RECHECK_MINUTES
+ * (default 5) all connected users are re-checked in two batched queries, and
+ * sockets of users or companies that were suspended, deactivated or deleted in
+ * the meantime are disconnected — whichever code path made the change.
+ */
+const socketRecheckMs = () => Math.max(1, Number(process.env.SOCKET_RECHECK_MINUTES) || 5) * 60_000;
 
+export async function recheckConnectedSockets(io: Server): Promise<number> {
+    const sockets = Array.from(io.of('/').sockets.values());
+    if (sockets.length === 0) return 0;
+
+    const userIds = new Set<string>();
+    const companyIds = new Set<string>();
+    for (const s of sockets) {
+        const u = s.data?.user;
+        if (u?.userId) userIds.add(String(u.userId));
+        if (u?.companyId) companyIds.add(String(u.companyId));
+    }
+
+    const [users, companies] = await Promise.all([
+        User.find({ _id: { $in: [...userIds] } }, 'isActive isDeleted status accountStatus', { lean: true }),
+        companyIds.size
+            ? Company.find({ _id: { $in: [...companyIds] } }, 'status isActive', { lean: true })
+            : Promise.resolve([] as any[]),
+    ]);
+    const userOk = new Map<string, boolean>();
+    for (const u of users as any[]) {
+        userOk.set(
+            String(u._id),
+            !!u.isActive && !u.isDeleted && !['SUSPENDED', 'DEACTIVATED', 'INACTIVE'].includes(u.status) && u.accountStatus !== 'SUSPENDED'
+        );
+    }
+    const companyOk = new Map<string, boolean>();
+    for (const c of companies as any[]) {
+        companyOk.set(String(c._id), !!c.isActive && c.status !== 'SUSPENDED' && c.status !== 'DELETED');
+    }
+
+    let dropped = 0;
+    for (const s of sockets) {
+        const u = s.data?.user;
+        if (!u?.userId) continue;
+        const allowed =
+            userOk.get(String(u.userId)) === true &&
+            (!u.companyId || u.role === 'SUPER_ADMIN' || companyOk.get(String(u.companyId)) === true);
+        if (!allowed) {
+            s.emit('session:revoked', { reason: 'ACCOUNT_INACTIVE' });
+            s.disconnect(true);
+            dropped++;
+        }
+    }
+    return dropped;
+}
+
+export const initSocketServer = (httpServer: HttpServer): Server => {
     const io = new Server(httpServer, {
         cors: {
-            origin: (origin, callback) => {
-                if (!origin) return callback(null, true);
-                if (env.NODE_ENV !== 'production') return callback(null, true);
-                if (
-                    allowedOrigins.includes(origin) ||
-                    allowedOrigins.includes('*') ||
-                    origin.endsWith('.vercel.app') ||
-                    origin.includes('localhost')
-                ) {
-                    return callback(null, true);
-                }
-                return callback(null, true);
-            },
+            // Same origin policy as the REST API (utils/cors-origin.util.ts).
+            origin: corsOriginCallback,
             credentials: true,
             methods: ['GET', 'POST'],
         },
@@ -71,6 +115,31 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
             if (!decoded || !decoded.userId) {
                 return next(new Error('Authentication error: Invalid or expired token.'));
             }
+            if (TokenRevocationService.isRevoked(decoded.userId, (decoded as any).iat)) {
+                return next(new Error('Authentication error: Session has ended.'));
+            }
+
+            // ── Tenant binding: a socket opened from {slug}.<platform> must belong to that company
+            const hostSlug = extractTenantSlugFromRequest({ headers: socket.handshake.headers });
+            if (hostSlug) {
+                const tenant = await TenantResolverService.resolveBySlug(hostSlug);
+                if (!tenant) return next(new Error('Authentication error: Unknown company workspace.'));
+                if (tenant.status !== 'ACTIVE') return next(new Error('Authentication error: Organization account is suspended.'));
+                const impersonating = !!(decoded.isImpersonating || decoded.impersonationSessionId);
+                if (decoded.role === 'SUPER_ADMIN' && !impersonating) {
+                    return next(new Error('Authentication error: Super Admin sessions are only valid on the main portal.'));
+                }
+                if (!decoded.companyId || String(decoded.companyId) !== tenant.companyId) {
+                    return next(new Error('Authentication error: Session belongs to a different organization.'));
+                }
+            }
+
+            // Super Admin: the account must still exist and be active.
+            if (decoded.role === 'SUPER_ADMIN') {
+                if (!(await SuperAdminStatusService.isActive(decoded.userId))) {
+                    return next(new Error('Authentication error: User account is suspended or inactive.'));
+                }
+            }
 
             // Verify user in database if not SUPER_ADMIN
             if (decoded.role !== 'SUPER_ADMIN') {
@@ -79,16 +148,22 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
                     return next(new Error('Authentication error: User account is suspended or inactive.'));
                 }
 
-                if (user.companyId) {
-                    const company = await Company.findById(user.companyId).lean();
+                // Check the company the TOKEN is bound to (multi-company users).
+                const tokenCompanyId = decoded.companyId || (user.companyId ? String(user.companyId) : undefined);
+                if (tokenCompanyId) {
+                    const company = await Company.findById(tokenCompanyId).lean();
                     if (!company || company.status === 'SUSPENDED' || company.status === 'DELETED' || !company.isActive) {
                         return next(new Error('Authentication error: Organization account is suspended.'));
                     }
 
                     if (decoded.role !== 'COMPANY_ADMIN' && decoded.role !== 'Admin') {
-                        const member = await CompanyMember.findOne({ userId: user._id, companyId: user.companyId }).lean();
-                        if (member && (member.status === 'SUSPENDED' || member.status === 'INACTIVE')) {
+                        const member = await CompanyMember.findOne({ userId: user._id, companyId: tokenCompanyId }).lean();
+                        if (member && member.status !== 'ACTIVE') {
                             return next(new Error('Authentication error: User account is suspended.'));
+                        }
+                        // Removed from this company (no membership row and it isn't their primary company).
+                        if (!member && String(user.companyId || '') !== String(tokenCompanyId)) {
+                            return next(new Error('Authentication error: No access to this organization.'));
                         }
                     }
                 }
@@ -101,6 +176,14 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
             return next(new Error(`Authentication error: ${err.message || 'Unauthorized'}`));
         }
     });
+
+    if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+        setInterval(() => {
+            recheckConnectedSockets(io)
+                .then((n) => n && console.log(`[Socket] Disconnected ${n} socket(s) of suspended/removed accounts.`))
+                .catch((err) => console.warn('[Socket] Periodic account re-check failed:', err?.message));
+        }, socketRecheckMs()).unref?.();
+    }
 
     // ─── Socket Connection & Lifecycle ──────────────────────────────────────────
     io.on('connection', (socket: Socket) => {
@@ -145,7 +228,9 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
 
         // Track multi-device presence
         const isFirstConnection = PresenceService.addConnection(userId, socket.id);
+        EmployeePresenceService.recordHeartbeat(userId);
         if (isFirstConnection && companyId) {
+            LiveSignal.invalidate(companyId);
             // Broadcast user online event to company colleagues
             socket.to(`company:${companyId}`).emit('user_online', { userId });
             // Broadcast real-time presence transition to live monitoring dashboards
@@ -164,7 +249,9 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
         // Disconnect handler
         socket.on('disconnect', () => {
             const { isLast } = PresenceService.removeConnection(socket.id);
+            if (isLast) EmployeePresenceService.recordDisconnect(userId);
             if (isLast && companyId) {
+                LiveSignal.invalidate(companyId);
                 // Broadcast user offline event only when last connection disconnects
                 socket.to(`company:${companyId}`).emit('user_offline', { userId });
                 // Broadcast real-time presence transition to live monitoring dashboards

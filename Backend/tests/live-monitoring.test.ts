@@ -21,8 +21,19 @@ import AttendanceEvent from '../src/modules/attendance/attendance-event.model';
 import { PresenceService } from '../src/sockets/presence.service';
 import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
 import { TimeTracking } from '../src/modules/task-tracking/time-tracking.model';
+import { TimezoneUtils } from '../src/modules/attendance/utils/timezone.utils';
+import * as DashboardMetrics from '../src/modules/dashboard/utils/dashboard-metrics';
 
 import { FeatureAccessService } from '../src/modules/companyadmin/settings/feature-access.service';
+
+/** Chainable, awaitable mongoose query mock resolving to `value`. */
+const chain = (value: unknown) => {
+    const q: any = {};
+    for (const m of ['select', 'sort', 'limit', 'skip', 'populate']) q[m] = () => q;
+    q.lean = () => Promise.resolve(value);
+    q.then = (res: any, rej: any) => Promise.resolve(value).then(res, rej);
+    return q;
+};
 
 describe('Production-Grade WorkSphere Live Monitoring Module Tests', () => {
     const companyIdA = new Types.ObjectId().toString();
@@ -123,133 +134,128 @@ describe('Production-Grade WorkSphere Live Monitoring Module Tests', () => {
             expect(presence?.lastSeenAt).toBeInstanceOf(Date);
         });
 
-        it('should separate working status into WORKING, ON_BREAK, ON_LEAVE, or OFFLINE', async () => {
-            const today = new Date();
-            vi.spyOn(LeaveRequest, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue(null),
-            } as any);
+        it('derives work status only from recorded data (timer, breaks, leave, meetings, check-in/out)', async () => {
+            const chain = (value: unknown) => {
+                const q: any = {};
+                for (const m of ['select', 'sort', 'limit', 'populate', 'lean']) q[m] = () => q;
+                q.then = (res: any, rej: any) => Promise.resolve(value).then(res, rej);
+                return q;
+            };
+            const ids = Array.from({ length: 6 }, () => new Types.ObjectId());
+            const [working, onBreak, onLeave, idle, checkedOut, notIn] = ids;
+            const now = Date.now();
+            const ago = (min: number) => new Date(now - min * 60_000);
+            const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+            const att = (emp: Types.ObjectId, inMin: number, outMin: number | null, extra: any = {}) => ({
+                _id: new Types.ObjectId(), employeeId: emp, date: today, status: 'PRESENT',
+                actual: { firstCheckIn: ago(inMin), lastCheckOut: outMin === null ? null : ago(outMin), workedMinutes: outMin === null ? 0 : 400 },
+                metrics: { lateMinutes: 0 }, ...extra,
+            });
+            const breakAtt = att(onBreak, 120, null);
+            const idleAtt = att(idle, 90, null, { metrics: { lateMinutes: 15 } });
 
-            vi.spyOn(Meeting, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue(null),
-            } as any);
+            vi.spyOn(TimezoneUtils, 'getCompanyTimezone').mockResolvedValue('Asia/Kolkata');
+            vi.spyOn(DashboardMetrics, 'buildTaskContext').mockResolvedValue({
+                companyId: new Types.ObjectId(companyIdA),
+                statuses: { completedIds: [], cancelledIds: [], closedIds: [], inProgressIds: [], reviewIds: [], blockedIds: [], nameById: new Map() },
+                projectIds: [],
+                taskBase: {},
+            });
+            vi.spyOn(EmployeePresenceService, 'isUserOnline').mockReturnValue(true);
+            vi.spyOn(CompanyMember, 'find').mockReturnValue(
+                chain(ids.map((id, i) => ({ userId: { _id: id, name: `E${i}`, email: `e${i}@x.com`, isActive: true } }))) as any
+            );
+            vi.spyOn(Attendance, 'find').mockReturnValue(
+                chain([att(working, 200, null), breakAtt, idleAtt, att(checkedOut, 600, 60)]) as any
+            );
+            vi.spyOn(LeaveRequest, 'find').mockReturnValue(chain([{ employeeId: onLeave }]) as any);
+            vi.spyOn(Meeting, 'find').mockReturnValue(chain([]) as any);
+            vi.spyOn(TimeTracking, 'find').mockReturnValue(
+                chain([{ userId: working, state: 'TRACKING', intervals: [{ type: 'WORK', startedAt: ago(30) }], taskId: null }]) as any
+            );
+            vi.spyOn(Task, 'find').mockReturnValue(chain([]) as any);
+            vi.spyOn(Task, 'aggregate').mockResolvedValue([] as any);
+            vi.spyOn(AttendanceEvent, 'find').mockReturnValue(
+                chain([{ employeeId: onBreak, attendanceId: breakAtt._id, type: 'BREAK_START', timestamp: ago(20) }]) as any
+            );
 
-            vi.spyOn(Attendance, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue({
-                    _id: new Types.ObjectId(),
-                    userId: employeeId1,
-                    status: 'PRESENT',
-                    checkInTime: new Date(today.getTime() - 2 * 3600000),
-                    checkOutTime: null,
-                }),
-            } as any);
+            EmployeePresenceService.invalidate();
+            const records = await EmployeePresenceService.resolveCompanyEmployeesPresence(companyIdA);
+            const byId = (id: Types.ObjectId) => records.find((r) => r.employeeId === id.toString())!;
 
-            vi.spyOn(AttendanceEvent, 'findOne').mockReturnValue({
-                sort: vi.fn().mockReturnValue({
-                    lean: vi.fn().mockResolvedValue(null),
-                }),
-            } as any);
-
-            const workStatus = await EmployeePresenceService.resolveWorkStatus(companyIdA, employeeId1, true);
-            expect(workStatus).toBe('WORKING');
+            expect(byId(working).workStatus).toBe('WORKING');
+            expect(byId(onBreak).workStatus).toBe('ON_BREAK');
+            expect(byId(onBreak).breakMinutesToday).toBe(20);
+            expect(byId(onBreak).workDurationMinutes).toBe(100); // 120 since check-in − 20 on break
+            expect(byId(onLeave).workStatus).toBe('ON_LEAVE');
+            // Checked in and online but no task timer: NOT assumed to be working
+            expect(byId(idle).workStatus).toBe('IDLE');
+            expect(byId(idle).isLate).toBe(true);
+            expect(byId(checkedOut).workStatus).toBe('CHECKED_OUT');
+            expect(byId(checkedOut).workDurationMinutes).toBe(400); // stored worked minutes
+            expect(byId(notIn).workStatus).toBe('OFFLINE');
+            expect(byId(notIn).attendanceStatus).toBe('NOT_CHECKED_IN');
         });
     });
 
     describe('3. Actionable Alert Generation & Deduplication', () => {
-        it('should generate alerts for overdue tasks and unassigned critical tasks', async () => {
-            const pastDate = new Date(Date.now() - 86400000);
-
-            const taskSpy = vi.spyOn(Task, 'find');
-            taskSpy.mockImplementation((filter: any) => {
-                if (filter?.deliveryDate) {
-                    return {
-                        populate: () => ({
-                            populate: () => ({
-                                limit: () => ({
-                                    lean: vi.fn().mockResolvedValue([
-                                        {
-                                            _id: new Types.ObjectId(taskId1),
-                                            title: 'Critical Database Migration',
-                                            deliveryDate: pastDate,
-                                            assignedToId: { _id: new Types.ObjectId(employeeId1), name: 'Alice' },
-                                            projectId: { _id: new Types.ObjectId(projectId1), name: 'Cloud Migration' },
-                                        },
-                                    ]),
-                                }),
-                            }),
-                        }),
-                    } as any;
-                }
-                return {
-                    limit: () => ({
-                        lean: vi.fn().mockResolvedValue([]),
-                    }),
-                } as any;
-            });
-
-            vi.spyOn(Project, 'find').mockReturnValue({
-                limit: vi.fn().mockReturnValue({
-                    lean: vi.fn().mockResolvedValue([]),
-                }),
-            } as any);
-
-            vi.spyOn(MonitoringAlertModel, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue(null),
-            } as any);
-
-            const createdAlert = {
-                _id: new Types.ObjectId(),
+        const ruleSetup = (overdueTasks: any[], openAlerts: any[]) => {
+            vi.spyOn(DashboardMetrics, 'buildTaskContext').mockResolvedValue({
                 companyId: new Types.ObjectId(companyIdA),
-                alertType: AlertType.OVERDUE_TASK,
-                severity: AlertSeverity.CRITICAL,
-                title: 'Task Overdue: Critical Database Migration',
-                status: AlertStatus.ACTIVE,
-                dedupKey: `overdue_task_${taskId1}`,
-            };
-            vi.spyOn(MonitoringAlertModel.prototype, 'save').mockResolvedValue(createdAlert as any);
-            vi.spyOn(RealtimeEventService, 'broadcastMonitoringEvent').mockReturnValue({} as any);
-
-            const alerts = await MonitoringAlertService.evaluateAndGenerateAlerts(companyIdA);
-            expect(alerts).toBeDefined();
-            expect(Array.isArray(alerts)).toBe(true);
+                statuses: { completedIds: [], cancelledIds: [], closedIds: [], inProgressIds: [], reviewIds: [], blockedIds: [], nameById: new Map() },
+                projectIds: [],
+                taskBase: {},
+            } as any);
+            let call = 0;
+            vi.spyOn(Task, 'find').mockImplementation((() => chain(call++ === 0 ? overdueTasks : [])) as any);
+            vi.spyOn(Project, 'find').mockReturnValue(chain([]) as any);
+            vi.spyOn(MonitoringAlertModel, 'find').mockReturnValue(chain(openAlerts) as any);
+            const insert = vi.spyOn(MonitoringAlertModel, 'insertMany').mockImplementation((async (docs: any[]) =>
+                docs.map((d) => ({ ...d, _id: new Types.ObjectId(), createdAt: new Date() }))) as any);
+            const update = vi.spyOn(MonitoringAlertModel, 'updateMany').mockResolvedValue({} as any);
+            const broadcast = vi.spyOn(RealtimeEventService, 'broadcastMonitoringEvent').mockResolvedValue({} as any);
+            return { insert, update, broadcast };
+        };
+        const overdueTask = () => ({
+            _id: new Types.ObjectId(taskId1),
+            title: 'Overdue Task 1',
+            taskNumber: 'T-1',
+            dueDate: new Date(Date.now() - 86400000),
+            assignedToId: { _id: new Types.ObjectId(employeeId1), name: 'Alice' },
+            projectId: { _id: new Types.ObjectId(projectId1), name: 'Project 1' },
         });
 
-        it('should deduplicate existing active alerts with the same dedupKey', async () => {
-            const pastDate = new Date(Date.now() - 86400000);
-
-            const mockTaskChain: any = {
-                populate: vi.fn().mockReturnThis(),
-                limit: vi.fn().mockReturnThis(),
-                lean: vi.fn().mockResolvedValue([
-                    {
-                        _id: new Types.ObjectId(taskId1),
-                        title: 'Overdue Task 1',
-                        deliveryDate: pastDate,
-                        assignedToId: { _id: new Types.ObjectId(employeeId1), name: 'Alice' },
-                        projectId: { _id: new Types.ObjectId(projectId1), name: 'Project 1' },
-                    },
-                ]),
-            };
-            vi.spyOn(Task, 'find').mockReturnValue(mockTaskChain);
-
-            vi.spyOn(Project, 'find').mockReturnValue({
-                limit: vi.fn().mockReturnValue({
-                    lean: vi.fn().mockResolvedValue([]),
-                }),
-            } as any);
-
-            vi.spyOn(MonitoringAlertModel, 'findOne').mockReturnValue({
-                lean: vi.fn().mockResolvedValue({
-                    _id: new Types.ObjectId(),
-                    status: AlertStatus.ACTIVE,
-                    dedupKey: `overdue_task_${taskId1}`,
-                }),
-            } as any);
-
-            const saveSpy = vi.spyOn(MonitoringAlertModel.prototype, 'save');
-
+        it('opens one alert per real problem, naming the person and the due date', async () => {
+            const { insert, broadcast } = ruleSetup([overdueTask()], []);
             const alerts = await MonitoringAlertService.evaluateAndGenerateAlerts(companyIdA);
-            expect(alerts.length).toBe(0);
-            expect(saveSpy).not.toHaveBeenCalled();
+            expect(alerts).toHaveLength(1);
+            expect(alerts[0].alertType).toBe(AlertType.OVERDUE_TASK);
+            expect(alerts[0].summary).toContain('Alice');
+            expect(alerts[0].metadata?.employeeId).toBe(employeeId1);
+            expect(insert).toHaveBeenCalledTimes(1);
+            expect(broadcast).toHaveBeenCalled();
+        });
+
+        it('does not duplicate an alert that is already open', async () => {
+            const { insert } = ruleSetup([overdueTask()], [{ _id: new Types.ObjectId(), dedupKey: `overdue_task_${taskId1}` }]);
+            const alerts = await MonitoringAlertService.evaluateAndGenerateAlerts(companyIdA);
+            expect(alerts).toHaveLength(0);
+            expect(insert).not.toHaveBeenCalled();
+        });
+
+        it('resolves alerts automatically once the problem is gone', async () => {
+            const staleId = new Types.ObjectId();
+            const { update } = ruleSetup([], [{ _id: staleId, dedupKey: `overdue_task_${new Types.ObjectId()}` }]);
+            await MonitoringAlertService.evaluateAndGenerateAlerts(companyIdA);
+            expect(update).toHaveBeenCalledTimes(1);
+            expect((update.mock.calls[0][0] as any)._id.$in).toEqual([staleId]);
+        });
+
+        it('refuses to close an alert twice', async () => {
+            vi.spyOn(MonitoringAlertModel, 'findOne').mockReturnValue(chain({ status: AlertStatus.RESOLVED }) as any);
+            await expect(
+                MonitoringAlertService.applyAction(companyIdA, new Types.ObjectId().toString(), adminUserId, 'resolve')
+            ).rejects.toMatchObject({ statusCode: 409 });
         });
 
         it('should allow acknowledging and resolving alerts with user attribution', async () => {
@@ -337,13 +343,17 @@ describe('Production-Grade WorkSphere Live Monitoring Module Tests', () => {
                 }),
             } as any);
 
-            vi.spyOn(Project, 'countDocuments').mockResolvedValue(3);
+            vi.spyOn(Project, 'find').mockReturnValue({
+                select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+            } as any);
 
             vi.spyOn(Task, 'aggregate').mockResolvedValue([
                 { total: 5, completed: 2, overdue: 1, inReview: 1 },
             ]);
 
-            vi.spyOn(MonitoringAlertModel, 'countDocuments').mockResolvedValue(1);
+            vi.spyOn(MonitoringAlertService, 'evaluateInBackground').mockImplementation(() => {});
+            vi.spyOn(MonitoringAlertModel, 'aggregate').mockResolvedValue([{ _id: { status: 'ACTIVE', severity: 'HIGH' }, n: 1 }] as any);
+            vi.spyOn(MonitoringAlertModel, 'find').mockReturnValue(chain([]) as any);
             vi.spyOn(MonitoringActivityModel, 'find').mockReturnValue({
                 sort: vi.fn().mockReturnValue({
                     limit: vi.fn().mockReturnValue({
@@ -360,6 +370,9 @@ describe('Production-Grade WorkSphere Live Monitoring Module Tests', () => {
             expect(overview.companyId).toBe(companyIdA);
             expect(overview.employees.totalActive).toBe(1);
             expect(overview.employees.online).toBe(1);
+            expect(overview.employees.working).toBe(1);
+            expect(overview.attendance.checkedIn).toBe(1);
+            expect(overview.attendance.attendanceRate).toBe(100);
             expect(overview.snapshotTimestamp).toBeDefined();
             expect(overview.alerts.activeCount).toBe(1);
         });
@@ -405,5 +418,47 @@ describe('Production-Grade WorkSphere Live Monitoring Module Tests', () => {
             expect(feed.items[0].sequence).toBe(100);
             expect(feed.hasMore).toBe(false);
         });
+    });
+});
+
+describe('People list: filters and counts that add up', () => {
+    const companyIdA = new Types.ObjectId().toString();
+    const rec = (id: string, workStatus: any, extra: any = {}) => ({
+        employeeId: id,
+        name: `Person ${id}`,
+        email: `${id}@x.test`,
+        designation: extra.designation ?? 'Engineer',
+        department: 'Tech',
+        presenceStatus: 'ONLINE',
+        workStatus,
+        lastSeenAt: null,
+        ...extra,
+    });
+
+    it('counts every status for the chips and filters "Checked out", late and long breaks', async () => {
+        const longAgo = new Date(Date.now() - 90 * 60_000).toISOString();
+        const recent = new Date(Date.now() - 10 * 60_000).toISOString();
+        vi.spyOn(EmployeePresenceService, 'resolveCompanyEmployeesPresence').mockResolvedValue([
+            rec('a', 'WORKING', { checkInTime: recent, isLate: true }),
+            rec('b', 'ON_BREAK', { checkInTime: recent, breakStartedAt: longAgo }),
+            rec('c', 'ON_BREAK', { checkInTime: recent, breakStartedAt: recent }),
+            rec('d', 'CHECKED_OUT', { checkInTime: recent }),
+            rec('e', 'NOT_RECORDED', { designation: 'Designer' }),
+        ] as any);
+
+        const all = await LiveMonitoringService.getLiveEmployees(companyIdA, {});
+        expect(all.counts.ALL).toBe(5);
+        expect(all.counts.ON_BREAK).toBe(2);
+        expect(all.counts.OFFLINE).toBe(1); // NOT_RECORDED counts as "not checked in"
+        expect(all.counts.LATE).toBe(1);
+        expect(all.counts.LONG_BREAK).toBe(1);
+        expect(all.employees[0].workStatus).toBe('WORKING'); // busiest first
+        expect(all.designations).toEqual(['Designer', 'Engineer']);
+
+        expect((await LiveMonitoringService.getLiveEmployees(companyIdA, { workStatus: 'CHECKED_OUT' })).total).toBe(1);
+        expect((await LiveMonitoringService.getLiveEmployees(companyIdA, { attention: 'LONG_BREAK' })).employees.map((e) => e.employeeId)).toEqual(['b']);
+        expect((await LiveMonitoringService.getLiveEmployees(companyIdA, { designation: 'Designer' })).total).toBe(1);
+        // Search also matches the role
+        expect((await LiveMonitoringService.getLiveEmployees(companyIdA, { search: 'design' })).total).toBe(1);
     });
 });

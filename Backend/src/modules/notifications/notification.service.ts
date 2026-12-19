@@ -168,6 +168,8 @@ export class NotificationService {
                 actionUrl: effectiveActionUrl,
                 metadata: mergedContext,
                 isRead: false,
+                // In-app off: still recorded (so retries stay de-duplicated) but kept out of the bell and inbox
+                inInbox: pref.channels.inApp,
                 eventId,
                 expiresAt,
             }));
@@ -188,8 +190,8 @@ export class NotificationService {
                         pref.channels
                     );
 
-                    // Also push updated unread count
-                    NotificationRepository.countUnread(recipientIdStr, companyId || '').then((unreadCount: number) => {
+                    // Also push updated unread count (only changes when it went to the inbox)
+                    if (pref.channels.inApp) NotificationRepository.countUnread(recipientIdStr, companyId || '').then((unreadCount: number) => {
                         SocketNotificationChannel.deliverUnreadCount(recipientIdStr, unreadCount);
                     }).catch(() => { });
                 }
@@ -218,8 +220,8 @@ export class NotificationService {
 
     // ─── Query Delegates for API Controllers ───────────────────────────────
 
-    public async getUserNotifications(recipientId: string, companyId: string, page: number, limit: number) {
-        return NotificationRepository.findByRecipient(recipientId, companyId, page, limit);
+    public async getUserNotifications(recipientId: string, companyId: string, page: number, limit: number, isRead?: boolean) {
+        return NotificationRepository.findByRecipient(recipientId, companyId, page, limit, isRead);
     }
 
     public async getUnreadCount(recipientId: string, companyId: string): Promise<number> {

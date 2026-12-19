@@ -8,6 +8,7 @@ export type EmployeeWorkStatus =
     | 'ON_LEAVE'
     | 'IDLE'
     | 'OFFLINE'
+    | 'CHECKED_OUT'
     | 'NOT_RECORDED';
 
 // ─── Monitoring Event Types ──────────────────────────────────────────────────
@@ -127,6 +128,17 @@ export interface IEmployeePresenceRecord {
     checkInTime?: Date | string | null;
     checkOutTime?: Date | string | null;
     workDurationMinutes?: number;
+    /** True while the employee is checked in right now (latest punch is a check-in) */
+    isCheckedIn?: boolean;
+    breakMinutesToday?: number;
+    lateMinutes?: number;
+    isLate?: boolean;
+    /** When the running task timer (if any) started its current work interval */
+    timerStartedAt?: string | null;
+    /** When the current break started (only while on a break). */
+    breakStartedAt?: string | null;
+    /** Title of the meeting they are in (only while IN_MEETING). */
+    meetingTitle?: string | null;
     lastSeenAt: Date | string | null;
     lastHeartbeatAt?: Date | string | null;
     connectionCount?: number;
@@ -188,6 +200,10 @@ export interface ILiveOverviewSummary {
         halfDay: number;
         currentlyOnBreak: number;
         onApprovedLeave: number;
+        /** checkedIn / (totalActive − onApprovedLeave) × 100 */
+        attendanceRate?: number;
+        currentlyCheckedIn?: number;
+        checkedOut?: number;
     };
     projects: {
         activeProjects: number;
@@ -199,10 +215,22 @@ export interface ILiveOverviewSummary {
     };
     alerts: {
         activeCount: number;
+        acknowledgedCount?: number;
         recent?: any[];
         criticalCount?: number;
         warningCount?: number;
         infoCount?: number;
+    };
+    attention?: {
+        notCheckedIn: number;
+        late: number;
+        longBreaks: number;
+        longBreakMinutes: number;
+        idle: number;
+        checkedOut: number;
+        openAlerts: number;
+        overdueTasks: number;
+        atRiskProjects: number;
     };
     recentActivity: Array<{
         id: string;
