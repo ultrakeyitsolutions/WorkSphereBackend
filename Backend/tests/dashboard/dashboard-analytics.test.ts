@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { DashboardDateRangeService } from '../../src/modules/dashboard/services/dashboard-date-range.service';
 import { ProjectHealthService } from '../../src/modules/dashboard/services/project-health.service';
 import {
@@ -11,6 +11,10 @@ import {
 
 describe('WorkSphere Production-Grade Dashboard Analytics Suite', () => {
     describe('1. Date Filtering, Timezone & Previous-Period Calculations', () => {
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
         it('resolves last_7_days with exactly 7 full days and matching previous period', () => {
             const range = DashboardDateRangeService.resolve({ period: 'last_7_days' });
             expect(range.days).toHaveLength(7);
@@ -33,12 +37,15 @@ describe('WorkSphere Production-Grade Dashboard Analytics Suite', () => {
         });
 
         it('resolves month and last_month boundaries correctly', () => {
+            // 16 Sep 2026 01:30 in Asia/Kolkata (still 15 Sep in UTC); asserted in UTC so the machine's timezone doesn't matter
+            vi.useFakeTimers({ now: new Date('2026-09-15T20:00:00.000Z'), toFake: ['Date'] });
             const monthRange = DashboardDateRangeService.resolve({ period: 'month' });
-            expect(monthRange.startDate.getDate()).toBe(1);
+            expect(monthRange.startDate.toISOString()).toBe('2026-08-31T18:30:00.000Z');
+            expect(monthRange.startDateStr).toBe('2026-09-01');
 
             const lastMonthRange = DashboardDateRangeService.resolve({ period: 'last_month' });
-            expect(lastMonthRange.startDate.getDate()).toBe(1);
-            expect(lastMonthRange.startDate.getTime()).toBeLessThan(lastMonthRange.endDate.getTime());
+            expect(lastMonthRange.startDate.toISOString()).toBe('2026-07-31T18:30:00.000Z');
+            expect(lastMonthRange.endDate.toISOString()).toBe('2026-08-31T18:29:59.999Z');
         });
 
         it('calculates percentage changes and handles zero denominators safely', () => {

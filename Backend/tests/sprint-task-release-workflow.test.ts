@@ -26,6 +26,11 @@ const mocks = vi.hoisted(() => ({
     projectFindOne: vi.fn(),
     projectFindById: vi.fn(),
     projectCanAccess: vi.fn(),
+    stageExists: vi.fn(),
+    stageFind: vi.fn(),
+    stageFindOne: vi.fn(),
+    statusExists: vi.fn(),
+    statusFindOne: vi.fn(),
 }));
 
 vi.mock('../src/modules/sprints/sprint.model', () => ({
@@ -62,6 +67,14 @@ vi.mock('../src/modules/tasks/task.model', () => ({
     },
 }));
 
+vi.mock('../src/modules/tasks/stage.model', () => ({
+    Stage: { exists: mocks.stageExists, find: mocks.stageFind, findOne: mocks.stageFindOne },
+}));
+
+vi.mock('../src/modules/tasks/status.model', () => ({
+    Status: { exists: mocks.statusExists, findOne: mocks.statusFindOne },
+}));
+
 vi.mock('../src/modules/companyadmin/projects/project.model', () => ({
     Project: {
         findOne: mocks.projectFindOne,
@@ -93,10 +106,31 @@ const SPRINT_ID_2 = '507f1f77bcf86cd799439021';
 const RELEASE_ID = '507f1f77bcf86cd799439030';
 const TASK_ID = '507f1f77bcf86cd799439040';
 
+const STAGES = [
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439050'), name: 'New' },
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439051'), name: 'In Progress' },
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439052'), name: 'Hold' },
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439053'), name: 'Completed' },
+];
+const STATUSES = [
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439060'), name: 'New' },
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439061'), name: 'In Progress' },
+    { _id: new Types.ObjectId('507f1f77bcf86cd799439062'), name: 'Completed' },
+];
+const idOf = (rows: typeof STAGES, name: string) => String(rows.find((r) => r.name === name)?._id);
+// Applies the service's `name: { $in: [regex] }` filter to the rows above.
+const byName = (rows: typeof STAGES, filter: any) => rows.filter((r) => filter.name.$in.some((re: RegExp) => re.test(r.name)));
+const selectLean = (value: unknown) => ({ select: () => ({ lean: async () => value }) });
+
 describe('Sprint Task Workflow & Release Integration (20 E2E Verification Points)', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.projectCanAccess.mockResolvedValue(true);
+        mocks.stageExists.mockResolvedValue({ _id: STAGES[0]._id });
+        mocks.stageFind.mockImplementation((filter: any) => selectLean(byName(STAGES, filter)));
+        mocks.stageFindOne.mockImplementation((filter: any) => selectLean(byName(STAGES, filter)[0] ?? null));
+        mocks.statusExists.mockResolvedValue({ _id: STATUSES[0]._id });
+        mocks.statusFindOne.mockImplementation((filter: any) => selectLean(byName(STATUSES, filter)[0] ?? null));
         mocks.projectFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: PROJECT_ID, name: 'WorkSphere Suite' }) });
         mocks.projectFindById.mockReturnValue({
             select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: PROJECT_ID, name: 'WorkSphere Suite' }) }),
@@ -200,7 +234,11 @@ describe('Sprint Task Workflow & Release Integration (20 E2E Verification Points
 
         const res = await request(app).get(`/api/projects/${PROJECT_ID}/sprints/${SPRINT_ID_1}/tasks?status=DONE`);
         expect(res.status).toBe(200);
-        expect(mocks.taskFind).toHaveBeenCalledWith(expect.objectContaining({ progress: 100 }));
+        // Done = 100% progress, or sitting in the "Completed" stage
+        expect(mocks.taskFind).toHaveBeenCalledTimes(1);
+        const filter = mocks.taskFind.mock.calls[0][0];
+        expect(filter.$or[0]).toEqual({ progress: 100 });
+        expect(filter.$or[1].stageId.$in.map(String)).toEqual([idOf(STAGES, 'Completed')]);
     });
 
     // 4. Drag TODO -> IN_PROGRESS
@@ -239,6 +277,8 @@ describe('Sprint Task Workflow & Release Integration (20 E2E Verification Points
         expect(res.status).toBe(200);
         expect(res.body.success).toBe(true);
         expect(mockTaskDoc.progress).toBe(50);
+        expect(String(mockTaskDoc.stageId)).toBe(idOf(STAGES, 'In Progress'));
+        expect(String(mockTaskDoc.statusId)).toBe(idOf(STATUSES, 'In Progress'));
         expect(mockTaskDoc.save).toHaveBeenCalled();
     });
 
@@ -277,6 +317,9 @@ describe('Sprint Task Workflow & Release Integration (20 E2E Verification Points
 
         expect(res.status).toBe(200);
         expect(res.body.success).toBe(true);
+        expect(String(mockTaskDoc.stageId)).toBe(idOf(STAGES, 'Hold'));
+        // No "Hold" status exists by default, so it falls back to "In Progress"
+        expect(String(mockTaskDoc.statusId)).toBe(idOf(STATUSES, 'In Progress'));
     });
 
     // 6. ON_HOLD -> IN_PROGRESS
@@ -352,6 +395,8 @@ describe('Sprint Task Workflow & Release Integration (20 E2E Verification Points
         expect(res.status).toBe(200);
         expect(mockTaskDoc.progress).toBe(100);
         expect(mockTaskDoc.completedDate).toBeDefined();
+        expect(String(mockTaskDoc.stageId)).toBe(idOf(STAGES, 'Completed'));
+        expect(String(mockTaskDoc.statusId)).toBe(idOf(STATUSES, 'Completed'));
     });
 
     // 8. Invalid task status

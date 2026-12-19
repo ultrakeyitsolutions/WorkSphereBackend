@@ -10,6 +10,7 @@ const s = vi.hoisted(() => ({
     perms: [] as string[],
     direct: { inCharge: false, member: false, client: false },
     confidential: false,
+    visibleToAll: false,
     teamLinked: false,
 }));
 
@@ -20,7 +21,7 @@ vi.mock('../src/modules/companyadmin/projects/project.model', () => ({
     ProjectInCharge: { exists: vi.fn(async () => s.direct.inCharge) },
     ProjectTeamMember: { exists: vi.fn(async () => s.direct.member) },
     ProjectClient: { exists: vi.fn(async () => s.direct.client) },
-    ProjectSettings: { exists: vi.fn(async () => s.confidential) },
+    ProjectSettings: { findOne: vi.fn(() => q({ isConfidential: s.confidential, isVisibleToAll: s.visibleToAll })) },
 }));
 vi.mock('../src/modules/teams/team.model', () => ({ Team: { exists: vi.fn(async () => s.teamLinked) } }));
 vi.mock('../src/modules/teams/team.model.js', () => ({ Team: { exists: vi.fn(async () => s.teamLinked) } }));
@@ -39,6 +40,7 @@ describe('ProjectService.canAccessProject — confidential projects', () => {
         s.perms = [];
         s.direct = { inCharge: false, member: false, client: false };
         s.confidential = false;
+        s.visibleToAll = false;
         s.teamLinked = false;
     });
 
@@ -71,6 +73,13 @@ describe('ProjectService.canAccessProject — confidential projects', () => {
 
     it('a linked team no longer opens a confidential project', async () => {
         s.teamLinked = true;
+        expect(await ProjectService.canAccessProject(COMPANY, USER, PROJECT)).toBe(true);
+        s.confidential = true;
+        expect(await ProjectService.canAccessProject(COMPANY, USER, PROJECT)).toBe(false);
+    });
+
+    it('"visible to all" opens a project to everyone, unless it is confidential', async () => {
+        s.visibleToAll = true;
         expect(await ProjectService.canAccessProject(COMPANY, USER, PROJECT)).toBe(true);
         s.confidential = true;
         expect(await ProjectService.canAccessProject(COMPANY, USER, PROJECT)).toBe(false);

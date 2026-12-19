@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Types } from 'mongoose';
 import { DashboardDateRangeService } from '../../src/modules/dashboard/services/dashboard-date-range.service';
 import { ProjectHealthService } from '../../src/modules/dashboard/services/project-health.service';
@@ -9,6 +9,10 @@ import { DashboardScopeContext } from '../../src/modules/dashboard/dashboard.typ
 
 describe('WorkSphere Centralized Role-Aware & Scope-Aware Dashboard Tests', () => {
     describe('1. DashboardDateRangeService - Timezone Resolution & Date Boundaries', () => {
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
         it('should fallback from query -> company -> user -> Asia/Kolkata', () => {
             expect(DashboardDateRangeService.resolveTimezone('America/Chicago', 'America/New_York', 'Europe/London')).toBe('America/Chicago');
             expect(DashboardDateRangeService.resolveTimezone(undefined, 'America/New_York', 'Europe/London')).toBe('America/New_York');
@@ -17,13 +21,13 @@ describe('WorkSphere Centralized Role-Aware & Scope-Aware Dashboard Tests', () =
         });
 
         it('should calculate exact day boundaries for today', () => {
+            // 16 Sep 2026 01:30 in Asia/Kolkata (still 15 Sep in UTC); asserted in UTC so the machine's timezone doesn't matter
+            vi.useFakeTimers({ now: new Date('2026-09-15T20:00:00.000Z'), toFake: ['Date'] });
             const today = DashboardDateRangeService.resolve({ period: 'today' });
             expect(today.period).toBe('today');
-            expect(today.startDate.getHours()).toBe(0);
-            expect(today.startDate.getMinutes()).toBe(0);
-            expect(today.endDate.getHours()).toBe(23);
-            expect(today.endDate.getMinutes()).toBe(59);
-            expect(today.days).toHaveLength(1);
+            expect(today.startDate.toISOString()).toBe('2026-09-15T18:30:00.000Z');
+            expect(today.endDate.toISOString()).toBe('2026-09-16T18:29:59.999Z');
+            expect(today.days).toEqual(['2026-09-16']);
         });
 
         it('should calculate exact day array for custom range', () => {

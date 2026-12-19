@@ -16,7 +16,9 @@ const mocks = vi.hoisted(() => ({
     taskFindById: vi.fn(),
     entitlementHasFeature: vi.fn(),
     stageFindOne: vi.fn(),
+    stageExists: vi.fn(),
     statusFindOne: vi.fn(),
+    statusExists: vi.fn(),
     userFindById: vi.fn(),
     assignmentCreate: vi.fn(),
     userHasPermission: vi.fn(),
@@ -30,8 +32,8 @@ vi.mock('../src/modules/tasks/task.model', () => ({
     }
 }));
 
-vi.mock('../src/modules/tasks/stage.model', () => ({ Stage: { findOne: mocks.stageFindOne } }));
-vi.mock('../src/modules/tasks/status.model', () => ({ Status: { findOne: mocks.statusFindOne } }));
+vi.mock('../src/modules/tasks/stage.model', () => ({ Stage: { findOne: mocks.stageFindOne, exists: mocks.stageExists } }));
+vi.mock('../src/modules/tasks/status.model', () => ({ Status: { findOne: mocks.statusFindOne, exists: mocks.statusExists } }));
 vi.mock('../src/modules/users/user.model', () => ({ User: { findById: mocks.userFindById } }));
 vi.mock('../src/modules/tasks/task-assignment.model', () => ({ TaskAssignment: { create: mocks.assignmentCreate } }));
 
@@ -139,6 +141,9 @@ describe('Tasks API', () => {
     beforeEach(() => {
         vi.clearAllMocks();
 
+        // Project/company already have their default stages and statuses, so nothing is seeded
+        mocks.stageExists.mockResolvedValue({ _id: 'stage1' });
+        mocks.statusExists.mockResolvedValue({ _id: 'status1' });
         mocks.stageFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: 'stage1', name: 'New' }) });
         mocks.statusFindOne.mockReturnValue({ lean: vi.fn().mockResolvedValue({ _id: 'status1', name: 'New' }) });
         const userPopulateMock = {
