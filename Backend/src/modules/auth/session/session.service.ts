@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { Request } from 'express';
 import { AuthSession, IAuthSessionDocument } from './auth-session.model';
+import { UserMfa } from '../mfa/mfa-record.model';
 import mongoose, { Types, ClientSession } from 'mongoose';
 import { TokenRevocationService } from '../../../services/token-revocation.service';
 
@@ -46,7 +47,8 @@ export class SessionService {
                 userId,
                 deviceId,
                 refreshTokenHash,
-                mfaVerifiedAt: params.mfaVerifiedAt || new Date(),
+                // Only when a code was really checked: signing in with a password alone is not a verification.
+                mfaVerifiedAt: params.mfaVerifiedAt ?? null,
                 ipAddress,
                 userAgent,
                 lastUsedAt: new Date(),
@@ -190,6 +192,19 @@ export class SessionService {
         }
     }
 
+    /** Since when each of these people has two-factor on; people without it are missing. */
+    static async mfaEnabledSince(userIds: unknown[]): Promise<Map<string, Date>> {
+        const ids = [...new Set(userIds.map(String))].filter((id) => Types.ObjectId.isValid(id));
+        if (ids.length === 0 || mongoose.connection.readyState !== 1) return new Map();
+        const records = await UserMfa.find({ userId: { $in: ids }, enabledAt: { $ne: null } }).select('userId enabledAt').lean();
+        return new Map(records.map((r) => [String(r.userId), r.enabledAt as Date]));
+    }
+
+    /** Sessions used to be marked as verified at every sign-in: a mark from before two-factor was on means nothing. */
+    static realMfaVerifiedAt(verifiedAt: Date | null | undefined, enabledSince: Date | undefined): Date | null {
+        return verifiedAt && enabledSince && verifiedAt >= enabledSince ? verifiedAt : null;
+    }
+
     /**
      * Get active sessions for a user (for Settings -> Security Sessions UI)
      */
@@ -206,12 +221,13 @@ export class SessionService {
                 .sort({ lastUsedAt: -1 })
                 .lean();
 
+            const enabledAt = await this.mfaEnabledSince([userId]);
             return sessions.map((s) => ({
                 id: s._id,
                 deviceId: s.deviceId,
                 ipAddress: s.ipAddress,
                 userAgent: s.userAgent,
-                mfaVerifiedAt: s.mfaVerifiedAt,
+                mfaVerifiedAt: this.realMfaVerifiedAt(s.mfaVerifiedAt, enabledAt.get(String(s.userId))),
                 lastUsedAt: s.lastUsedAt,
                 createdAt: s.createdAt,
                 expiresAt: s.expiresAt,

@@ -25,7 +25,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('settings, reports and connections', () => {
     let f: AccessFixture;
-    let env: any, m: any = {};
+    let env: any;
+    const m: any = {};
     let companyA: string, admin: string;
     const staff = {} as Record<Staff, { id: string; token: string; email: string }>;
     const sent: any[] = [];

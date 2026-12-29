@@ -1,8 +1,5 @@
-import { defineConfig } from 'vitest/config';
+import isolated from './vitest.isolated.config.mts';
 
-export default defineConfig({
-    test: {
-        testTimeout: 15000,
-        hookTimeout: 15000,
-    },
-});
+// `npm test` (also on GitHub) runs isolated too: .env, which names the live services, is never
+// read and outside connections are refused. See tests/setup/isolation.setup.ts.
+export default isolated;

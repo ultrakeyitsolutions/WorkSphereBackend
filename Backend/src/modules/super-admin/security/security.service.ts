@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { SessionService } from '../../auth/session/session.service';
 import { AuthSession } from '../../auth/session/auth-session.model';
 import { AuditLog } from '../../audit-logs/audit-log.model';
 import { AuditAction } from '../../audit-logs/audit-log.types';
@@ -129,6 +130,7 @@ export class SuperAdminSecurityService {
             AuthSession.countDocuments(query),
         ]);
 
+        const mfaSince = await SessionService.mfaEnabledSince(sessions.map((s: any) => s.userId?._id).filter(Boolean));
         const items = sessions.map((s: any) => ({
             id: s._id,
             user: s.userId
@@ -144,7 +146,7 @@ export class SuperAdminSecurityService {
             userAgent: s.userAgent,
             lastUsedAt: s.lastUsedAt,
             expiresAt: s.expiresAt,
-            mfaVerifiedAt: s.mfaVerifiedAt,
+            mfaVerifiedAt: SessionService.realMfaVerifiedAt(s.mfaVerifiedAt, mfaSince.get(String(s.userId?._id))),
             isRevoked: !!s.revokedAt,
             revokedAt: s.revokedAt,
             createdAt: s.createdAt,

@@ -12,7 +12,6 @@ import { ChatService } from '../chat/chat.service';
 import { ProjectService } from '../companyadmin/projects/project.service';
 import { SubscriptionQuotaService } from '../../services/subscription-quota.service';
 import { Task } from '../tasks/task.model';
-import { TaskAccessService } from '../access-control/task-access.service';
 
 export interface UploadOptions {
     file: Express.Multer.File;
@@ -242,22 +241,15 @@ export class FileService {
     }
 
     /**
-     * A file of a task (its contextId is the TASK's id) opens for whoever may open that task's
-     * documents and comments: the same check as listing them.
+     * A file of a task (its contextId is the TASK's id) opens for whoever can open that task's project.
+     * Always, also while the task-write rule is off and lists tasks more openly.
      */
     private static async canOpenTaskFile(taskId: string, user: { userId: string; companyId: string }): Promise<boolean> {
         const task: any = Types.ObjectId.isValid(taskId)
-            ? await Task.findOne({ _id: taskId, companyId: user.companyId }).select('projectId companyId createdBy assignedToId').lean()
+            ? await Task.findOne({ _id: taskId, companyId: user.companyId }).select('projectId').lean()
             : null;
         // Some older uploads carry the project's id here.
-        if (!task) return ProjectService.canAccessProject(user.companyId, user.userId, taskId);
-        try {
-            await TaskAccessService.check(user, TaskAccessService.forTask(task), 'VIEW', true, 'FORBIDDEN_TASK');
-            return true;
-        } catch (error: any) {
-            if (error?.statusCode === 403) return false;
-            throw error;
-        }
+        return ProjectService.canAccessProject(user.companyId, user.userId, task?.projectId ? String(task.projectId) : taskId);
     }
 
     /**
