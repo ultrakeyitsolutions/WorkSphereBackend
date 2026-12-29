@@ -34,6 +34,23 @@ interface CacheEntry {
 
 const settingsCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 15 * 1000;
+/** Settings reads still running, shared by callers that ask for the same company at the same time. */
+const settingsInFlight = new Map<string, Promise<any>>();
+/** Incremented on every eviction. */
+let evictions = 0;
+
+/** Forgets a running read, unless a newer one has already taken its place. */
+function forgetRead(key: string, read: Promise<any>): void {
+    if (settingsInFlight.get(key) === read) settingsInFlight.delete(key);
+}
+
+function sharedSettingsRead(key: string, companyId: string): Promise<any> {
+    const running = settingsInFlight.get(key);
+    if (running) return running;
+    const read: Promise<any> = (async () => CompanySettings.findOne({ companyId }).lean())();
+    settingsInFlight.set(key, read);
+    return read;
+}
 
 export class FeatureAccessService {
     /**
@@ -41,7 +58,9 @@ export class FeatureAccessService {
      */
     static invalidateCache(companyId: string): void {
         bumpPolicyRevision();
+        evictions++;
         settingsCache.delete(String(companyId));
+        settingsInFlight.delete(String(companyId));
     }
 
     /**
@@ -49,7 +68,9 @@ export class FeatureAccessService {
      */
     static clearAllCache(): void {
         bumpPolicyRevision();
+        evictions++;
         settingsCache.clear();
+        settingsInFlight.clear();
     }
 
     /**
@@ -89,9 +110,11 @@ export class FeatureAccessService {
         let failure: 'TIMEOUT' | 'ERROR' | null = null;
         let settings: any = null;
         let timer: NodeJS.Timeout | undefined;
+        const read = sharedSettingsRead(key, companyId);
+        const startedAt = evictions;
         try {
             const result: any = await Promise.race([
-                CompanySettings.findOne({ companyId }).lean(),
+                read,
                 new Promise((resolve) => { timer = setTimeout(() => resolve(TIMEOUT), 1500); }),
             ]);
             if (result === TIMEOUT) failure = 'TIMEOUT';
@@ -100,6 +123,8 @@ export class FeatureAccessService {
             failure = 'ERROR';
         } finally {
             if (timer) clearTimeout(timer);
+            // Also after a timeout, so that the next request reads again instead of joining a stuck read.
+            forgetRead(key, read);
         }
 
         if (!failure) {
@@ -107,7 +132,8 @@ export class FeatureAccessService {
                 ...DEFAULT_FEATURE_FLAGS,
                 ...(settings?.features || {}),
             };
-            settingsCache.set(key, { features, cachedAt: now });
+            // An answer read before an eviction is returned to its callers but not stored.
+            if (startedAt === evictions) settingsCache.set(key, { features, cachedAt: now });
             return { features, unavailable: false };
         }
 
