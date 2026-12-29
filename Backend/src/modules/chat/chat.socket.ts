@@ -1,79 +1,55 @@
 import { Server, Socket } from 'socket.io';
 import { Types } from 'mongoose';
-import { Conversation } from './conversation.model';
-import { ConversationParticipant } from './participant.model';
 import { Message } from './message.model';
-import { FileModel } from '../files/file.model';
-import { ProjectService } from '../companyadmin/projects/project.service';
-import { PresenceService } from '../../sockets/presence.service';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
-import { StorageConfigurationService } from '../super-admin/storage/storage-config.service';
-import { FeatureAccessService } from '../companyadmin/settings/feature-access.service';
-import { ChatService } from './chat.service';
+import { ChatService, markConversationRead } from './chat.service';
+import { ConversationAccessService, socketMessage } from './conversation-access';
+import { chatRoom, deliverMessage, emitToConversation, emitToPeople, isOrganizationChat, mayUseChat } from './chat-delivery';
 
 export const registerChatHandlers = (io: Server, socket: Socket): void => {
     const user = socket.data.user;
     if (!user) return;
 
+    const actor = { userId: String(user.userId), companyId: String(user.companyId ?? '') };
+    // `user.role` is read again each time: the periodic re-check may change it.
+    const access = () => mayUseChat({ ...actor, role: user.role });
+
+    /** The conversation, when this user may use chat and open it now; the same checks as the REST API. */
+    const openConversation = async (conversationId: unknown) => {
+        if (typeof conversationId !== 'string' || !(await access()).allowed) return null;
+        return ConversationAccessService.open(conversationId, actor).catch(() => null);
+    };
+
+    /** Organization chats (direct, groups, departments, teams, projects) arrive in the user's own room. */
+    socket.on('chat_subscribe', async (callback?: (response: any) => void) => {
+        const reply = typeof callback === 'function' ? callback : () => {};
+        try {
+            const chat = await access();
+            if (chat.allowed) await socket.join(chatRoom(actor.companyId, actor.userId));
+            reply({ success: chat.allowed, message: chat.message });
+        } catch {
+            reply({ success: false, message: 'Chat is not available right now' });
+        }
+    });
+
     /**
      * Join conversation room after strictly verifying company, project, and participant access.
      */
-    /** Participant of a conversation that belongs to this user's company? */
-    const canUseConversation = async (conversationId: string): Promise<boolean> => {
-        const [conversation, participant] = await Promise.all([
-            Conversation.exists({ _id: conversationId, companyId: user.companyId }),
-            ConversationParticipant.exists({ conversationId, userId: user.userId }),
-        ]);
-        return !!conversation && !!participant;
-    };
-
     socket.on('join_conversation', async (data: { conversationId: string }, callback?: (response: any) => void) => {
+        const reply = typeof callback === 'function' ? callback : () => {};
         try {
-            const chatAccess = await FeatureAccessService.checkAccess(user.companyId, 'enableChat');
-            if (!chatAccess.allowed) {
-                if (callback) callback({ success: false, message: chatAccess.message || 'Chat is disabled for your organization' });
-                return;
-            }
-
-            const { conversationId } = data;
-            if (!conversationId || !Types.ObjectId.isValid(conversationId)) {
-                if (callback) callback({ success: false, message: 'Invalid conversationId' });
-                return;
-            }
-
-            const conversation = await Conversation.findOne({
-                _id: conversationId,
-                companyId: user.companyId,
-            });
-            if (!conversation) {
-                if (callback) callback({ success: false, message: 'Conversation not found' });
-                return;
-            }
-
-            const isParticipant = await ConversationParticipant.exists({
-                conversationId,
-                userId: user.userId,
-            });
-            if (!isParticipant) {
-                if (callback) callback({ success: false, message: 'Not a participant in this conversation' });
-                return;
-            }
-
-            const canAccess = await ProjectService.canAccessProject(
-                user.companyId,
-                user.userId,
-                conversation.projectId.toString()
-            );
-            if (!canAccess) {
-                if (callback) callback({ success: false, message: 'Access to project denied' });
-                return;
-            }
-
-            socket.join(`conversation:${conversationId}`);
-            if (callback) callback({ success: true, conversationId });
+            const chat = await access();
+            if (!chat.allowed) return reply({ success: false, message: chat.message });
+            const { conversation } = await ConversationAccessService.open(data?.conversationId, actor);
+            await socket.join(isOrganizationChat(conversation) ? chatRoom(actor.companyId, actor.userId) : `conversation:${conversation._id}`);
+            reply({ success: true, conversationId: String(conversation._id) });
         } catch (error: any) {
-            if (callback) callback({ success: false, message: error.message || 'Failed to join conversation' });
+            reply({ success: false, message: socketMessage(error, 'Failed to join conversation') });
         }
+    });
+
+    socket.on('leave_conversation', (data: { conversationId: string }) => {
+        if (typeof data?.conversationId === 'string' && Types.ObjectId.isValid(data.conversationId)) socket.leave(`conversation:${data.conversationId}`);
     });
 
     /**
@@ -111,7 +87,7 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
             try {
                 const { conversationId, messageType, clientMessageId, text, fileId, replyToId, forwarded, audioMetadata, videoMetadata } = data;
 
-                const chatAccess = await FeatureAccessService.checkAccess(user.companyId, 'enableChat');
+                const chatAccess = await access();
                 if (!chatAccess.allowed) {
                     if (callback) callback({ success: false, message: chatAccess.message || 'Chat is disabled for your organization' });
                     return;
@@ -142,7 +118,9 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
 
                 // Broadcast to conversation room EXCLUDING sender socket (to prevent duplicate message rendering on sender UI)
                 // Sender UI receives the server-confirmed message in the acknowledgment callback below
-                if (!result.isDuplicate) {
+                if (!result.isDuplicate && isOrganizationChat(result.conversation)) {
+                    await deliverMessage(io, result, actor.userId, socket);
+                } else if (!result.isDuplicate) {
                     socket.to(`conversation:${conversationId}`).emit('new_message', {
                         message: populatedMessage,
                     });
@@ -218,7 +196,7 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
                 }
             } catch (error: any) {
                 console.error('[ChatSocket] Error in send_message:', error);
-                if (callback) callback({ success: false, message: error.message || 'Failed to send message' });
+                if (callback) callback({ success: false, message: socketMessage(error, 'Failed to send message') });
             }
         }
     );
@@ -226,74 +204,38 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
     /**
      * Typing indicators
      */
-    socket.on('typing_start', async (data: { conversationId: string }) => {
+    const typing = (isTyping: boolean) => async (data: { conversationId: string }) => {
         try {
-            const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
-            if (!isChatEnabled) return;
-
-            const { conversationId } = data;
-            if (!conversationId) return;
-
-            const isParticipant = await ConversationParticipant.exists({
-                conversationId,
-                userId: user.userId,
-            });
-            if (isParticipant) {
-                socket.to(`conversation:${conversationId}`).emit('user_typing', {
-                    conversationId,
-                    userId: user.userId,
-                    isTyping: true,
-                });
-            }
+            const opened = await openConversation(data?.conversationId);
+            if (!opened?.access.canPost) return;
+            const conversationId = String(opened.conversation._id);
+            const payload = { conversationId, userId: user.userId, isTyping };
+            if (isOrganizationChat(opened.conversation)) await emitToConversation(io, opened.conversation, 'user_typing', payload, { except: socket, signal: true });
+            else socket.to(`conversation:${conversationId}`).emit('user_typing', payload);
         } catch {}
-    });
-
-    socket.on('typing_stop', async (data: { conversationId: string }) => {
-        try {
-            const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
-            if (!isChatEnabled) return;
-
-            const { conversationId } = data;
-            if (!conversationId) return;
-
-            const isParticipant = await ConversationParticipant.exists({
-                conversationId,
-                userId: user.userId,
-            });
-            if (isParticipant) {
-                socket.to(`conversation:${conversationId}`).emit('user_typing', {
-                    conversationId,
-                    userId: user.userId,
-                    isTyping: false,
-                });
-            }
-        } catch {}
-    });
+    };
+    socket.on('typing_start', typing(true));
+    socket.on('typing_stop', typing(false));
 
     /**
      * Message delivered receipt
      */
     socket.on('message_delivered', async (data: { messageId: string; conversationId: string }) => {
         try {
-            const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
-            if (!isChatEnabled) return;
-
             const { messageId, conversationId } = data || ({} as any);
-            if (!messageId || !Types.ObjectId.isValid(messageId)) return;
-            if (!conversationId || !Types.ObjectId.isValid(conversationId)) return;
-            // Only participants of a conversation in their own company may acknowledge it.
-            if (!(await canUseConversation(conversationId))) return;
+            if (typeof messageId !== 'string' || !Types.ObjectId.isValid(messageId)) return;
+            // Only people of a conversation in their own company may acknowledge it.
+            const opened = await openConversation(conversationId);
+            if (!opened) return;
 
             const message = await Message.findOne({ _id: messageId, conversationId });
             if (message && !message.deliveredAt && String(message.senderId) !== String(user.userId)) {
                 message.deliveredAt = new Date();
                 await message.save();
 
-                io.to(`conversation:${conversationId}`).emit('message_delivered', {
-                    messageId,
-                    conversationId,
-                    deliveredAt: message.deliveredAt,
-                });
+                const payload = { messageId, conversationId, deliveredAt: message.deliveredAt };
+                if (isOrganizationChat(opened.conversation)) emitToPeople(io, actor.companyId, [String(message.senderId)], 'message_delivered', payload);
+                else io.to(`conversation:${conversationId}`).emit('message_delivered', payload);
             }
         } catch (error) {
             console.error('[ChatSocket] Error in message_delivered:', error);
@@ -305,43 +247,22 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
      */
     socket.on('message_read', async (data: { conversationId: string }) => {
         try {
-            const isChatEnabled = await FeatureAccessService.canAccess(user.companyId, 'enableChat');
-            if (!isChatEnabled) return;
-
-            const { conversationId } = data || ({} as any);
-            if (!conversationId || !Types.ObjectId.isValid(conversationId)) return;
-            if (!(await canUseConversation(conversationId))) return;
-
+            const opened = await openConversation(data?.conversationId);
+            if (!opened) return;
+            const conversationId = String(opened.conversation._id);
             const now = new Date();
+            await markConversationRead(opened.conversation, actor.userId, now);
 
-            await Promise.all([
-                ConversationParticipant.updateOne(
-                    { conversationId, userId: user.userId },
-                    { $set: { lastReadAt: now } }
-                ),
-                Message.updateMany(
-                    {
-                        conversationId,
-                        senderId: { $ne: new Types.ObjectId(user.userId) },
-                        readAt: null,
-                    },
-                    {
-                        $set: { readAt: now, deliveredAt: now },
-                    }
-                ),
-            ]);
-
-            io.to(`conversation:${conversationId}`).emit('message_read', {
-                conversationId,
-                readBy: user.userId,
-                readAt: now,
-            });
-
-            // Reset unread count for reader
-            io.to(`user:${user.userId}`).emit('unread_count_update', {
-                conversationId,
-                unreadCount: 0,
-            });
+            const payload = { conversationId, readBy: user.userId, readAt: now, conversationType: opened.access.type };
+            const unread = { conversationId, unreadCount: 0 };
+            if (isOrganizationChat(opened.conversation)) {
+                await emitToConversation(io, opened.conversation, 'message_read', payload, { signal: true });
+                emitToPeople(io, actor.companyId, [actor.userId], 'unread_count_update', unread);
+            } else {
+                io.to(`conversation:${conversationId}`).emit('message_read', payload);
+                // Reset unread count for reader
+                io.to(`user:${user.userId}`).emit('unread_count_update', unread);
+            }
         } catch (error) {
             console.error('[ChatSocket] Error in message_read:', error);
         }
@@ -351,49 +272,23 @@ export const registerChatHandlers = (io: Server, socket: Socket): void => {
      * Reconnection sync: client requests messages missed since a given timestamp
      */
     socket.on('sync_messages', async (data: { conversationId: string; since: string }, callback?: (res: any) => void) => {
+        const reply = typeof callback === 'function' ? callback : () => {};
         try {
             const { conversationId, since } = data || ({} as any);
             // Strings only: an object here would be read by MongoDB as a query
             // operator (e.g. {"$ne":null}) and match every conversation.
             if (typeof conversationId !== 'string' || !Types.ObjectId.isValid(conversationId) || typeof since !== 'string') {
-                if (callback) callback({ success: false, message: 'Missing parameters' });
-                return;
+                return reply({ success: false, message: 'Missing parameters' });
             }
             const sinceDate = new Date(since);
-            if (Number.isNaN(sinceDate.getTime())) {
-                if (callback) callback({ success: false, message: 'Invalid date' });
-                return;
-            }
+            if (Number.isNaN(sinceDate.getTime())) return reply({ success: false, message: 'Invalid date' });
 
-            // Same check as the other chat events: the conversation must belong
-            // to this user's company and the user must be a participant.
-            if (!(await canUseConversation(conversationId))) {
-                if (callback) callback({ success: false, message: 'Unauthorized' });
-                return;
-            }
-
-            const missedMessages = await Message.find({
-                conversationId,
-                createdAt: { $gt: sinceDate },
-            })
-                .sort({ createdAt: 1 })
-                .populate('senderId', 'name email avatar')
-                .populate('fileId')
-                .lean();
-
-            // Mark any unread messages sent to this user as delivered
-            await Message.updateMany(
-                {
-                    conversationId,
-                    senderId: { $ne: new Types.ObjectId(user.userId) },
-                    deliveredAt: null,
-                },
-                { $set: { deliveredAt: new Date() } }
-            );
-
-            if (callback) callback({ success: true, messages: missedMessages });
+            const opened = await openConversation(conversationId);
+            if (!opened) return reply({ success: false, message: 'Unauthorized' });
+            const messages = await ChatService.messagesSince(opened.conversation, opened.access, sinceDate, actor.userId);
+            reply({ success: true, messages });
         } catch (error: any) {
-            if (callback) callback({ success: false, message: error.message });
+            reply({ success: false, message: socketMessage(error, 'Failed to load messages') });
         }
     });
 };

@@ -11,6 +11,22 @@ import { SessionService } from '../../auth/session/session.service';
 import { MemberResolutionService } from './member-resolution.service';
 import { MemberDeletionService } from './member-deletion.service';
 import { Company } from '../../super-admin/companies/company.model';
+import { Team } from '../../teams/team.model';
+import { TeamMembership } from '../../teams/organization/team-membership.model';
+import { Department } from '../../organization/department.model';
+import { DepartmentMembership } from '../../organization/department-membership.model';
+import { AuditLogService } from '../../audit-logs/audit-log.service';
+import { AuditAction } from '../../audit-logs/audit-log.types';
+import { MembershipPermissionService } from '../../access-control/membership-permissions.service';
+import { AppError } from '../../../utils/AppError';
+import {
+    buildWorkLocation,
+    formatCompanyProfileRef,
+    resolveMemberOrganizationContext,
+    validateAvatarUrl,
+    validatePhoneNumber,
+    validateProfileName,
+} from '../../users/profile-enrichment.util';
 
 export interface GetMembersQuery {
     companyId: string;
@@ -21,6 +37,8 @@ export interface GetMembersQuery {
     status?: string;
     roleId?: string;
     designationId?: string;
+    /** PR 7: only people of this team (members, lead, managers); pending invitations excluded. */
+    teamId?: string;
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
 }
@@ -42,6 +60,7 @@ export class MemberService {
             status,
             roleId,
             designationId,
+            teamId,
             sortBy = 'createdAt',
             sortOrder = 'desc',
         } = query;
@@ -79,14 +98,26 @@ export class MemberService {
         if (roleId) invMatch.roleId = new Types.ObjectId(roleId);
         if (designationId) invMatch.designationId = new Types.ObjectId(designationId);
 
+        if (teamId) {
+            const team: any = Types.ObjectId.isValid(teamId)
+                ? await Team.findOne({ _id: new Types.ObjectId(teamId), companyId: new Types.ObjectId(companyId) }, 'memberIds leadId managerIds', { lean: true })
+                : null;
+            const people = team ? [...(team.memberIds || []), ...(team.managerIds || []), ...(team.leadId ? [team.leadId] : [])] : [];
+            memberMatch.userId = { $in: people };
+            invMatch._id = null; // invitations belong to no team yet
+        }
+
         // 3. User search criteria (if search exists, must match name or email)
         const userMatch: any = {};
         if (search) {
             const searchRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
+            // Applied after the $project below, where the user's name and email (and an
+            // invitation's email) are the top-level `name` / `email` fields. ORG 12.1J: this
+            // matched 'user.name' before, which no longer exists at that stage, so searching by
+            // name found nobody (only e-mail matched).
             userMatch.$or = [
-                { 'user.name': searchRegex },
-                { 'user.email': searchRegex },
-                { email: searchRegex } // For pending invites
+                { name: searchRegex },
+                { email: searchRegex },
             ];
         }
 
@@ -158,6 +189,7 @@ export class MemberService {
                     phoneNumber: '$user.phoneNumber',
                     avatar: '$user.avatar',
                     name: '$user.name',
+                    memberType: 1,
                     roleId: 1,
                     designationId: 1,
                     biometricId: 1,
@@ -169,6 +201,12 @@ export class MemberService {
                     lastLoginStatus: '$user.lastLoginStatus',
                     grantedPermissions: { $ifNull: ['$grantedPermDocs.name', []] },
                     revokedPermissions: { $ifNull: ['$revokedPermDocs.name', []] },
+                    // PR 9: the membership's own lists, resolved below (company-member-permissions).
+                    membershipGranted: '$grantedPermissions',
+                    membershipRevoked: '$revokedPermissions',
+                    permissionVersion: '$permissionVersion',
+                    homeCompanyId: '$user.companyId',
+                    accountMarked: { $toBool: { $ifNull: ['$user.membershipPermissionsSince', false] } },
                     createdAt: 1,
                     isInvitation: { $literal: false }
                 }
@@ -187,6 +225,7 @@ export class MemberService {
                                 phoneNumber: '$phoneNumber',
                                 avatar: { $literal: null },
                                 name: { $literal: null },
+                                memberType: 1,
                                 roleId: 1,
                                 designationId: 1,
                                 biometricId: { $literal: null },
@@ -198,6 +237,10 @@ export class MemberService {
                                 lastLoginStatus: { $literal: 'NEVER_LOGGED_IN' },
                                 grantedPermissions: { $literal: [] },
                                 revokedPermissions: { $literal: [] },
+                                membershipGranted: { $literal: null },
+                                membershipRevoked: { $literal: null },
+                                permissionVersion: { $literal: null },
+                                homeCompanyId: { $literal: null },
                                 createdAt: 1,
                                 isInvitation: { $literal: true }
                             }
@@ -231,6 +274,9 @@ export class MemberService {
             {
                 $project: {
                     id: '$_id',
+                    // ORG 7A: explicit identities (id is an invitation id for pending invitations).
+                    memberType: 1,
+                    companyMemberId: { $cond: [{ $eq: ['$isInvitation', true] }, null, '$_id'] },
                     userId: 1,
                     email: 1,
                     phoneNumber: 1,
@@ -253,6 +299,11 @@ export class MemberService {
                     lastLoginAt: 1,
                     grantedPermissions: 1,
                     revokedPermissions: 1,
+                    membershipGranted: 1,
+                    membershipRevoked: 1,
+                    permissionVersion: 1,
+                    homeCompanyId: 1,
+                    accountMarked: 1,
                     createdAt: 1,
                     isInvitation: 1
                 }
@@ -282,7 +333,17 @@ export class MemberService {
 
         const [result] = await CompanyMember.aggregate(paginatedPipeline);
         const total = result.metadata[0]?.total || 0;
-        const data = result.data;
+        // PR 9: the grants and revocations that apply in THIS company (account lists until the
+        // membership holds its own, per rule company-member-permissions). Internal fields removed.
+        const data = (result.data || []).map((row: any) => {
+            const { membershipGranted, membershipRevoked, permissionVersion, homeCompanyId, accountMarked, ...rest } = row;
+            if (row.isInvitation) return rest;
+            const applied = MembershipPermissionService.listedOverrides(String(companyId), {
+                homeCompanyId, accountGranted: row.grantedPermissions, accountRevoked: row.revokedPermissions,
+                membershipGranted, membershipRevoked, permissionVersion, accountMarked,
+            });
+            return { ...rest, grantedPermissions: applied.granted, revokedPermissions: applied.revoked, permissionSource: applied.source };
+        });
 
         return {
             data,
@@ -296,47 +357,83 @@ export class MemberService {
     }
 
     /**
-     * Get Member by ID
+     * Get Member by ID (strictly scoped to companyId)
      */
     static async getMemberById(companyId: string, memberId: string) {
+        if (!companyId || !Types.ObjectId.isValid(String(companyId))) {
+            throw AppError.badRequest('Invalid company ID');
+        }
+        if (!memberId || !Types.ObjectId.isValid(String(memberId))) {
+            throw AppError.badRequest('Invalid member ID');
+        }
+
         const member = await CompanyMember.findOne({
             _id: memberId,
             companyId
         })
-            .populate('userId', 'name email phoneNumber avatar status lastLoginAt lastLoginStatus grantedPermissions revokedPermissions')
+            .populate({
+                path: 'userId',
+                select: 'name email phoneNumber avatar status accountStatus isActive mfaEnabled lastLoginAt lastLoginStatus grantedPermissions revokedPermissions companyId membershipPermissionsSince createdAt updatedAt',
+                populate: [
+                    { path: 'grantedPermissions', select: 'name' },
+                    { path: 'revokedPermissions', select: 'name' },
+                ],
+            })
             .populate('roleId', 'name')
             .populate('designationId', 'name');
 
         if (!member) {
-            throw new Error('Member not found');
+            throw AppError.notFound('Member not found');
         }
-
-        // Get invitation info
-        const invitation = await Invitation.findOne({
-            acceptedUserId: member.userId,
-            companyId
-        }) as any;
 
         const user: any = member.userId;
         const role: any = member.roleId;
         const designation: any = member.designationId;
 
+        const [invitation, companyDoc, orgContext] = await Promise.all([
+            Invitation.findOne({
+                acceptedUserId: user?._id || member.userId,
+                companyId,
+            }) as Promise<any>,
+            Company.findById(companyId)
+                .select('name slug logoUrl size industry domain status address city state postalCode country timezone companyEmail companyPhone website')
+                .lean(),
+            resolveMemberOrganizationContext(companyId, user?._id || member.userId, member._id),
+        ]);
+
+        // PR 9: the grants and revocations that apply in this company.
+        const applied = MembershipPermissionService.listedOverrides(String(companyId), {
+            homeCompanyId: user?.companyId,
+            accountGranted: (user?.grantedPermissions || []).map((p: any) => p?.name || p).filter((p: unknown) => typeof p === 'string'),
+            accountRevoked: (user?.revokedPermissions || []).map((p: any) => p?.name || p).filter((p: unknown) => typeof p === 'string'),
+            membershipGranted: (member as any).grantedPermissions,
+            membershipRevoked: (member as any).revokedPermissions,
+            permissionVersion: (member as any).permissionVersion,
+            accountMarked: !!user?.membershipPermissionsSince,
+        });
+
+        const formattedCompany = formatCompanyProfileRef(companyDoc);
+        const workLocation = buildWorkLocation(companyDoc);
+
         return {
             id: member._id,
             user: {
-                id: user._id,
-                name: user.name,
-                email: user.email,
-                phoneNumber: user.phoneNumber,
-                avatar: user.avatar,
-                status: user.status,
-                lastLoginAt: user.lastLoginAt,
-                grantedPermissions: (user.grantedPermissions || []).map((p: any) => p.name || p),
-                revokedPermissions: (user.revokedPermissions || []).map((p: any) => p.name || p)
+                id: user?._id,
+                name: user?.name,
+                email: user?.email,
+                phoneNumber: user?.phoneNumber || null,
+                avatar: user?.avatar || null,
+                status: user?.status,
+                accountStatus: user?.accountStatus || user?.status,
+                isActive: Boolean(user?.isActive),
+                mfaEnabled: Boolean(user?.mfaEnabled),
+                lastLoginAt: user?.lastLoginAt || null,
+                createdAt: user?.createdAt || null,
+                updatedAt: user?.updatedAt || null,
+                grantedPermissions: applied.granted,
+                revokedPermissions: applied.revoked
             },
-            company: {
-                id: companyId
-            },
+            company: formattedCompany || { id: companyId },
             role: {
                 id: role?._id,
                 name: role?.name
@@ -345,80 +442,372 @@ export class MemberService {
                 id: designation?._id,
                 name: designation?.name
             },
-            biometricId: member.biometricId,
+            memberType: member.memberType,
+            biometricId: member.biometricId || null,
             status: member.status,
+            joinedAt: member.joinedAt || null,
+            leftAt: (member as any).leftAt || null,
+            createdAt: (member as any).createdAt || null,
+            updatedAt: (member as any).updatedAt || null,
+            workLocation,
+            departments: orgContext.departments,
+            primaryDepartment: orgContext.primaryDepartment,
+            teams: orgContext.teams,
+            reportingManager: orgContext.reportingManager,
             invitation: invitation ? {
                 status: invitation.status,
                 sentAt: invitation.createdAt,
                 acceptedAt: invitation.acceptedAt
             } : null,
-            lastLoginStatus: user.lastLoginStatus || 'NEVER_LOGGED_IN'
+            lastLoginStatus: user?.lastLoginStatus || 'NEVER_LOGGED_IN'
         };
     }
 
     /**
-     * Update Member
+     * Update Member (strictly scoped to companyId)
      */
-    static async updateMember(companyId: string, memberId: string, data: any) {
+    static async updateMember(companyId: string, memberId: string, data: any, actorUserId?: string) {
+        if (!companyId || !Types.ObjectId.isValid(String(companyId))) {
+            throw AppError.badRequest('Invalid company ID');
+        }
+        if (!memberId || !Types.ObjectId.isValid(String(memberId))) {
+            throw AppError.badRequest('Invalid member ID');
+        }
+
         const member = await CompanyMember.findOne({ _id: memberId, companyId });
         if (!member) {
-            throw new Error('Member not found');
+            throw AppError.notFound('Member not found');
         }
 
-        // Validate Role
-        if (data.roleId) {
+        const cObjId = new Types.ObjectId(String(companyId));
+        const userIdStr = String(member.userId);
+        const changedFields: string[] = [];
+
+        // Validate Role (must belong to same company)
+        if (data.roleId !== undefined && data.roleId !== '') {
+            if (!Types.ObjectId.isValid(String(data.roleId))) {
+                throw AppError.badRequest('Invalid role ID');
+            }
             const role = await CompanyRole.findOne({ _id: data.roleId, companyId });
             if (!role || !role.isActive) {
-                throw new Error('Invalid or inactive role');
+                throw AppError.badRequest('Invalid or inactive role for this company');
             }
-            member.roleId = new Types.ObjectId(data.roleId);
+            member.roleId = new Types.ObjectId(String(data.roleId));
+            changedFields.push('roleId');
         }
 
-        // Validate Designation
-        if (data.designationId) {
+        // Validate Designation (must belong to same company)
+        if (data.designationId !== undefined && data.designationId !== '') {
+            if (!Types.ObjectId.isValid(String(data.designationId))) {
+                throw AppError.badRequest('Invalid designation ID');
+            }
             const desig = await Designation.findOne({ _id: data.designationId, companyId });
             if (!desig || !desig.isActive) {
-                throw new Error('Invalid or inactive designation');
+                throw AppError.badRequest('Invalid or inactive designation for this company');
             }
-            member.designationId = new Types.ObjectId(data.designationId);
+            member.designationId = new Types.ObjectId(String(data.designationId));
+            changedFields.push('designationId');
         }
 
-        // Validate Biometric ID
+        // Validate Member Type
+        let managerChange: string | null = null;
+        if (data.memberType !== undefined && data.memberType !== '') {
+            const validTypes = ['EMPLOYEE', 'CLIENT', 'MANAGER'];
+            const normalizedType = String(data.memberType).trim().toUpperCase();
+            if (!validTypes.includes(normalizedType)) {
+                throw AppError.badRequest(`Invalid member type. Must be one of: ${validTypes.join(', ')}`);
+            }
+            // Becoming or no longer being a manager is more than the type (see below).
+            managerChange = member.status === 'ACTIVE' && (normalizedType === 'MANAGER') !== (member.memberType === 'MANAGER') ? normalizedType : null;
+            if (!managerChange) member.memberType = normalizedType as any;
+            changedFields.push('memberType');
+        }
+
+        // Validate Joining Date
+        if (data.joinedAt !== undefined && data.joinedAt !== null && data.joinedAt !== '') {
+            const parsedDate = new Date(data.joinedAt);
+            if (Number.isNaN(parsedDate.getTime())) {
+                throw AppError.badRequest('Invalid joining date');
+            }
+            member.joinedAt = parsedDate;
+            changedFields.push('joinedAt');
+        }
+
+        // Validate Biometric ID (unique within company)
         if (data.biometricId !== undefined) {
-            if (data.biometricId) {
+            const cleanBio = typeof data.biometricId === 'string' ? data.biometricId.trim() : '';
+            if (cleanBio) {
+                if (cleanBio.length > 50) {
+                    throw AppError.badRequest('Biometric ID must be 50 characters or fewer');
+                }
                 const existing = await CompanyMember.findOne({
                     companyId,
-                    biometricId: data.biometricId,
+                    biometricId: cleanBio,
                     _id: { $ne: memberId }
                 });
                 if (existing) {
-                    throw new Error('Biometric ID already in use');
+                    throw AppError.conflict('Biometric ID is already in use by another member');
                 }
-                member.biometricId = data.biometricId;
+                member.biometricId = cleanBio;
             } else {
                 member.biometricId = null;
             }
+            changedFields.push('biometricId');
         }
 
         await member.save();
 
-        if (data.name || data.email || data.phoneNumber !== undefined || data.avatar !== undefined) {
-            const updateFields: any = {};
-            if (data.name) updateFields.name = data.name;
-            if (data.email) {
-                const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email);
-                if (!isValidEmail) throw new Error('Invalid email format');
-
-                const existingUser = await User.findOne({ email: data.email, _id: { $ne: member.userId } });
-                if (existingUser) {
-                    throw new Error('Email is already used by another user or member');
-                }
-                updateFields.email = data.email;
+        // Update linked User personal details
+        const updateFields: Record<string, any> = {};
+        if (data.name !== undefined) {
+            updateFields.name = validateProfileName(data.name);
+            changedFields.push('name');
+        }
+        if (data.email !== undefined && data.email !== '') {
+            const normalizedEmail = String(data.email).trim().toLowerCase();
+            const isValidEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
+            if (!isValidEmail) {
+                throw AppError.badRequest('Invalid email format');
             }
-            if (data.phoneNumber !== undefined) updateFields.phoneNumber = data.phoneNumber;
-            if (data.avatar !== undefined) updateFields.avatar = data.avatar;
 
+            const existingUser = await User.findOne({ email: normalizedEmail, _id: { $ne: member.userId } });
+            if (existingUser) {
+                throw AppError.conflict('Email is already used by another user or member');
+            }
+            updateFields.email = normalizedEmail;
+            changedFields.push('email');
+        }
+        if (data.phoneNumber !== undefined) {
+            updateFields.phoneNumber = validatePhoneNumber(data.phoneNumber);
+            changedFields.push('phoneNumber');
+        }
+        if (data.avatar !== undefined) {
+            updateFields.avatar = validateAvatarUrl(data.avatar);
+            changedFields.push('avatar');
+        }
+
+        if (Object.keys(updateFields).length > 0) {
             await User.updateOne({ _id: member.userId }, { $set: updateFields });
+        }
+
+        // The same steps as Promote / Demote in the members menu: account role, permissions,
+        // assignments and the Manager Workspace change with the type.
+        if (managerChange) {
+            const { ManagerLifecycleService } = await import('../../manager/services/manager-lifecycle.service.js');
+            const { MANAGER_BASELINE_PERMISSIONS } = await import('../../access-control/manager-identity.js');
+            const account: any = await User.findById(member.userId).select('role').populate('role', 'name').lean();
+            // An admin keeps the admin role, whatever their member type.
+            const updateAccountRole = !/ADMIN/i.test(String(account?.role?.name || ''));
+            const actor = String(actorUserId || member.userId);
+            if (managerChange === 'MANAGER') {
+                await ManagerLifecycleService.promote(companyId, userIdStr, actor, { workspaceAccess: true, permissions: [...MANAGER_BASELINE_PERMISSIONS], updateAccountRole });
+            } else {
+                await ManagerLifecycleService.demote(companyId, userIdStr, actor, 'Member type changed', { updateAccountRole });
+                if (managerChange !== 'EMPLOYEE') await CompanyMember.updateOne({ _id: member._id }, { $set: { memberType: managerChange } });
+            }
+            member.memberType = managerChange as any;
+        }
+
+        // Update primary Department (reuses DepartmentMembership without deleting history)
+        if (data.departmentId !== undefined) {
+            const targetDeptId = data.departmentId ? String(data.departmentId).trim() : '';
+            const actorObjId =
+                actorUserId && Types.ObjectId.isValid(String(actorUserId))
+                    ? new Types.ObjectId(String(actorUserId))
+                    : member.userId;
+
+            if (!targetDeptId) {
+                await DepartmentMembership.updateMany(
+                    { companyId: cObjId, companyMemberId: member._id, status: 'ACTIVE', isPrimary: true },
+                    { $set: { status: 'ENDED', endDate: new Date(), endedBy: actorObjId, endReason: 'Removed via member profile update' } }
+                );
+                changedFields.push('departmentId');
+            } else {
+                if (!Types.ObjectId.isValid(targetDeptId)) {
+                    throw AppError.badRequest('Invalid department ID');
+                }
+                const dept = await Department.findOne({ _id: targetDeptId, companyId: cObjId, status: { $ne: 'ARCHIVED' } }).lean();
+                if (!dept) {
+                    throw AppError.badRequest('Department not found in this company');
+                }
+                const dObjId = new Types.ObjectId(targetDeptId);
+                const existingTarget = await DepartmentMembership.findOne({
+                    companyId: cObjId,
+                    companyMemberId: member._id,
+                    departmentId: dObjId,
+                    status: 'ACTIVE',
+                });
+
+                if (!existingTarget || !existingTarget.isPrimary) {
+                    await DepartmentMembership.updateMany(
+                        {
+                            companyId: cObjId,
+                            companyMemberId: member._id,
+                            status: 'ACTIVE',
+                            isPrimary: true,
+                            departmentId: { $ne: dObjId },
+                        },
+                        { $set: { isPrimary: false, updatedBy: actorObjId } }
+                    );
+
+                    if (existingTarget) {
+                        existingTarget.isPrimary = true;
+                        existingTarget.updatedBy = actorObjId as any;
+                        await existingTarget.save();
+                    } else {
+                        await DepartmentMembership.create({
+                            companyId: cObjId,
+                            departmentId: dObjId,
+                            companyMemberId: member._id,
+                            organizationalPosition: 'MEMBER',
+                            isPrimary: true,
+                            status: 'ACTIVE',
+                            assignmentKind: 'PERMANENT',
+                            startDate: new Date(),
+                            assignedBy: actorObjId,
+                        });
+                    }
+                    changedFields.push('departmentId');
+                }
+            }
+        }
+
+        // Update Team assignments (strictly scoped to companyId)
+        if (Array.isArray(data.teamIds)) {
+            const cleanTeamIds: string[] = Array.from(
+                new Set<string>(data.teamIds.map((id: any) => String(id).trim()).filter(Boolean))
+            );
+            for (const tid of cleanTeamIds) {
+                if (!Types.ObjectId.isValid(tid)) {
+                    throw AppError.badRequest(`Invalid team ID: ${tid}`);
+                }
+            }
+            const targetObjIds = cleanTeamIds.map((tid) => new Types.ObjectId(tid));
+            if (targetObjIds.length > 0) {
+                const validCount = await Team.countDocuments({
+                    _id: { $in: targetObjIds },
+                    companyId: cObjId,
+                    isArchived: { $ne: true },
+                });
+                if (validCount !== targetObjIds.length) {
+                    throw AppError.badRequest('One or more selected teams do not belong to this company');
+                }
+            }
+
+            // Remove user from teams no longer selected (only memberIds; leaves lead/manager roles explicit)
+            await Team.updateMany(
+                {
+                    companyId: cObjId,
+                    memberIds: member.userId,
+                    _id: { $nin: targetObjIds },
+                },
+                { $pull: { memberIds: member.userId } }
+            );
+            // Add user to newly selected teams
+            if (targetObjIds.length > 0) {
+                await Team.updateMany(
+                    {
+                        companyId: cObjId,
+                        _id: { $in: targetObjIds },
+                    },
+                    { $addToSet: { memberIds: member.userId } }
+                );
+            }
+            changedFields.push('teamIds');
+        }
+
+        // Update Reporting Manager (via existing TeamMembership.reportsToCompanyMemberId)
+        if (data.reportingManagerId !== undefined) {
+            const mgrId = data.reportingManagerId ? String(data.reportingManagerId).trim() : '';
+            let managerMemberObjId: Types.ObjectId | null = null;
+
+            if (mgrId) {
+                if (!Types.ObjectId.isValid(mgrId)) {
+                    throw AppError.badRequest('Invalid reporting manager ID');
+                }
+                const mgrMember = await CompanyMember.findOne({
+                    companyId: cObjId,
+                    $or: [{ _id: new Types.ObjectId(mgrId) }, { userId: new Types.ObjectId(mgrId) }],
+                }).lean();
+                if (!mgrMember) {
+                    throw AppError.badRequest('Reporting manager not found in this company');
+                }
+                if (String(mgrMember._id) === String(member._id)) {
+                    throw AppError.badRequest('A member cannot report to themselves');
+                }
+                managerMemberObjId = new Types.ObjectId(String(mgrMember._id));
+            }
+
+            // Update existing active TeamMembership record(s) or create one for primary team
+            const activeTeamMembership = await TeamMembership.findOne({
+                companyId: cObjId,
+                companyMemberId: member._id,
+                status: 'ACTIVE',
+            });
+
+            if (activeTeamMembership) {
+                activeTeamMembership.reportsToCompanyMemberId = managerMemberObjId;
+                await activeTeamMembership.save();
+                changedFields.push('reportingManagerId');
+            } else if (managerMemberObjId) {
+                const firstTeam: any = await Team.findOne({
+                    companyId: cObjId,
+                    isArchived: { $ne: true },
+                    $or: [{ memberIds: member.userId }, { leadId: member.userId }, { managerIds: member.userId }],
+                })
+                    .select('_id')
+                    .lean();
+                if (firstTeam) {
+                    await TeamMembership.create({
+                        companyId: cObjId,
+                        teamId: firstTeam._id,
+                        companyMemberId: member._id,
+                        userId: member.userId,
+                        position: 'TEAM_MEMBER',
+                        status: 'ACTIVE',
+                        assignedAt: new Date(),
+                        assignedBy: actorUserId && Types.ObjectId.isValid(actorUserId) ? new Types.ObjectId(actorUserId) : null,
+                        startDate: new Date(),
+                        reportsToCompanyMemberId: managerMemberObjId,
+                    });
+                    changedFields.push('reportingManagerId');
+                } else {
+                    throw AppError.badRequest('Assign the member to a team before setting a reporting manager');
+                }
+            }
+        }
+
+        // Update status if provided (reusing updateMemberStatus guards)
+        if (data.status !== undefined && data.status !== '') {
+            const normalizedStatus = String(data.status).trim().toUpperCase();
+            if (normalizedStatus !== member.status) {
+                await this.updateMemberStatus(String(companyId), String(memberId), normalizedStatus, actorUserId);
+                changedFields.push('status');
+            }
+        }
+
+        // Invalidate caches so changes reflect everywhere immediately
+        try {
+            const redis = getRedisClient();
+            if (redis) {
+                await redis.del(
+                    `user:${userIdStr}`,
+                    `worksphere:cache:member:${companyId}:${userIdStr}`,
+                    `worksphere:cache:module_access:${companyId}:${userIdStr}`
+                ).catch(() => {});
+            }
+        } catch {}
+
+        if (actorUserId && changedFields.length > 0) {
+            AuditLogService.log({
+                action: AuditAction.COMPANY_UPDATED,
+                actorId: actorUserId,
+                targetUserId: userIdStr,
+                companyId: String(companyId),
+                success: true,
+                description: `Updated member profile fields: ${changedFields.join(', ')}`,
+                metadata: { memberId: String(memberId), changedFields },
+            }).catch(() => {});
         }
 
         return this.getMemberById(companyId, memberId);
@@ -430,24 +819,24 @@ export class MemberService {
     static async updateMemberStatus(companyId: string, memberId: string, status: string, actorUserId?: string) {
         const member = await CompanyMember.findOne({ _id: memberId, companyId });
         if (!member) {
-            throw new Error('Member not found');
+            throw AppError.notFound('Member not found');
         }
 
         // Guards for admin-initiated changes (controllers always pass the acting user).
         if (actorUserId) {
             if (String(member.userId) === String(actorUserId)) {
-                throw new Error('You cannot change your own account status');
+                throw AppError.forbidden('You cannot change your own account status');
             }
             const ownerCompany = await Company.findById(companyId).select('adminId').lean();
             if (ownerCompany?.adminId && String(ownerCompany.adminId) === String(member.userId)) {
-                throw new Error('The company owner account status cannot be changed');
+                throw AppError.forbidden('The company owner account status cannot be changed');
             }
         }
 
         const validStatuses = ['ACTIVE', 'INACTIVE', 'SUSPENDED'];
         const normalizedStatus = status ? status.toUpperCase() : 'ACTIVE';
         if (!validStatuses.includes(normalizedStatus)) {
-            throw new Error(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
+            throw AppError.badRequest(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
         }
 
         // If reactivating a non-active member to ACTIVE, enforce user quota
@@ -455,11 +844,19 @@ export class MemberService {
             await SubscriptionQuotaService.assertQuota(companyId, 'users', 1);
         }
 
+        const previousStatus = member.status;
         // Record the leaving date (reports run joining date → leaving date); clear it on return.
         if (normalizedStatus === 'ACTIVE') (member as any).leftAt = null;
         else if (member.status === 'ACTIVE' || !(member as any).leftAt) (member as any).leftAt = new Date();
         member.status = normalizedStatus as any;
         await member.save();
+
+        // PR 9: coming back after leaving (not after a suspension) drops earlier grants in this
+        // company and keeps its revocations: no obsolete privilege returns.
+        if (normalizedStatus === 'ACTIVE' && previousStatus === 'INACTIVE') {
+            const returningUserId = (member.userId as any)?._id || member.userId;
+            await MembershipPermissionService.onRejoin(String(companyId), String(returningUserId));
+        }
 
         const isActive = normalizedStatus === 'ACTIVE';
         const userStatus = isActive ? 'ACTIVE' : (normalizedStatus === 'SUSPENDED' ? 'SUSPENDED' : 'INACTIVE');
@@ -639,57 +1036,36 @@ export class MemberService {
      * Change user role between EMPLOYEE and MANAGER (or other supported company roles)
      * Keeps user accounts unified - no duplicate accounts created!
      */
-    static async changeUserRole(companyId: string, targetUserId: string, newRole: string, actorId: string) {
+    static async changeUserRole(
+        companyId: string,
+        targetUserId: string,
+        newRole: string,
+        actorId: string,
+        options: import('../../manager/services/manager-lifecycle.service').PromoteOptions = {}
+    ) {
         // Centralized member resolution: accepts either User _id or CompanyMember _id.
         const resolved = await MemberResolutionService.resolveActiveMember(companyId, targetUserId);
-        const userOid = new Types.ObjectId(resolved.userId);
 
         const targetRoleUpper = newRole.trim().toUpperCase();
         if (!['EMPLOYEE', 'MANAGER'].includes(targetRoleUpper)) {
             throw new Error('Unsupported role assignment. Supported roles: EMPLOYEE, MANAGER');
         }
 
-        const user = await User.findById(userOid);
+        const user = await User.findById(new Types.ObjectId(resolved.userId));
         if (!user) {
             throw new Error('User record not found');
         }
 
         const oldMemberType = resolved.member.memberType;
 
-        // Find or map the Role document
-        const RoleModel = (await import('../../roles/role.model.js')).Role;
-        let roleDoc = await RoleModel.findOne({ name: targetRoleUpper });
-        if (!roleDoc && targetRoleUpper === 'EMPLOYEE') {
-            roleDoc = await RoleModel.findOne({ name: 'User' });
-        }
-
-        if (roleDoc) {
-            user.role = roleDoc._id as any;
-        }
-        await user.save();
-
-        // Update the member record using its actual _id (memberId)
-        const member = await CompanyMember.findById(resolved.memberId);
-        if (!member) {
-            throw new Error('Member record not found');
-        }
-        member.memberType = targetRoleUpper as any;
-        await member.save();
-
-        // Handle Manager Assignment and Revocation lifecycle
-        const { TeamAccessService } = await import('../../manager/services/team-access.service.js');
-        const { FeatureRevocationService } = await import('../settings/feature-revocation.service.js');
-
+        // One implementation for every entry point (PR 6C): memberType, the account role,
+        // permissions, assignments and the audit entry change together or not at all.
+        const { ManagerLifecycleService } = await import('../../manager/services/manager-lifecycle.service.js');
         if (targetRoleUpper === 'MANAGER') {
-            const { ManagerAssignmentService } = await import('../../manager/services/manager-assignment.service.js');
-            await ManagerAssignmentService.promoteToManager(companyId, resolved.userId, actorId, {}).catch(() => {});
-        } else if (targetRoleUpper === 'EMPLOYEE') {
-            const { ManagerAssignmentService } = await import('../../manager/services/manager-assignment.service.js');
-            await ManagerAssignmentService.demoteManager(companyId, resolved.userId, actorId, 'Demoted to Employee by Company Administrator').catch(() => {});
-            await FeatureRevocationService.revokeManagerAccess(companyId, resolved.userId, 'DEMOTE', undefined, undefined, 'Role changed to Employee');
+            await ManagerLifecycleService.promote(companyId, resolved.userId, actorId, { ...options, updateAccountRole: true });
+        } else {
+            await ManagerLifecycleService.demote(companyId, resolved.userId, actorId, 'Role changed to Employee', { updateAccountRole: true });
         }
-
-        await TeamAccessService.invalidateScopeCache(companyId, resolved.userId);
 
         try {
             const redis = getRedisClient();

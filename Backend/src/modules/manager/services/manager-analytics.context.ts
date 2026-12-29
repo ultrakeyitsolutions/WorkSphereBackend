@@ -319,7 +319,7 @@ export const buildManagerAnalyticsContext = async (
         projectIds = [projectId];
     }
 
-    const [companyDoc, statuses, deadProjectIds] = await Promise.all([
+    const [companyDoc, statuses, closedProjectIds] = await Promise.all([
         Company.findById(companyId).select('timezone').lean(),
         resolveTaskStatusSets(companyId),
         Project.find({
@@ -331,6 +331,7 @@ export const buildManagerAnalyticsContext = async (
             ],
         }).distinct('_id') as Promise<Types.ObjectId[]>,
     ]);
+    const deadProjectIds = [...closedProjectIds, ...(scope.hiddenProjectIds ?? [])];
 
     const range = DashboardDateRangeService.resolve(
         { period, startDate: query.startDate, endDate: query.endDate, timezone: query.timezone } as DashboardQueryDto,

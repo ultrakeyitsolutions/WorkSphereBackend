@@ -56,6 +56,13 @@ export class TimesheetController {
         sendSuccess(res, 'Timesheet retrieved successfully.', result);
     });
 
+    // ─── GET /timesheets/people ───────────────────────────────────────────────
+    static getPeople = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const { companyId, role } = requireAuth(req);
+        if (!TimesheetService.isAdminRole(role)) throw AppError.forbidden('Only admins can list people here.');
+        sendSuccess(res, 'People retrieved successfully.', await TimesheetService.listPeople(companyId));
+    });
+
     // ─── GET /timesheets/trend ────────────────────────────────────────────────
     static getProductivityTrend = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const { companyId, userId, role } = requireAuth(req);
@@ -88,7 +95,7 @@ export class TimesheetController {
             throw AppError.badRequest(parsed.error.issues.map((e: any) => e.message).join('; '));
         }
 
-        const { currentStart, currentEnd, previousStart, previousEnd, employeeId } = parsed.data.query;
+        const { currentStart, currentEnd, previousStart, previousEnd, employeeId, projectId } = parsed.data.query;
 
         const result = await TimesheetService.comparePeriods(
             companyId, userId, role,
@@ -100,7 +107,8 @@ export class TimesheetController {
                 startDate: new Date(`${previousStart}T00:00:00.000Z`),
                 endDate:   new Date(`${previousEnd}T23:59:59.999Z`)
             },
-            employeeId
+            employeeId,
+            projectId
         );
 
         sendSuccess(res, 'Period comparison retrieved successfully.', result);
@@ -115,12 +123,13 @@ export class TimesheetController {
             throw AppError.badRequest(parsed.error.issues.map((e: any) => e.message).join('; '));
         }
 
-        const { startDate, endDate, employeeId } = parsed.data.query;
+        const { startDate, endDate, employeeId, projectId } = parsed.data.query;
 
         const result = await TimesheetService.getProjectDistribution(companyId, userId, role, {
             startDate: new Date(`${startDate}T00:00:00.000Z`),
             endDate:   new Date(`${endDate}T23:59:59.999Z`),
             employeeId,
+            projectId,
             page: 1,
             pageSize: 100
         });

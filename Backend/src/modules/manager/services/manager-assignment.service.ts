@@ -16,6 +16,8 @@ import {
 import { TeamAccessService } from './team-access.service';
 import { FeatureRevocationService } from '../../companyadmin/settings/feature-revocation.service';
 import { NotificationEventBus } from '../../notifications/notification.event-bus';
+import { getRuleMode } from '../../access-control/access-rules';
+import { MANAGER_BASELINE_PERMISSIONS, MANAGER_IDENTITY_RULE } from '../../access-control/manager-identity';
 
 export class ManagerAssignmentService {
     /**
@@ -225,92 +227,16 @@ export class ManagerAssignmentService {
     }
 
     /**
-     * Promote an employee to Manager
+     * Promote an employee to Manager (one implementation: ManagerLifecycleService.promote).
      */
     public static async promoteToManager(
         companyIdStr: string,
         employeeIdStr: string,
         actorIdStr: string,
-        data: {
-            initialTeamId?: string;
-            permissions?: string[];
-        }
+        data: import('./manager-lifecycle.service').PromoteOptions
     ) {
-        if (!Types.ObjectId.isValid(employeeIdStr)) throw AppError.badRequest('Invalid employee ID');
-
-        const companyId = new Types.ObjectId(companyIdStr);
-        const employeeId = new Types.ObjectId(employeeIdStr);
-        const actorId = new Types.ObjectId(actorIdStr);
-
-        const member = await CompanyMember.findOne({ companyId, userId: employeeId, status: 'ACTIVE' });
-        if (!member) {
-            throw AppError.notFound('Active employee member not found in this company');
-        }
-
-        const previousMemberType = member.memberType;
-        member.memberType = 'MANAGER';
-        await member.save();
-
-        // Setup manager permissions
-        const requestedPermissions = Array.isArray(data.permissions) && data.permissions.length > 0
-            ? data.permissions
-            : DEFAULT_MANAGER_PERMISSIONS;
-
-        let permDoc = await ManagerPermission.findOne({ companyId, managerId: employeeId });
-        if (!permDoc) {
-            permDoc = await ManagerPermission.create({
-                companyId,
-                managerId: employeeId,
-                permissions: requestedPermissions,
-                restrictions: [],
-                isSuspended: false,
-                grantedBy: actorId,
-                updatedBy: actorId,
-            });
-        } else {
-            permDoc.permissions = requestedPermissions;
-            permDoc.isSuspended = false;
-            permDoc.updatedBy = actorId;
-            await permDoc.save();
-        }
-
-        let assignedTeamId: string | null = null;
-        if (data.initialTeamId && Types.ObjectId.isValid(data.initialTeamId)) {
-            const team = await Team.findOne({ _id: data.initialTeamId, companyId, isArchived: false });
-            if (team) {
-                // Create PRIMARY_TEAM assignment
-                await ManagerAssignment.create({
-                    companyId,
-                    managerId: employeeId,
-                    assignmentType: ManagerAssignmentType.PRIMARY_TEAM,
-                    teamId: team._id,
-                    accessLevel: ManagerAccessLevel.FULL,
-                    permissions: [],
-                    isActive: true,
-                    startDate: new Date(),
-                    assignedBy: actorId,
-                });
-                team.leadId = employeeId;
-                await team.save();
-                assignedTeamId = team._id.toString();
-            }
-        }
-
-        // Record Audit Log
-        await ManagerAssignmentAudit.create({
-            companyId,
-            managerId: employeeId,
-            action: ManagerAuditAction.PROMOTED_TO_MANAGER,
-            previousState: { memberType: previousMemberType },
-            newState: { memberType: 'MANAGER', initialTeamId: assignedTeamId },
-            actorId,
-            reason: 'Employee promoted to Manager by administrator',
-            affectedResources: { teamIds: assignedTeamId ? [assignedTeamId] : [] },
-        });
-
-        await TeamAccessService.invalidateScopeCache(companyIdStr, employeeIdStr);
-
-        return this.getManagerDetails(companyIdStr, employeeIdStr);
+        const { ManagerLifecycleService } = await import('./manager-lifecycle.service.js');
+        return ManagerLifecycleService.promote(companyIdStr, employeeIdStr, actorIdStr, data || {});
     }
 
     /**
@@ -577,7 +503,8 @@ export class ManagerAssignmentService {
             perm = await ManagerPermission.create({
                 companyId,
                 managerId,
-                permissions: DEFAULT_MANAGER_PERMISSIONS,
+                // No record yet: the same starting set a missing record resolves to (rule: manager-identity).
+                permissions: getRuleMode(MANAGER_IDENTITY_RULE) === 'enforce' ? MANAGER_BASELINE_PERMISSIONS : DEFAULT_MANAGER_PERMISSIONS,
                 restrictions: [],
                 isSuspended: true,
                 suspendedAt: new Date(),
@@ -651,11 +578,8 @@ export class ManagerAssignmentService {
     }
 
     /**
-     * Demote a Manager back to Employee:
-     * - Revokes manager-specific permissions
-     * - Deactivates all active manager assignments
-     * - Updates CompanyMember.memberType to 'EMPLOYEE'
-     * - Retains personal projects, tasks, attendance, and complete historical audit records!
+     * Demote a Manager back to Employee (one implementation: ManagerLifecycleService.demote).
+     * Assignments end with their history kept; personal projects, tasks and attendance stay.
      */
     public static async demoteManager(
         companyIdStr: string,
@@ -663,63 +587,8 @@ export class ManagerAssignmentService {
         actorIdStr: string,
         reason?: string
     ) {
-        if (!Types.ObjectId.isValid(managerIdStr)) throw AppError.badRequest('Invalid manager ID');
-
-        const companyId = new Types.ObjectId(companyIdStr);
-        const managerId = new Types.ObjectId(managerIdStr);
-        const actorId = new Types.ObjectId(actorIdStr);
-
-        // Update memberType
-        const member = await CompanyMember.findOne({ companyId, userId: managerId });
-        if (member) {
-            member.memberType = 'EMPLOYEE';
-            await member.save();
-        }
-
-        // Deactivate all active assignments
-        const updateResult = await ManagerAssignment.updateMany(
-            { companyId, managerId, isActive: true },
-            {
-                $set: {
-                    isActive: false,
-                    revokedAt: new Date(),
-                    revokedBy: actorId,
-                    revocationReason: reason || 'Demoted from manager role',
-                },
-            }
-        );
-
-        // Update ManagerPermission
-        await ManagerPermission.updateOne(
-            { companyId, managerId },
-            { $set: { permissions: [], restrictions: [], isSuspended: false, updatedBy: actorId } }
-        );
-
-        // Record Audit Log
-        await ManagerAssignmentAudit.create({
-            companyId,
-            managerId,
-            action: ManagerAuditAction.DEMOTED_FROM_MANAGER,
-            previousState: { memberType: 'MANAGER', deactivatedAssignmentsCount: updateResult.modifiedCount || 0 },
-            newState: { memberType: 'EMPLOYEE' },
-            actorId,
-            reason: reason || 'Manager privileges revoked by administrator',
-        });
-
-        // Trigger real-time demotion event across all workers & socket eviction
-        await FeatureRevocationService.revokeManagerAccess(
-            companyIdStr,
-            managerIdStr,
-            'DEMOTE',
-            undefined,
-            undefined,
-            reason || 'Manager privileges revoked'
-        );
-
-        return {
-            success: true,
-            message: 'Manager successfully demoted to regular employee. Personal data and history preserved.',
-        };
+        const { ManagerLifecycleService } = await import('./manager-lifecycle.service.js');
+        return ManagerLifecycleService.demote(companyIdStr, managerIdStr, actorIdStr, reason);
     }
 
     /**

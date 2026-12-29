@@ -6,11 +6,29 @@ import { AppError } from '../../utils/AppError';
 import { CompanyMember } from '../companyadmin/invitations/company-member.model';
 import { Project } from '../companyadmin/projects/project.model';
 import { ProjectService } from '../companyadmin/projects/project.service';
+import { ProjectAccessService } from '../access-control/project-access.service';
 import { Task, COMPLETED_STATUS_NAME, CANCELLED_STATUS_NAME } from '../tasks/task.model';
 import { TeamAccessService } from '../manager/services/team-access.service';
 import { FeatureRevocationService } from '../companyadmin/settings/feature-revocation.service';
 import { ManagerAssignmentAudit } from '../manager/models/manager-audit.model';
 import { ManagerAuditAction } from '../manager/constants/manager.constants';
+import { Department } from '../organization/department.model';
+
+/** ORG 6B: a department and every department below it (company scoped, cycle safe). */
+async function departmentAndDescendants(companyId: Types.ObjectId, departmentId: string): Promise<Types.ObjectId[]> {
+    const rows: any[] = await Department.find({ companyId }).select('_id parentDepartmentId').lean();
+    const children = new Map<string, string[]>();
+    for (const d of rows) {
+        const parent = d.parentDepartmentId ? String(d.parentDepartmentId) : null;
+        if (parent) children.set(parent, [...(children.get(parent) ?? []), String(d._id)]);
+    }
+    const out = new Set<string>([departmentId]);
+    const queue = [departmentId];
+    while (queue.length && out.size <= rows.length) {
+        for (const c of children.get(queue.shift()!) ?? []) if (!out.has(c)) { out.add(c); queue.push(c); }
+    }
+    return [...out].map((id) => new Types.ObjectId(id));
+}
 
 /** Who is calling. Every team operation is authorised against it. */
 export interface TeamActor {
@@ -22,6 +40,43 @@ const ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'];
 const IN_PROGRESS_STATUS = /^(IN_PROGRESS|WORKING|ACTIVE)$/;
 
 const toOid = (id: unknown) => new Types.ObjectId(String(id));
+
+/**
+ * ORG 7A: field disclosure for the legacy team responses. Email addresses are returned only to
+ * Company Admins, managers (MANAGER role), the team's lead and managers, and for the person
+ * themselves; everyone else gets `email: null` (the rest of the shape is unchanged).
+ */
+function emailDisclosure(actor: TeamActor | undefined, team: any): (person: any) => string | null {
+    if (!actor) return (person: any) => person?.email ?? null;
+    const role = String(actor.role ?? '').toUpperCase();
+    const id = (v: any) => String(v?._id ?? v ?? '');
+    const privileged = ADMIN_ROLES.includes(role) || role === 'MANAGER'
+        || id(team?.leadId) === actor.userId || (team?.managerIds ?? []).some((m: any) => id(m) === actor.userId);
+    return (person: any) => (privileged || id(person) === actor.userId ? person?.email ?? null : null);
+}
+
+/**
+ * ORG 4: keeps organization positions in step after a change through these (legacy) endpoints.
+ * Loaded lazily (no import cycle); a no-op while the organization foundation is off; never throws.
+ */
+async function syncPositions(companyId: string, teamIds: unknown[], actorId: string | null): Promise<void> {
+    try {
+        const { TeamOrganizationService } = await import('./organization/team-organization.service.js');
+        await TeamOrganizationService.syncAfterLegacyChange(companyId, teamIds, actorId);
+    } catch {
+        // positions are corrected on the next organization change of the team
+    }
+}
+
+/** ORG 4: additive fields on legacy team responses (organization department, operators, positions). */
+async function organizationExtras(companyId: string, teams: any[]) {
+    try {
+        const { TeamOrganizationService } = await import('./organization/team-organization.service.js');
+        return await TeamOrganizationService.legacyExtras(companyId, teams);
+    } catch {
+        return new Map();
+    }
+}
 const uniqueOids = (ids: Types.ObjectId[]) => Array.from(new Set(ids.map(String))).map(toOid);
 
 export class TeamService {
@@ -65,17 +120,59 @@ export class TeamService {
         return uniqueOids(members.map((m: any) => m.userId as Types.ObjectId));
     }
 
-    /** Keeps only this company's projects; non-admins may only link projects they can access. */
-    private static async filterCompanyProjects(companyId: string, ids: unknown[] | undefined, actor: TeamActor): Promise<Types.ObjectId[]> {
+    /**
+     * Keeps only this company's projects; non-admins may only link projects they can access.
+     * `alreadyLinked`: projects the team already has. Keeping a link someone else made needs no
+     * permission, so saving the team does not silently drop it (PR 5C).
+     */
+    private static async filterCompanyProjects(
+        companyId: string, ids: unknown[] | undefined, actor: TeamActor, alreadyLinked: Set<string> = new Set()
+    ): Promise<Types.ObjectId[]> {
         const valid = uniqueOids((ids || []).filter((id) => Types.ObjectId.isValid(String(id))).map(toOid));
         if (valid.length === 0) return [];
-        const projects = await Project.find({ companyId: toOid(companyId), _id: { $in: valid }, deletedAt: null }).select('_id').lean();
+        const projects = await Project.find({ companyId: toOid(companyId), _id: { $in: valid }, deletedAt: null }).select('_id createdById').lean();
         let allowed = projects.map((p) => p._id as Types.ObjectId);
         if (!this.isAdmin(actor)) {
+            const kept = allowed.filter((id) => alreadyLinked.has(String(id)));
+            allowed = allowed.filter((id) => !alreadyLinked.has(String(id)));
             const checks = await Promise.all(allowed.map((pId) => ProjectService.canAccessProject(companyId, actor.userId, pId)));
             allowed = allowed.filter((_, i) => checks[i]);
+            // A link gives the team's members the project: it needs the right to manage its people (rule: project-write).
+            const manageable = await ProjectAccessService.filterManageable(
+                { userId: actor.userId, companyId, role: actor.role },
+                projects.filter((p) => allowed.some((id) => id.equals(p._id as Types.ObjectId))) as any[],
+                new Set(allowed.map(String))
+            );
+            allowed = [...kept, ...allowed.filter((id) => manageable.has(String(id)))];
         }
         return allowed;
+    }
+
+    /**
+     * Of the linked projects `removeIds`, those this person may unlink. Unlinking takes the
+     * project away from the team's members, so it needs the same Manage right as linking
+     * (rule: project-write; off and shadow: all, as before). Admins, and links to projects that
+     * no longer exist, are always removable.
+     */
+    private static async filterUnlinkable(companyId: string, removeIds: string[], actor: TeamActor): Promise<Set<string>> {
+        const all = new Set(removeIds.map(String));
+        if (all.size === 0 || this.isAdmin(actor)) return all;
+        const live = await Project.find({ companyId: toOid(companyId), _id: { $in: [...all].map(toOid) }, deletedAt: null }).select('_id createdById companyId').lean();
+        const liveIds = new Set(live.map((p) => String(p._id)));
+        const manageable = await ProjectAccessService.filterManageable(
+            { userId: actor.userId, companyId, role: actor.role }, live as any[], liveIds, 'TEAM_UNLINK_NOT_AUTHORIZED'
+        );
+        return new Set([...all].filter((id) => !liveIds.has(id) || manageable.has(id)));
+    }
+
+    /**
+     * How many newly requested projects were left out: a count only, so nothing about them is revealed.
+     * Links the team already had are not counted (a deleted project's link is dropped quietly, as before).
+     */
+    private static notLinkedCount(requested: unknown[] | undefined, linked: Types.ObjectId[], alreadyLinked: Set<string> = new Set()): number {
+        const asked = new Set((requested || []).map(String));
+        const got = new Set(linked.map(String));
+        return [...asked].filter((id) => !got.has(id) && !alreadyLinked.has(id)).length;
     }
 
     /** Teams a non-admin may see: ones they lead, manage or belong to, plus manager-assignment teams. */
@@ -93,14 +190,41 @@ export class TeamService {
     }
 
     /** Clears the cached manager-dashboard scope of everyone who manages these teams. */
-    private static async invalidateTeamScopes(companyId: string, teams: any[], extraUserIds: string[] = []) {
+    /** Public since ORG 4 (organization team changes clear the same scopes). */
+    static async invalidateTeamScopes(companyId: string, teams: any[], extraUserIds: string[] = []) {
         const ids = new Set<string>(extraUserIds.filter(Boolean));
         for (const t of teams) {
             if (!t) continue;
             if (t.leadId) ids.add(String(t.leadId));
             (t.managerIds || []).forEach((m: any) => ids.add(String(m)));
         }
+        // Managers who reach these teams through an assignment see them too (PR 6G).
+        const teamIds = teams.filter(Boolean).map((t: any) => t._id).filter(Boolean);
+        if (teamIds.length > 0) {
+            try {
+                const { ManagerAssignment } = await import('../manager/models/manager-assignment.model.js');
+                const assigned = await ManagerAssignment.distinct('managerId', { companyId: toOid(companyId), teamId: { $in: teamIds }, isActive: true });
+                assigned.forEach((m: any) => ids.add(String(m)));
+            } catch {
+                // the assigned managers' scopes expire on their own (5 minutes)
+            }
+        }
         await Promise.all([...ids].map((id) => TeamAccessService.invalidateScopeCache(companyId, id).catch(() => {})));
+    }
+
+    /**
+     * ORG 4, additive and only while the organization foundation is on for the company: the
+     * organization department, the operator count and each person's team position (user id →
+     * TEAM_LEAD / TEAM_OPERATOR / TEAM_MEMBER). Existing fields are never changed.
+     */
+    private static extraFields(extra: any, team: any): Record<string, unknown> {
+        if (!extra) return {};
+        return {
+            organizationDepartment: extra.organizationDepartment,
+            unmapped: !team.organizationDepartmentId,
+            operatorsCount: extra.operatorsCount,
+            positions: extra.positions,
+        };
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -180,6 +304,7 @@ export class TeamService {
         });
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
+        team.$locals.notLinkedCount = this.notLinkedCount(data.projectIds, projectIds);
         return team;
     }
 
@@ -199,6 +324,11 @@ export class TeamService {
             isActive?: boolean;
             isArchived?: boolean;
             teamIds?: Types.ObjectId[];
+            /** ORG 4: teams of an organization department, or (unmapped) teams without one. */
+            organizationDepartmentId?: string;
+            unmapped?: boolean;
+            /** ORG 6B: with organizationDepartmentId, include its sub-departments' teams. */
+            includeSubdepartments?: boolean;
         },
         actor?: TeamActor
     ) {
@@ -218,6 +348,13 @@ export class TeamService {
         }
         if (query.leadId && Types.ObjectId.isValid(query.leadId)) {
             filter.leadId = toOid(query.leadId);
+        }
+        if (query.organizationDepartmentId && Types.ObjectId.isValid(query.organizationDepartmentId)) {
+            filter.organizationDepartmentId = query.includeSubdepartments
+                ? { $in: await departmentAndDescendants(companyId, query.organizationDepartmentId) }
+                : toOid(query.organizationDepartmentId);
+        } else if (query.unmapped) {
+            filter.organizationDepartmentId = { $in: [null] };
         }
         if (query.teamIds && query.teamIds.length > 0) {
             filter._id = { $in: query.teamIds };
@@ -248,19 +385,21 @@ export class TeamService {
             Team.countDocuments(filter),
         ]);
 
+        const extras = await organizationExtras(companyIdStr, teams);
         return {
-            teams: teams.map((t: any) => ({
+            teams: teams.map((t: any) => { const email = emailDisclosure(actor, t); return {
+                ...this.extraFields(extras.get(String(t._id)), t),
                 id: t._id,
                 name: t.name,
                 code: t.code,
                 description: t.description,
                 department: t.departmentId ? { id: t.departmentId._id, name: t.departmentId.name } : null,
                 departmentName: t.departmentName,
-                lead: t.leadId ? { id: t.leadId._id, name: t.leadId.name, email: t.leadId.email, avatar: t.leadId.avatar } : null,
+                lead: t.leadId ? { id: t.leadId._id, name: t.leadId.name, email: email(t.leadId), avatar: t.leadId.avatar } : null,
                 managers: (t.managerIds && t.managerIds.length > 0 ? t.managerIds : (t.leadId ? [t.leadId] : [])).map((m: any) => ({
                     id: m._id,
                     name: m.name,
-                    email: m.email,
+                    email: email(m),
                     avatar: m.avatar,
                     status: m.status,
                 })),
@@ -268,7 +407,7 @@ export class TeamService {
                 members: (t.memberIds || []).map((m: any) => ({
                     id: m._id,
                     name: m.name,
-                    email: m.email,
+                    email: email(m),
                     avatar: m.avatar,
                     status: m.status,
                 })),
@@ -282,7 +421,7 @@ export class TeamService {
                 isActive: t.isActive,
                 isArchived: t.isArchived,
                 createdAt: t.createdAt,
-            })),
+            }; }),
             pagination: {
                 page,
                 limit,
@@ -317,7 +456,10 @@ export class TeamService {
             throw AppError.notFound('Team not found');
         }
 
+        const extras = await organizationExtras(companyIdStr, [team]);
+        const email = emailDisclosure(actor, team);
         return {
+            ...this.extraFields(extras.get(String(team._id)), team),
             id: team._id,
             name: team.name,
             code: team.code,
@@ -327,21 +469,21 @@ export class TeamService {
             lead: team.leadId ? {
                 id: (team.leadId as any)._id,
                 name: (team.leadId as any).name,
-                email: (team.leadId as any).email,
+                email: email(team.leadId),
                 avatar: (team.leadId as any).avatar,
                 status: (team.leadId as any).status,
             } : null,
             managers: ((team.managerIds && team.managerIds.length > 0 ? team.managerIds : (team.leadId ? [team.leadId] : [])) as any[]).map((m: any) => ({
                 id: m._id,
                 name: m.name,
-                email: m.email,
+                email: email(m),
                 avatar: m.avatar,
                 status: m.status,
             })),
             members: (team.memberIds || []).map((m: any) => ({
                 id: m._id,
                 name: m.name,
-                email: m.email,
+                email: email(m),
                 avatar: m.avatar,
                 status: m.status,
                 lastLoginAt: m.lastLoginAt,
@@ -360,6 +502,9 @@ export class TeamService {
             isArchived: team.isArchived,
             createdAt: team.createdAt,
             updatedAt: team.updatedAt,
+            // PR 12: whether the caller may change this team (members, projects, details): the
+            // same rule as assertCanManageTeam, so screens offer exactly what will be accepted.
+            ...(actor ? { canManage: this.isAdmin(actor) || this.isTeamManager(team, actor.userId) } : {}),
         };
     }
 
@@ -445,15 +590,27 @@ export class TeamService {
             team.memberIds = await this.filterCompanyUsers(companyIdStr, data.memberIds);
         }
 
+        let notLinkedCount = 0;
+        let notUnlinkedCount = 0;
         if (Array.isArray(data.projectIds)) {
-            team.projectIds = await this.filterCompanyProjects(companyIdStr, data.projectIds, actor);
+            const alreadyLinked = new Set((team.projectIds || []).map(String));
+            const kept = await this.filterCompanyProjects(companyIdStr, data.projectIds, actor, alreadyLinked);
+            notLinkedCount = this.notLinkedCount(data.projectIds, kept, alreadyLinked);
+            // Links left out of the request are removed only where the person may unlink them.
+            const requested = new Set(kept.map(String));
+            const removing = [...alreadyLinked].filter((id) => !requested.has(id));
+            const unlinkable = await this.filterUnlinkable(companyIdStr, removing, actor);
+            const stays = removing.filter((id) => !unlinkable.has(id));
+            notUnlinkedCount = stays.length;
+            team.projectIds = uniqueOids([...kept, ...stays.map(toOid)]);
         }
 
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team], [...oldManagerIds, ...(oldLeadId ? [oldLeadId] : [])]);
+        await syncPositions(companyIdStr, [team._id], actor.userId);
 
-        return this.getTeamById(companyIdStr, teamIdStr);
+        return { ...(await this.getTeamById(companyIdStr, teamIdStr)), notLinkedCount, notUnlinkedCount };
     }
 
     /**
@@ -474,6 +631,7 @@ export class TeamService {
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
+        await syncPositions(companyIdStr, [team._id], _deleterIdStr);
         if (leadId) {
             await FeatureRevocationService.revokeManagerAccess(
                 companyIdStr,
@@ -503,6 +661,7 @@ export class TeamService {
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
+        await syncPositions(companyIdStr, [team._id], actor.userId);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
@@ -521,6 +680,7 @@ export class TeamService {
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
+        await syncPositions(companyIdStr, [team._id], actor.userId);
         return this.getTeamById(companyIdStr, teamIdStr);
     }
 
@@ -534,12 +694,16 @@ export class TeamService {
         if (!team) throw AppError.notFound('Team not found');
         this.assertCanManageTeam(team, actor);
 
-        const validOids = await this.filterCompanyProjects(companyIdStr, projectIdsToLink, actor);
+        const alreadyLinked = new Set((team.projectIds || []).map(String));
+        const validOids = await this.filterCompanyProjects(companyIdStr, projectIdsToLink, actor, alreadyLinked);
         team.projectIds = uniqueOids([...(team.projectIds || []), ...validOids]);
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
-        return this.getTeamById(companyIdStr, teamIdStr);
+        // How many of the requested projects were left out (not found, or not yours to link): a count only,
+        // so the caller can say so without learning which projects exist (PR 5C).
+        const notLinkedCount = this.notLinkedCount(projectIdsToLink, validOids, alreadyLinked);
+        return { ...(await this.getTeamById(companyIdStr, teamIdStr)), notLinkedCount };
     }
 
     /**
@@ -552,12 +716,15 @@ export class TeamService {
         if (!team) throw AppError.notFound('Team not found');
         this.assertCanManageTeam(team, actor);
 
-        const removeSet = new Set((projectIdsToUnlink || []).map(String));
+        const linked = new Set((team.projectIds || []).map(String));
+        const asked = [...new Set((projectIdsToUnlink || []).map(String))].filter((id) => linked.has(id));
+        const removeSet = await this.filterUnlinkable(companyIdStr, asked, actor);
         team.projectIds = (team.projectIds || []).filter((id) => !removeSet.has(id.toString()));
         await team.save();
 
         await this.invalidateTeamScopes(companyIdStr, [team]);
-        return this.getTeamById(companyIdStr, teamIdStr);
+        // A count only, like notLinkedCount: which projects stayed is not revealed.
+        return { ...(await this.getTeamById(companyIdStr, teamIdStr)), notUnlinkedCount: asked.length - removeSet.size };
     }
 
     /**
@@ -589,6 +756,7 @@ export class TeamService {
         });
 
         await this.invalidateTeamScopes(companyIdStr, [team], oldLeadId ? [oldLeadId] : []);
+        await syncPositions(companyIdStr, [team._id], actorIdStr);
         if (oldLeadId) {
             await FeatureRevocationService.revokeManagerAccess(
                 companyIdStr,
@@ -647,6 +815,7 @@ export class TeamService {
         await toTeam.save();
 
         await this.invalidateTeamScopes(companyIdStr, [fromTeam, toTeam]);
+        await syncPositions(companyIdStr, [fromTeam._id, toTeam._id], actor.userId);
 
         return {
             sourceTeam: await this.getTeamById(companyIdStr, fromTeamIdStr),

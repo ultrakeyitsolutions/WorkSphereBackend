@@ -10,6 +10,8 @@
  */
 
 import { invalidateCompanySenderCache } from './company-email-sender-cache';
+import { getRuleMode } from '../../access-control/access-rules';
+import { evaluateSubscription } from '../../entitlements/subscription-validity';
 import { Types } from 'mongoose';
 import { Subscription } from '../../super-admin/subscriptions/subscription.model';
 import { SubscriptionStatus } from '../../super-admin/subscriptions/subscription.types';
@@ -17,6 +19,7 @@ import { Feature } from '../../super-admin/features/features.model';
 import { PlanFeature } from '../../super-admin/plan-features/plan-features.model';
 import { Company } from '../../super-admin/companies/company.model';
 import { IEmailEntitlementResult, EmailEntitlementReasonCode } from './company-email.types';
+import { overrideIsActive } from '../../super-admin/feature-overrides/apply-override';
 import { EntitlementService } from '../../../services/entitlement.service';
 
 interface EmailEntitlementCacheEntry {
@@ -112,13 +115,17 @@ export class CompanyEmailEntitlementService {
             const status: SubscriptionStatus = sub.status;
 
             // 3. Validate subscription lifecycle status
-            const isActiveOrTrial = status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIALING;
+            // PR 10F: with rule entitlement-resolution enforced, the one validity policy (period end
+            // and grace period included); before, ACTIVE or TRIALING counted whatever the date.
+            const statusOk = status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIALING;
+            const enforced = getRuleMode('entitlement-resolution', normalizedCompanyId) === 'enforce';
+            const isActiveOrTrial = enforced ? evaluateSubscription(sub).valid : statusOk;
 
             if (!isActiveOrTrial) {
                 let reasonCode: EmailEntitlementReasonCode = 'SUBSCRIPTION_INACTIVE';
                 let statusMessage = `Subscription is currently ${status}.`;
 
-                if (status === SubscriptionStatus.EXPIRED) {
+                if (status === SubscriptionStatus.EXPIRED || statusOk) {
                     reasonCode = 'SUBSCRIPTION_EXPIRED';
                     statusMessage = 'Subscription has expired.';
                 } else if (status === SubscriptionStatus.PAST_DUE) {
@@ -138,7 +145,7 @@ export class CompanyEmailEntitlementService {
                 // 4. Verify explicit plan feature entitlement: CUSTOM_COMPANY_EMAIL
                 // Uses centralized EntitlementService with fallback to direct plan lookup using normalized key filter
                 const hasEntitlement = (await EntitlementService.hasFeature(normalizedCompanyId, 'CUSTOM_COMPANY_EMAIL'))
-                    || (await this.hasPlanEmailEntitlement(sub.planId?._id || sub.planId));
+                    || (await this.hasPlanEmailEntitlement(sub.planId?._id || sub.planId, normalizedCompanyId));
 
                 if (hasEntitlement) {
                     result = {
@@ -174,7 +181,7 @@ export class CompanyEmailEntitlementService {
     /**
      * Checks if a plan has explicit CUSTOM_COMPANY_EMAIL feature enabled in PlanFeature
      */
-    private static async hasPlanEmailEntitlement(planId: Types.ObjectId | string): Promise<boolean> {
+    private static async hasPlanEmailEntitlement(planId: Types.ObjectId | string, companyId: string): Promise<boolean> {
         try {
             if (!planId) return false;
             const keyFilter = EntitlementService.getFeatureKeyFilter('CUSTOM_COMPANY_EMAIL');
@@ -184,6 +191,8 @@ export class CompanyEmailEntitlementService {
             }).lean();
 
             if (!feature) return false;
+            const override = (await EntitlementService.companyOverrides(companyId)).get(String(feature._id));
+            if (overrideIsActive(override)) return override!.mode !== 'EXCLUDE';
 
             const planFeature = await PlanFeature.findOne({
                 planId: new Types.ObjectId(String(planId)),

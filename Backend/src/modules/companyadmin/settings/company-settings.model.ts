@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { ICompanySettingsDocument } from './company-settings.types';
+import { BREAK_TYPES } from '../../attendance/breaks/break.rules';
 
 export const DEFAULT_GENERAL_SETTINGS = {
     timezone: 'UTC',
@@ -81,6 +82,25 @@ const featureFlagsSchema = new Schema(
     { _id: false }
 );
 
+const breakPolicySchema = new Schema(
+    {
+        enabled: { type: Boolean, default: true },
+        dailyLimitMinutes: { type: Number, default: null, min: 1, max: 1440 },
+        types: [
+            new Schema(
+                {
+                    type: { type: String, enum: BREAK_TYPES, required: true },
+                    enabled: { type: Boolean, default: true },
+                    limitMinutes: { type: Number, default: null, min: 1, max: 1440 },
+                    paid: { type: Boolean, default: false },
+                },
+                { _id: false, suppressReservedKeysWarning: true }
+            ),
+        ],
+    },
+    { _id: false }
+);
+
 const attendancePoliciesSchema = new Schema(
     {
         allowSelfServiceCheckIn: { type: Boolean, default: DEFAULT_ATTENDANCE_POLICIES.allowSelfServiceCheckIn },
@@ -93,6 +113,8 @@ const attendancePoliciesSchema = new Schema(
         halfDayThresholdMinutes: { type: Number, default: DEFAULT_ATTENDANCE_POLICIES.halfDayThresholdMinutes },
         compOffEnabled: { type: Boolean, default: DEFAULT_ATTENDANCE_POLICIES.compOffEnabled },
         compOffExpiryDays: { type: Number, default: DEFAULT_ATTENDANCE_POLICIES.compOffExpiryDays, min: 0, max: 730 },
+        // Unset until the company saves a break policy (see resolveBreakPolicy for the defaults)
+        breaks: { type: breakPolicySchema, default: undefined },
     },
     { _id: false }
 );
@@ -183,6 +205,22 @@ const themeSchema = new Schema(
     { _id: false }
 );
 
+// Unset fields use the defaults in modules/chat/chat-policy.ts
+const communicationSchema = new Schema(
+    {
+        directMessages: { type: String, enum: ['EVERYONE', 'SHARED_UNITS', 'OFF'] },
+        groupCreators: { type: String, enum: ['EVERYONE', 'LEADERS', 'ADMINS'] },
+        projectChannels: { type: Boolean },
+        departmentChannels: { type: Boolean },
+        teamChannels: { type: Boolean },
+        operatorsManageTeams: { type: Boolean },
+        newMembersSeeHistory: { type: Boolean },
+        maxGroupMembers: { type: Number, min: 2, max: 1000 },
+        locked: { type: Boolean },
+    },
+    { _id: false }
+);
+
 const smtpSubSchema = new Schema(
     {
         host: { type: String, trim: true },
@@ -249,6 +287,7 @@ const companySettingsSchema = new Schema<ICompanySettingsDocument>(
             type: emailSettingsSchema,
             default: () => ({ ...DEFAULT_EMAIL_SETTINGS }),
         },
+        communication: { type: communicationSchema, default: undefined },
         schemaVersion: {
             type: Number,
             default: 1,

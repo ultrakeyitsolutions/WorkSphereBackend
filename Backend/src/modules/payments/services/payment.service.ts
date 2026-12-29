@@ -6,6 +6,10 @@ import { IPaymentAttemptDocument, PaymentAttemptState } from '../models/payment-
 import { IPaymentGatewayAdapter } from '../providers/payment-gateway.interface';
 import { RazorpayAdapter } from '../providers/razorpay.adapter';
 import { PaymentOutboxService } from './payment-outbox.service';
+import { CouponService } from '../../super-admin/coupons/coupon.service';
+import { PlatformSettingsService } from '../../super-admin/platform-settings/platform-settings.service';
+import { AutoPayService } from './autopay.service';
+import { taxSnapshotFor } from '../invoice-tax';
 import { Plan } from '../../super-admin/plans/plans.model';
 import { Subscription } from '../../super-admin/subscriptions/subscription.model';
 import { SubscriptionService } from '../../super-admin/subscriptions/subscription.service';
@@ -24,6 +28,7 @@ import { AuditLog } from '../../audit-logs/audit-log.model';
 import { PlanUpgradeRequest } from '../../super-admin/subscriptions/plan-upgrade-request.model';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../../super-admin/shared/pagination.util';
 import { AppError } from '../../../utils/AppError';
+import { env } from '../../../config/env';
 import { SubscriptionEntitlementSyncService } from '../../../services/subscription-entitlement-sync.service';
 import { SuperAdminNotificationService } from '../../super-admin/notifications/super-admin-notification.service';
 import { ProductAnalytics } from '../../../services/product-analytics.service';
@@ -36,12 +41,26 @@ export interface CreatePaymentAttemptDTO {
     billingPolicy?: 'FULL_PRICE' | 'PRORATED' | 'COMPLIMENTARY' | 'NEXT_CYCLE';
     billingObligationId?: string;
     isAutoPay?: boolean;
+    autoPayMethod?: 'card' | 'upi';
     idempotencyKey: string;
     metadata?: Record<string, any>;
+    couponCode?: string | null;
+    /** Only work out the price (coupon check on the billing page); nothing is created. */
+    quoteOnly?: boolean;
+}
+
+/** What a checkout would cost, in minor units. */
+export interface CheckoutQuote {
+    price: number;
+    couponDiscount: number;
+    credit: number;
+    amount: number;
+    currency: string;
+    couponCode: string | null;
 }
 
 export class PaymentService {
-    private provider: IPaymentGatewayAdapter;
+    readonly provider: IPaymentGatewayAdapter;
 
     constructor(provider?: IPaymentGatewayAdapter) {
         this.provider = provider || new RazorpayAdapter();
@@ -67,6 +86,14 @@ export class PaymentService {
             planId: String(params.planId),
         });
         return crypto.createHash('sha256').update(canonical).digest('hex');
+    }
+
+    /** Full plan price for this company, after its discount. */
+    priceInMinorUnits(company: any, plan: any): number {
+        const percentage = company.billingDiscountEnabled
+            ? Math.max(0, Math.min(100, Number(company.billingDiscountPercentage) || 0))
+            : 0;
+        return Math.round((plan.price || 0) * (1 - percentage / 100) * 100);
     }
 
     /**
@@ -97,6 +124,14 @@ export class PaymentService {
             throw AppError.badRequest('Cannot create payment attempt for inactive or archived plan');
         }
 
+        // Paying by hand while the automatic renewal is on its way would charge the company twice.
+        if (AutoPayService.isAvailable() && (await AutoPayService.chargeInProgress(companyId))) {
+            throw AppError.conflict(
+                'Your automatic renewal payment is already being processed. It can take up to two days, so there is nothing to pay now.',
+                { code: 'AUTOPAY_IN_PROGRESS' }
+            );
+        }
+
         // A cheaper plan can't be bought while a paid plan is still running: it is scheduled to start after it
         // (POST /company/billing/schedule-change), and paid for then.
         const running = await SubscriptionService.getRunningPaidPlan(companyId);
@@ -122,6 +157,12 @@ export class PaymentService {
         if (discountEnabled && discountPercentage > 0) {
             basePrice = Math.round((basePrice * (1 - discountPercentage / 100)) * 100) / 100;
         }
+
+        // After the company's own discount, before the credit for unused days.
+        const couponCode = typeof dto.couponCode === 'string' ? dto.couponCode.trim() : '';
+        const priceBeforeCoupon = Math.round(basePrice * 100);
+        const coupon = couponCode ? await CouponService.apply(couponCode, companyId, planId, priceBeforeCoupon) : null;
+        if (coupon) basePrice = (priceBeforeCoupon - coupon.discount) / 100;
 
         let amountInMinorUnits = Math.round(basePrice * 100);
         // Credit given for the unused part of the current plan (0 = none). Activation uses it: a credited
@@ -182,6 +223,17 @@ export class PaymentService {
         }
 
         const currency = (plan.currency || 'INR').toUpperCase();
+
+        if (dto.quoteOnly) {
+            const quote: CheckoutQuote = {
+                price: priceBeforeCoupon, couponDiscount: coupon?.discount ?? 0, credit: Math.round(prorationCredit * 100),
+                amount: amountInMinorUnits, currency, couponCode: coupon?.code ?? null,
+            };
+            return { quote } as any;
+        }
+
+        const isAutoPay = Boolean(dto.isAutoPay) && AutoPayService.isAvailable() && amountInMinorUnits > 0 && currency === 'INR';
+        const autoPayMethod = dto.autoPayMethod === 'upi' ? 'upi' : 'card';
 
         // 1. Stable Billing Obligation ID
         const dateBucket = new Date().toISOString().slice(0, 7); // e.g. "2026-10"
@@ -261,7 +313,11 @@ export class PaymentService {
                 activeObligationAttempt.providerOrderId
             ) {
                 // If amount matches, seamlessly resume the pending attempt so customer can complete payment
-                if (activeObligationAttempt.amount === amountInMinorUnits) {
+                const sameRenewalChoice =
+                    Boolean(activeObligationAttempt.isAutoPay) === isAutoPay &&
+                    (!isAutoPay || activeObligationAttempt.autoPayMandate?.method === autoPayMethod) &&
+                    (activeObligationAttempt.coupon?.code ?? null) === (coupon?.code ?? null);
+                if (activeObligationAttempt.amount === amountInMinorUnits && sameRenewalChoice) {
                     return {
                         attempt: activeObligationAttempt,
                         isReplay: true,
@@ -299,7 +355,7 @@ export class PaymentService {
                 planId: new Types.ObjectId(planId),
                 billingCycle,
                 billingPolicy,
-                isAutoPay: Boolean(dto.isAutoPay),
+                isAutoPay,
                 idempotencyKey: idempotencyKey.trim(),
                 requestFingerprint,
                 provider: this.provider.providerName as any,
@@ -315,6 +371,7 @@ export class PaymentService {
                 },
                 state: PaymentAttemptState.INITIATED,
                 attemptCount: 1,
+                coupon,
                 metadata: { ...(dto.metadata || {}), prorationCredit },
             });
         } catch (dbErr: any) {
@@ -339,7 +396,7 @@ export class PaymentService {
                         planId: new Types.ObjectId(planId),
                         billingCycle,
                         billingPolicy,
-                        isAutoPay: Boolean(dto.isAutoPay),
+                        isAutoPay,
                         idempotencyKey: idempotencyKey.trim(),
                         requestFingerprint,
                         provider: this.provider.providerName as any,
@@ -355,7 +412,8 @@ export class PaymentService {
                         },
                         state: PaymentAttemptState.INITIATED,
                         attemptCount: 1,
-                        metadata: { ...(dto.metadata || {}), prorationCredit },
+                        coupon,
+                metadata: { ...(dto.metadata || {}), prorationCredit },
                     });
                 } else {
                     throw AppError.conflict('Idempotency conflict on concurrent creation', 'IDEMPOTENCY_CONFLICT');
@@ -365,18 +423,19 @@ export class PaymentService {
             }
         }
 
-        // 6. Zero-Amount Upgrade (100% covered by proration credit or free plan)
-        if (attempt.amount <= 0) {
-            attempt.state = PaymentAttemptState.SUCCEEDED;
-            attempt.confirmedAt = new Date();
-            attempt.providerPaymentId = `zero_charge_${Date.now()}`;
-            attempt.providerStatus = 'captured';
-            await attempt.save();
+        // Someone else may have taken the last use of the coupon while this checkout was being saved.
+        if (coupon && !(await CouponService.stillAvailable(coupon.couponId, companyId))) {
+            await PaymentAttempt.deleteOne({ _id: attempt._id });
+            throw AppError.badRequest('This coupon has been used up.', { code: 'COUPON_INVALID' });
+        }
 
-            await this.confirmPaymentSuccess(attempt, {
-                providerPaymentId: attempt.providerPaymentId,
+        // 6. Nothing to pay (covered by credit, a full discount or a free plan). The payment is confirmed
+        // like any other, which also starts the plan: marking it paid here first made that step skip it.
+        if (attempt.amount <= 0) {
+            attempt = await this.confirmPaymentSuccess(attempt, {
+                providerPaymentId: `zero_charge_${attempt.attemptId}`,
                 providerStatus: 'captured',
-                raw: { reason: 'Zero-cost upgrade fully covered by proration credit' },
+                raw: { reason: 'Nothing to pay: covered by credit or a discount' },
             });
 
             return {
@@ -390,7 +449,19 @@ export class PaymentService {
         await attempt.save();
 
         try {
+            const mandate = isAutoPay
+                ? await AutoPayService.authorisation(
+                      this.provider,
+                      company,
+                      Math.max(attempt.amount, Math.round((plan.price || 0) * 100)),
+                      autoPayMethod
+                  )
+                : undefined;
+            if (mandate) {
+                attempt.autoPayMandate = { customerId: mandate.customerId, method: mandate.method, maxAmount: mandate.maxAmount };
+            }
             const orderResult = await this.provider.createOrder({
+                mandate,
                 receipt: attempt.attemptId,
                 amount: attempt.amount,
                 currency: attempt.currency,
@@ -521,6 +592,12 @@ export class PaymentService {
 
             throw AppError.badRequest(`Payment order creation failed: ${gatewayErr.message}`);
         }
+    }
+
+    /** What a checkout would cost right now, with the same rules as the checkout itself. */
+    async quote(dto: Omit<CreatePaymentAttemptDTO, 'idempotencyKey' | 'quoteOnly'>): Promise<CheckoutQuote> {
+        const result: any = await this.createPaymentAttempt({ ...dto, idempotencyKey: 'quote', quoteOnly: true });
+        return result.quote;
     }
 
     /**
@@ -688,6 +765,9 @@ export class PaymentService {
             raw?: Record<string, any>;
         }
     ): Promise<IPaymentAttemptDocument> {
+        // An automatic charge can succeed after a first failed try by the bank; a checkout cannot.
+        const lateStates = attempt.kind === 'AUTOPAY_RENEWAL' ? [PaymentAttemptState.FAILED] : [];
+
         // Atomic conditional update to prevent double activation
         const updated = await PaymentAttempt.findOneAndUpdate(
             {
@@ -699,11 +779,13 @@ export class PaymentService {
                         PaymentAttemptState.PENDING,
                         PaymentAttemptState.UNKNOWN,
                         PaymentAttemptState.RECONCILING,
+                        ...lateStates,
                     ],
                 },
             },
             {
                 $set: {
+                    taxSnapshot: taxSnapshotFor(attempt.amount, attempt.currency),
                     state: PaymentAttemptState.SUCCEEDED,
                     providerPaymentId: details.providerPaymentId,
                     providerStatus: details.providerStatus,
@@ -722,8 +804,17 @@ export class PaymentService {
             return (await PaymentAttempt.findOne({ attemptId: attempt.attemptId }))!;
         }
 
+        await this.assignInvoiceNumber(updated).catch((err) =>
+            console.error(`[Billing] no invoice number yet for attempt ${updated.attemptId}, it is assigned when the invoice is opened:`, err?.message)
+        );
+
         // 1. Idempotently Activate Subscription
         await this.activateSubscriptionForPayment(updated);
+        if (updated.kind !== 'AUTOPAY_RENEWAL') {
+            await AutoPayService.onCheckoutPaid(this.provider, updated).catch((err) =>
+                console.error(`[AutoPay] could not save the renewal choice of attempt ${updated.attemptId}:`, err?.message)
+            );
+        }
 
         // 2. Sync to legacy Payment model for backwards compatibility with reporting
         try {
@@ -870,6 +961,9 @@ export class PaymentService {
                 periodEnd = new Date(existingSub.currentPeriodEnd);
             }
             // Otherwise the unused days were already refunded as credit in the price: the new plan starts today.
+        } else if (existingSub && samePlan && existingSub.status === SubscriptionStatus.TRIALING && existingSub.currentPeriodEnd > now) {
+            // Paying before the trial is over keeps the free days that are left.
+            periodEnd = new Date(existingSub.currentPeriodEnd);
         }
 
         // Add duration according to plan billing cycle (supports yearly and annual variants)
@@ -1025,7 +1119,9 @@ export class PaymentService {
 
             // If no payment succeeded and attempt is stale (> 30 mins old)
             const createdTime = attempt.createdAt?.getTime ? attempt.createdAt.getTime() : Date.now();
-            const isStale = Date.now() - createdTime > 30 * 60 * 1000;
+            // Razorpay debits a mandate 25-36 hours after we ask, and a UPI retry can take some days more.
+            const payWindowMs = attempt.kind === 'AUTOPAY_RENEWAL' ? 7 * 24 * 60 * 60 * 1000 : 30 * 60 * 1000;
+            const isStale = Date.now() - createdTime > payWindowMs;
             if (isStale) {
                 attempt.state = PaymentAttemptState.FAILED;
                 attempt.errorCode = 'PAYMENT_EXPIRED';
@@ -1356,6 +1452,7 @@ export class PaymentService {
         const items = records.map((rec: any) => ({
             id: rec._id,
             attemptId: rec.attemptId,
+            coupon: rec.coupon || null,
             company: rec.companyId
                 ? {
                       id: rec.companyId._id,
@@ -1822,6 +1919,13 @@ export class PaymentService {
             currentPlan: formattedPlan,
             subscription: formattedSub,
             availableUpgrades,
+            autoPay: {
+                /** false: the checkout does not offer automatic renewal. */
+                available: AutoPayService.isAvailable(),
+                enabled: AutoPayService.isAvailable() && Boolean((subscription as any)?.autoPay?.enabled),
+                method: (subscription as any)?.autoPay?.method || null,
+                maxAmount: (subscription as any)?.autoPay?.maxAmount ? (subscription as any).autoPay.maxAmount / 100 : null,
+            },
             /** "Downgrade now" requests sent to super admin (newest first): pending one + recent decisions. */
             planChangeRequests: planChangeRequests.map((r: any) => ({
                 id: String(r._id),
@@ -1967,14 +2071,38 @@ export class PaymentService {
     /**
      * Formatted invoice / receipt data with tenant isolation.
      */
+    /** Gives a paid attempt the next number of the invoice series, if a series was set up before it was paid. */
+    private async assignInvoiceNumber(attempt: IPaymentAttemptDocument): Promise<void> {
+        if (attempt.invoiceNumber || !attempt.confirmedAt) return;
+        const invoiceNumber = await PlatformSettingsService.takeInvoiceNumber(attempt.confirmedAt);
+        if (!invoiceNumber) return;
+        await PaymentAttempt.updateOne({ attemptId: attempt.attemptId, invoiceNumber: null }, { $set: { invoiceNumber } });
+        attempt.invoiceNumber = invoiceNumber;
+    }
+
     async getInvoiceData(attemptId: string, companyId?: string, isSuperAdmin = false): Promise<any> {
         const attempt = await this.getAttemptById(attemptId, companyId, isSuperAdmin);
 
         const company = await Company.findById(attempt.companyId).lean();
         const plan = await Plan.findById(attempt.planId).lean();
 
+        const tax = attempt.taxSnapshot || null;
+
+        // Missing only if the server stopped right after the payment. The minute keeps this away from the normal path.
+        const paid = attempt.state === PaymentAttemptState.SUCCEEDED || attempt.state === PaymentAttemptState.REFUNDED;
+        if (paid && attempt.confirmedAt && Date.now() - +new Date(attempt.confirmedAt) > 60_000) await this.assignInvoiceNumber(attempt);
+
         return {
-            invoiceNumber: `INV-${attempt.attemptId.replace(/^att_/, '').toUpperCase()}`,
+            seller: {
+                name: tax?.sellerName || env.BILLING_SELLER_NAME,
+                address: tax ? tax.sellerAddress : env.BILLING_SELLER_ADDRESS || null,
+                gstin: tax?.gstin || null,
+            },
+            /** GST contained in the total; null when none applies, and the document is a plain receipt. */
+            tax: tax
+                ? { ratePercent: tax.ratePercent, taxableAmount: tax.taxableAmount / 100, taxAmount: tax.taxAmount / 100 }
+                : null,
+            invoiceNumber: attempt.invoiceNumber || `INV-${attempt.attemptId.replace(/^att_/, '').toUpperCase()}`,
             receiptNumber: attempt.attemptId,
             providerPaymentId: attempt.providerPaymentId,
             providerOrderId: attempt.providerOrderId,
@@ -1995,6 +2123,8 @@ export class PaymentService {
                     currency: attempt.currency,
                 },
             ],
+            /** Already taken off the amounts above. */
+            coupon: attempt.coupon ? { code: attempt.coupon.code, discount: attempt.coupon.discount / 100 } : null,
             totalAmount: attempt.amount / 100,
             currency: attempt.currency,
             refundDetails: attempt.refundId
@@ -2045,6 +2175,8 @@ export class PaymentService {
             'Refunded At',
             'Error Code',
             'Created At',
+            'Coupon',
+            'Coupon Discount',
         ].join(',');
 
         const escapeCSV = (val: any) => {
@@ -2072,6 +2204,8 @@ export class PaymentService {
                 escapeCSV(item.refundedAt ? new Date(item.refundedAt).toISOString() : ''),
                 escapeCSV(item.errorCode || ''),
                 escapeCSV(new Date(item.createdAt).toISOString()),
+                escapeCSV(item.coupon?.code || ''),
+                escapeCSV(item.coupon ? item.coupon.discount / 100 : ''),
             ].join(',')
         );
 

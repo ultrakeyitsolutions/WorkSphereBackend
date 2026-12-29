@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { env } from '../../../config/env';
 import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.service';
+import type { EmailTemplateUse } from '../../emails/email.service';
 import { NotificationRepository } from '../../notifications/notification.repository';
 import { SocketNotificationChannel } from '../../notifications/notification-socket.service';
 import type { INotification } from '../../notifications/notification.model';
@@ -54,6 +55,8 @@ export async function sendPlatformEmail(params: {
     footer?: string;
     companyId?: string | null;
     category: string;
+    /** The link of the email is added to `vars`. */
+    template?: EmailTemplateUse;
 }): Promise<{ sent: number; failed: number }> {
     const { html, text } = renderPlatformEmail(params);
     let sent = 0;
@@ -67,6 +70,7 @@ export async function sendPlatformEmail(params: {
                 text,
                 companyId: params.companyId ?? null,
                 category: params.category,
+                template: params.template && { ...params.template, vars: { link: absoluteUrl(params.actionUrl), ...params.template.vars } },
             });
             sent++;
         } catch (err) {

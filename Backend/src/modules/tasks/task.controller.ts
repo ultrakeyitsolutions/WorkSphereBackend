@@ -19,6 +19,7 @@ export const getTaskContext = async (req: AuthenticatedRequest, res: Response) =
             data: context
         });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'PROJECT_NOT_FOUND') {
             return res.status(404).json({ success: false, message: 'Project not found' });
         }
@@ -94,9 +95,10 @@ export const getTasksByProject = async (req: AuthenticatedRequest, res: Response
         const projectId = req.params.projectId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const tasks = await TaskService.getTasksByProject(projectId, companyId as string, req.query as any, userId);
+        const tasks = await TaskService.getTasksByProject(projectId, companyId as string, req.query as any, userId, req.user?.role);
         return res.status(200).json({ success: true, data: tasks });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'PERMISSION_DENIED') return res.status(403).json({ success: false, message: 'You do not have permission to access tasks for this project' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -109,9 +111,10 @@ export const getTaskById = async (req: AuthenticatedRequest, res: Response) => {
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const task = await TaskService.getTaskById(taskId, companyId as string, req.user?.userId);
+        const task = await TaskService.getTaskById(taskId, companyId as string, req.user?.userId, req.user?.role);
         return res.status(200).json({ success: true, data: task });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'PERMISSION_DENIED') return res.status(403).json({ success: false, message: "You're not a member of this task's project." });
@@ -126,9 +129,10 @@ export const updateTask = async (req: AuthenticatedRequest, res: Response) => {
         const taskId = req.params.taskId as string;
         if (!companyId || !userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const task = await TaskService.updateTask(taskId, req.body, companyId as string, userId as string);
+        const task = await TaskService.updateTask(taskId, req.body, companyId as string, userId as string, { role: req.user?.role });
         return res.status(200).json({ success: true, data: task });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'ASSIGNEE_NOT_IN_PROJECT') return res.status(400).json({ success: false, message: 'Assigned user is not part of the project' });
@@ -169,9 +173,10 @@ export const getTaskRecurrence = async (req: AuthenticatedRequest, res: Response
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const rule = await TaskService.getTaskRecurrence(taskId, companyId as string);
+        const rule = await TaskService.getTaskRecurrence(taskId, companyId as string, req.user?.userId);
         return res.status(200).json({ success: true, data: rule });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -184,9 +189,10 @@ export const updateTaskRecurrence = async (req: AuthenticatedRequest, res: Respo
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const rule = await TaskService.updateTaskRecurrence(taskId, req.body, companyId as string);
+        const rule = await TaskService.updateTaskRecurrence(taskId, req.body, companyId as string, req.user?.userId);
         return res.status(200).json({ success: true, data: rule });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'NOT_RECURRING') return res.status(400).json({ success: false, message: 'Task is not recurring' });
@@ -201,9 +207,10 @@ export const deleteTaskRecurrence = async (req: AuthenticatedRequest, res: Respo
         const taskId = req.params.taskId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        await TaskService.deleteTaskRecurrence(taskId, companyId as string);
+        await TaskService.deleteTaskRecurrence(taskId, companyId as string, req.user?.userId);
         return res.status(200).json({ success: true, message: 'Task recurrence deleted successfully' });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -220,6 +227,7 @@ export const cancelTask = async (req: AuthenticatedRequest, res: Response) => {
         const task = await TaskService.cancelTask(taskId, companyId as string, userId as string, req.body?.reason);
         return res.status(200).json({ success: true, message: 'Task cancelled successfully', data: task });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -260,9 +268,10 @@ export const getProjectMembers = async (req: AuthenticatedRequest, res: Response
         const projectId = req.params.projectId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const members = await TaskService.getProjectMembers(projectId, companyId as string);
+        const members = await TaskService.getProjectMembers(projectId, companyId as string, req.user?.userId);
         return res.status(200).json({ success: true, data: members });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
     }
@@ -277,6 +286,7 @@ export const getArchivedTasks = async (req: AuthenticatedRequest, res: Response)
         const result = await TaskService.getArchivedTasks(companyId as string, userId as string, req.query as any);
         return res.status(200).json({ success: true, data: result });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'PERMISSION_DENIED') return res.status(403).json({ success: false, message: 'You do not have permission to view archived tasks for this project' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -294,6 +304,7 @@ export const getArchivedTasksByProject = async (req: AuthenticatedRequest, res: 
         const result = await TaskService.getArchivedTasks(companyId as string, userId as string, query);
         return res.status(200).json({ success: true, data: result });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'PERMISSION_DENIED') return res.status(403).json({ success: false, message: 'You do not have permission to view archived tasks for this project' });
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -310,6 +321,7 @@ export const archiveTask = async (req: AuthenticatedRequest, res: Response) => {
         const result = await TaskService.archiveTask(taskId, companyId as string, userId as string);
         return res.status(200).json({ success: true, message: result.message, data: result });
     } catch (error: any) {
+        if (error?.statusCode === 403) return res.status(403).json({ success: false, message: error.message });
         if (error.message === 'TASK_NOT_FOUND') return res.status(404).json({ success: false, message: 'Task not found' });
         if (error.message === 'PROJECT_NOT_FOUND') return res.status(404).json({ success: false, message: 'Project not found' });
         if (error.message === 'TASK_ALREADY_ARCHIVED') return res.status(400).json({ success: false, message: 'Task is already archived' });

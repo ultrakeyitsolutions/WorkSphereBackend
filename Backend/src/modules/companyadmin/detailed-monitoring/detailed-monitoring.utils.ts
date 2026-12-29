@@ -1,6 +1,7 @@
 /**
  * Pure helpers for Detailed Monitoring (no database access, easy to test).
  */
+import { BreakEventLike, PairedBreak, pairBreaks, toMinutes } from '../../attendance/breaks/break.rules';
 import { TimezoneUtils } from '../../attendance/utils/timezone.utils';
 import { DetailedDateRangePreset, IResolvedRange } from './detailed-monitoring.types';
 
@@ -123,30 +124,15 @@ export function resolveRange(
     };
 }
 
-/** Pairs BREAK_START / BREAK_END events; an open break runs until `openUntil`. */
+/** Totals of the paired break events; an open break runs until `openUntil`. */
 export function sumBreakMinutes(
-    events: { type: string; timestamp: Date | string }[],
+    events: BreakEventLike[],
     openUntil: Date | null
-): { minutes: number; count: number; isOnBreak: boolean } {
-    let ms = 0;
-    let count = 0;
-    let open: number | null = null;
-    const sorted = [...events].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-    for (const ev of sorted) {
-        const t = new Date(ev.timestamp).getTime();
-        if (ev.type === 'BREAK_START') {
-            if (open === null) {
-                open = t;
-                count++;
-            }
-        } else if (ev.type === 'BREAK_END' && open !== null) {
-            ms += Math.max(0, t - open);
-            open = null;
-        }
-    }
-    const isOnBreak = open !== null;
-    if (open !== null && openUntil) ms += Math.max(0, openUntil.getTime() - open);
-    return { minutes: Math.round(ms / MS_PER_MIN), count, isOnBreak };
+): { minutes: number; count: number; isOnBreak: boolean; open: PairedBreak | null } {
+    const breaks = pairBreaks(events, openUntil);
+    const last = breaks[breaks.length - 1];
+    const open = last && !last.endedAt ? last : null;
+    return { minutes: toMinutes(breaks.reduce((sum, b) => sum + b.ms, 0)), count: breaks.length, isOnBreak: !!open, open };
 }
 
 /** Timeline cursor: "<occurredAt ms>_<id>" so paging follows the same order as the sort. */

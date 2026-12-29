@@ -33,6 +33,8 @@ import { Request } from 'express';
 import { AttendanceAdjustment } from '../attendance/attendance-adjustment.model';
 import { AttendanceAdjustmentService } from '../attendance/attendance-adjustment.service';
 import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
+import { WorkforceCalendarService } from '../calendar/workforce-calendar.service';
+import { BreakService } from '../attendance/breaks/break.service';
 import { AdjustmentStatus, AttendanceStatus } from '../attendance/attendance.types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -85,7 +87,9 @@ export class TimesheetService {
             companyId: new Types.ObjectId(companyId),
             userId: new Types.ObjectId(employeeId)
         }).lean();
-        if (!member) throw AppError.forbidden('EMPLOYEE_NOT_IN_COMPANY');
+        // A company admin's account belongs to the company without a membership record.
+        const belongs = member || (await User.exists({ _id: new Types.ObjectId(employeeId), companyId: new Types.ObjectId(companyId) }));
+        if (!belongs) throw AppError.forbidden('EMPLOYEE_NOT_IN_COMPANY');
         return employeeId;
     }
 
@@ -156,15 +160,16 @@ export class TimesheetService {
         };
     }
 
-    /** Active company members (stable order so pagination is consistent). */
+    /** Ids of everyone on the timesheet (stable order so pagination is consistent). */
     private static async getCompanyEmployeeIds(companyId: string, page: number, pageSize: number) {
-        const match: Record<string, unknown> = { companyId: new Types.ObjectId(companyId), status: 'ACTIVE' };
-        const [members, total] = await Promise.all([
-            CompanyMember.find(match).select('userId').sort({ _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean(),
-            CompanyMember.countDocuments(match)
-        ]);
-        const ids = [...new Set(members.filter(m => m.userId).map(m => m.userId.toString()))];
-        return { userIds: ids, total };
+        const ids = (await TimesheetService.listPeople(companyId)).map(p => p.id).sort();
+        return { userIds: ids.slice((page - 1) * pageSize, page * pageSize), total: ids.length };
+    }
+
+    /** Active staff, company admins included and clients left out: the same people as in the calendar and break reports. */
+    static async listPeople(companyId: string): Promise<{ id: string; name: string }[]> {
+        const people = await WorkforceCalendarService.listPeople(companyId, { kind: 'company', userId: '', employeeIds: null }, {});
+        return people.map(p => ({ id: p.id, name: p.name })).sort((a, b) => a.name.localeCompare(b.name));
     }
 
     /** Users with tracked time or task activity on a project inside the range. */
@@ -241,6 +246,7 @@ export class TimesheetService {
             TaskActivity.find(activityQuery).lean() as Promise<ITaskActivity[]>
         ]);
 
+        const breaks = await BreakService.breaksOf((attendanceDocs as any[]).map(a => a._id));
         const attendance = new Map<string, DayAttendance>();
         for (const a of attendanceDocs as any[]) {
             attendance.set(`${a.employeeId.toString()}|${a.date}`, {
@@ -250,6 +256,7 @@ export class TimesheetService {
                 workedMinutes: a.actual?.workedMinutes || 0,
                 scheduledMinutes: a.scheduled?.workingMinutes ?? null,
                 isEdited: a.source === 'ADJUSTMENT',
+                breaks: breaks.get(a._id.toString()) ?? [],
             });
         }
 
@@ -304,10 +311,17 @@ export class TimesheetService {
         const result = new Map<string, UserDayResult[]>();
         for (const userId of userIds) {
             const sessions = sessionsByUser.get(userId) ?? [];
+            // A night shift's breaks can fall on the next calendar day, so timers are checked against all of them.
+            const breaks = ctx.days.flatMap(day => {
+                const att = attendance.get(`${userId}|${day.date}`);
+                // A break nobody ended stops counting with its day.
+                const until = att?.checkOut ?? (day.end >= now ? now : day.end);
+                return (att?.breaks ?? []).map(b => ({ startedAt: b.startedAt, endedAt: b.endedAt ?? until }));
+            });
             const rows: UserDayResult[] = ctx.days.map(day => {
                 const att = attendance.get(`${userId}|${day.date}`) ?? null;
                 const dayActivities = activitiesByUserDay.get(`${userId}|${day.date}`) ?? [];
-                const metrics = TimesheetCalculatorService.calculateDayMetrics(att, sessions, day, now, isProjectFiltered);
+                const metrics = TimesheetCalculatorService.calculateDayMetrics(att, sessions, day, now, isProjectFiltered, breaks);
                 const anomalies = TimesheetCalculatorService.detectAnomalies(
                     metrics, att, sessions, dayActivities, day, now, isProjectFiltered
                 );
@@ -502,7 +516,7 @@ export class TimesheetService {
     }
 
     /**
-     * Compare two periods (one employee, or everyone when no employee is chosen).
+     * Compare two periods (one employee, or everyone when no employee is chosen), on one project when it is chosen.
      * percentageChange = (current − previous) / previous × 100, null when previous is 0.
      * For productivityScore the change is in percentage points.
      */
@@ -512,17 +526,19 @@ export class TimesheetService {
         role: string,
         currentPeriod: PeriodFilter,
         previousPeriod: PeriodFilter,
-        employeeId?: string
+        employeeId?: string,
+        projectId?: string
     ): Promise<ComparisonMetric[]> {
         const [currentCtx, previousCtx] = await Promise.all([
             TimesheetService.resolveRange(companyId, currentPeriod.startDate, currentPeriod.endDate),
             TimesheetService.resolveRange(companyId, previousPeriod.startDate, previousPeriod.endDate)
         ]);
-        const userIds = await TimesheetService.resolveUserScope(companyId, requestingUserId, role, currentCtx, employeeId);
 
         const totalsFor = async (ctx: RangeContext) => {
+            // Per period: with a project filter, different people can have worked on it before.
+            const userIds = await TimesheetService.resolveUserScope(companyId, requestingUserId, role, ctx, employeeId, projectId);
             if (!userIds.length) return TimesheetCalculatorService.zeroMetrics();
-            const perUser = await TimesheetService.computeUserDays(companyId, userIds, ctx, undefined, { withTimeline: false });
+            const perUser = await TimesheetService.computeUserDays(companyId, userIds, ctx, projectId, { withTimeline: false });
             const rows: ProductivityMetrics[] = [];
             perUser.forEach(list => list.forEach(r => rows.push(r.day)));
             return TimesheetCalculatorService.sumMetrics(rows);
@@ -566,14 +582,19 @@ export class TimesheetService {
             ...TimesheetService.sessionOverlapFilter(ctx)
         };
         if (targetUserId) query.userId = new Types.ObjectId(targetUserId);
+        if (filter.projectId) {
+            await TimesheetService.enforceProjectAccess(companyId, targetUserId ?? requestingUserId, role, filter.projectId);
+            query.projectId = new Types.ObjectId(filter.projectId);
+        }
         const sessions = (await TimeTracking.find(query).lean()) as ITimeTracking[];
 
         const now = new Date();
+        const breaksByUser = await TimesheetService.loadBreaks(companyId, [...new Set(sessions.map(s => s.userId.toString()))], ctx, now);
         const projectMs = new Map<string, number>();
         for (const s of sessions) {
             const pId = s.projectId?.toString();
             if (!pId) continue;
-            const { workMs } = TimesheetCalculatorService.clippedIntervalMs([s], ctx.start, ctx.end, now);
+            const { workMs } = TimesheetCalculatorService.clippedIntervalMs([s], ctx.start, ctx.end, now, breaksByUser.get(s.userId.toString()));
             if (workMs > 0) projectMs.set(pId, (projectMs.get(pId) ?? 0) + workMs);
         }
         if (!projectMs.size) return [];
@@ -591,6 +612,26 @@ export class TimesheetService {
                 percentageOfTrackedTime: TimesheetCalculatorService.safePercentage(projectMs.get(pId)!, totalMs)
             }))
             .sort((a, b) => b.totalHours - a.totalHours);
+    }
+
+    /** Breaks taken in the range, per user, so task time is counted the same way as in the table. */
+    private static async loadBreaks(companyId: string, userIds: string[], ctx: RangeContext, now: Date) {
+        const records = (await Attendance.find({
+            companyId: new Types.ObjectId(companyId),
+            employeeId: { $in: userIds.map(id => new Types.ObjectId(id)) },
+            date: { $gte: ctx.startStr, $lte: ctx.endStr }
+        }).select('employeeId date actual.lastCheckOut').lean()) as any[];
+        const breaks = await BreakService.breaksOf(records.map(a => a._id));
+        const dayEnds = new Map(ctx.days.map(d => [d.date, d.end]));
+        const byUser = new Map<string, { startedAt: Date; endedAt: Date }[]>();
+        for (const a of records) {
+            const dayEnd = dayEnds.get(a.date) ?? now;
+            const until = a.actual?.lastCheckOut ? new Date(a.actual.lastCheckOut) : dayEnd >= now ? now : dayEnd;
+            const list = byUser.get(a.employeeId.toString()) ?? [];
+            for (const b of breaks.get(a._id.toString()) ?? []) list.push({ startedAt: b.startedAt, endedAt: b.endedAt ?? until });
+            byUser.set(a.employeeId.toString(), list);
+        }
+        return byUser;
     }
 
     /** Chronological timeline for one user on one (company-local) date. */
@@ -849,7 +890,9 @@ export class TimesheetService {
                 status: attendance.status === AttendanceStatus.ABSENT ? AttendanceStatus.PRESENT : attendance.status,
                 firstCheckIn: checkIn,
                 lastCheckOut: checkOut,
-                workedMinutes: checkOut ? AttendanceCalculationService.calculateWorkedMinutes(checkIn, checkOut, 0) : 0,
+                workedMinutes: checkOut
+                    ? AttendanceCalculationService.calculateWorkedMinutes(checkIn, checkOut, await BreakService.minutesBetween(attendance._id, checkIn, checkOut))
+                    : 0,
             },
             reason: data.reason.trim(),
             requestedBy: new Types.ObjectId(adminId),

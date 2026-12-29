@@ -1,4 +1,5 @@
 import { Document, Types } from 'mongoose';
+import type { BreakType } from './breaks/break.rules';
 
 // ─── Attendance Primary Status Enum ──────────────────────────────────────────
 export enum AttendanceStatus {
@@ -104,6 +105,17 @@ export interface IAttendanceOffDayWork {
     holidayName?: string | null;
 }
 
+/** The break running right now. Claimed atomically, so nobody can be on two breaks at once. */
+export interface IActiveBreak {
+    /** The BREAK_START event of this break. */
+    startEventId: Types.ObjectId;
+    startedAt: Date;
+    type: BreakType | null;
+    limitMinutes: number | null;
+    /** Task timer this break paused; it starts again when work resumes. */
+    pausedTaskId?: Types.ObjectId | null;
+}
+
 // ─── Attendance Document Interface ───────────────────────────────────────────
 export interface IAttendanceDocument extends Document {
     _id: Types.ObjectId;
@@ -119,6 +131,7 @@ export interface IAttendanceDocument extends Document {
     leave: IAttendanceLeaveDetails;
     holiday: IAttendanceHolidayDetails;
     offDayWork?: IAttendanceOffDayWork;
+    activeBreak?: IActiveBreak | null;
     source: string; // 'WEB' | 'MOBILE' | 'BIOMETRIC' | 'API' | 'AUTO' | 'ADJUSTMENT'
     punchStatus?: PunchStatus;
     checkoutStatus?: CheckoutStatus;
@@ -302,12 +315,8 @@ export interface CheckOutDto {
         address?: string;
     };
     notes?: string;
-}
-
-export interface BreakEventDto {
-    timestamp?: Date | string;
-    source?: string;
-    notes?: string;
+    /** Confirms ending a break that is still running. */
+    endBreak?: boolean;
 }
 
 export interface ApplyLeaveDto {
@@ -332,6 +341,8 @@ export interface CreateHolidayDto {
 }
 
 export interface RequestAdjustmentDto {
+    /** Whose day; only an admin may name someone else. */
+    employeeId?: string;
     attendanceId: string;
     date: string; // "YYYY-MM-DD"
     status?: AttendanceStatus;

@@ -1,10 +1,13 @@
 import { applyLeaveSchema } from '../companyadmin/leave/leave-admin.validator';
 import { Router } from 'express';
 import { AttendanceController } from './attendance.controller';
+import { adjustBreakSchema, BreakController, breakPolicySchema } from './breaks/break.controller';
 import { authenticate } from '../../middleware/auth.middleware';
 import { authorizeRoles } from '../../middleware/authorization.middleware';
 import { validateRequest } from '../../middleware/validateRequest';
 import { requireFeature } from '../../middleware/entitlement.middleware';
+import { requireCompanyFeature } from '../../middleware/feature-toggle.middleware';
+import { requireAttendanceAccess } from './attendance-access';
 import {
     lateArrivalsQuerySchema,
     companyAttendanceRecordsQuerySchema,
@@ -16,15 +19,21 @@ import {
     optionalHolidayPickSchema,
     compOffReviewSchema,
 } from './attendance.validator';
+import { AttendanceGeofenceController } from './geofence/attendance-geofence.controller';
+import {
+    updateGeofenceSettingsSchema,
+    createAttendanceLocationSchema,
+    updateAttendanceLocationSchema,
+    setAttendanceLocationStatusSchema,
+    attendanceLocationIdSchema,
+} from './geofence/attendance-geofence.validator';
 
 const router = Router();
 
-// Authentication guard for all company attendance routes.
-// Role-based authorization is applied per-route below so that employee
-// self-service routes (check-in/out, status, today, history, adjustments,
-// leaves) remain accessible while company-admin analytics routes stay
-// restricted to COMPANY_ADMIN / Admin / SUPER_ADMIN.
+// Signed in, with the Attendance module (Leave for leave and comp-off; holidays are open).
+// Company-wide data and decisions are also restricted to admins, per route below.
 router.use(authenticate);
+router.use(requireAttendanceAccess);
 
 const adminOnly = authorizeRoles('COMPANY_ADMIN', 'Admin', 'SUPER_ADMIN');
 
@@ -95,7 +104,7 @@ router.post('/admin/finalize', adminOnly, AttendanceController.finalizeDailyAtte
 /**
  * ── Adjustments Endpoints ──
  */
-router.post('/adjustments', AttendanceController.requestAdjustment);
+router.post('/adjustments', requireCompanyFeature('enableAttendanceAdjustments'), AttendanceController.requestAdjustment);
 router.get('/adjustments', AttendanceController.getAdjustments);
 router.patch('/admin/adjustments/:id/approve', adminOnly, AttendanceController.approveAdjustment);
 router.patch('/admin/adjustments/:id/reject', adminOnly, AttendanceController.rejectAdjustment);
@@ -146,9 +155,40 @@ router.get('/reports/weekly', adminOnly, AttendanceController.getWeeklyReport);
 router.get('/reports/monthly', adminOnly, AttendanceController.getMonthlyReport);
 router.get('/reports/employee/:employeeId', adminOnly, AttendanceController.getEmployeeReport);
 
+// ─── Location-based attendance (geofencing) ──────────────────────────────────
+// Employees read only whether a location is needed for check-in/check-out (no coordinates).
+// Managing locations is a Company Admin setting (same adminOnly guard as holidays and reports).
+router.get('/geofence/config', AttendanceGeofenceController.getPunchConfig);
+router.get('/geofence/settings', adminOnly, AttendanceGeofenceController.getSettings);
+router.put('/geofence/settings', adminOnly, validateRequest(updateGeofenceSettingsSchema), AttendanceGeofenceController.updateSettings);
+router.get('/geofence/assignment-options', adminOnly, AttendanceGeofenceController.getAssignmentOptions);
+router.get('/geofence/locations', adminOnly, AttendanceGeofenceController.listLocations);
+router.post('/geofence/locations', adminOnly, validateRequest(createAttendanceLocationSchema), AttendanceGeofenceController.createLocation);
+router.get('/geofence/locations/:id', adminOnly, validateRequest(attendanceLocationIdSchema), AttendanceGeofenceController.getLocation);
+router.put('/geofence/locations/:id', adminOnly, validateRequest(updateAttendanceLocationSchema), AttendanceGeofenceController.updateLocation);
+router.patch('/geofence/locations/:id/status', adminOnly, validateRequest(setAttendanceLocationStatusSchema), AttendanceGeofenceController.setLocationStatus);
+router.delete('/geofence/locations/:id', adminOnly, validateRequest(attendanceLocationIdSchema), AttendanceGeofenceController.deleteLocation);
+
+// ─── Breaks ──────────────────────────────────────────────────────────────────
+// History and report: admins see the company, managers their team, everyone else themselves.
+router.get('/breaks', BreakController.getHistory);
+router.get('/breaks/report', BreakController.getReport);
+router.get('/breaks/options', BreakController.getOptions);
+router.get('/breaks/policy', BreakController.getPolicy);
+router.put('/breaks/policy', adminOnly, validateRequest(breakPolicySchema), BreakController.updatePolicy);
+router.patch('/breaks/:id', adminOnly, validateRequest(adjustBreakSchema), BreakController.adjust);
+
+/**
+ * @route   GET /api/v1/company/attendance/status
+ * @desc    The signed-in member's current attendance status (web and mobile headers call this path).
+ *          ORG 12.1J: it was missing here, so `/:attendanceId` answered 400 "Invalid attendance ID
+ *          format" on every page. Same handler and module check as GET /api/v1/attendance/status.
+ */
+router.get('/status', AttendanceController.getCurrentStatus);
+
 /**
  * @route   GET /api/v1/company/attendance/:attendanceId
- * @desc    Authorized attendance record detail (MUST be after all named routes)
+ * @desc    Attendance record detail: own record, a manager's team member, or any for admins (MUST be after all named routes)
  */
 router.get('/:attendanceId', AttendanceController.getCompanyAttendanceRecordById);
 

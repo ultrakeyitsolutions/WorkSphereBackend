@@ -26,6 +26,7 @@ export interface ITaskActivity extends Document {
         duration: number;
         mimeType: string;
         size: number;
+        fileId?: string;
     };
     video?: {
         url: string;
@@ -33,6 +34,7 @@ export interface ITaskActivity extends Document {
         duration: number;
         mimeType: string;
         size: number;
+        fileId?: string;
     };
     attachments?: Array<{
         fileId?: string;
@@ -65,14 +67,16 @@ const taskActivitySchema = new Schema<ITaskActivity>(
             storageKey: { type: String },
             duration: { type: Number },
             mimeType: { type: String },
-            size: { type: Number }
+            size: { type: Number },
+            fileId: { type: String }
         },
         video: {
             url: { type: String },
             storageKey: { type: String },
             duration: { type: Number },
             mimeType: { type: String },
-            size: { type: Number }
+            size: { type: Number },
+            fileId: { type: String }
         },
         attachments: [
             {

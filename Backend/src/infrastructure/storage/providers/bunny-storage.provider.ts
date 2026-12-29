@@ -350,6 +350,8 @@ export class BunnyStorageProvider implements StorageProvider {
 
         const reqHeaders: Record<string, string> = {
             AccessKey: this.config.accessKey,
+            // The bytes as stored: a compressed answer would not match its Content-Length.
+            'Accept-Encoding': 'identity',
         };
         if (range) {
             reqHeaders['Range'] = range;
@@ -373,7 +375,7 @@ export class BunnyStorageProvider implements StorageProvider {
             statusCode: response.status,
             headers: {
                 'content-type': response.headers.get('content-type') || 'video/mp4',
-                'content-length': response.headers.get('content-length') || undefined,
+                'content-length': response.headers.get('content-encoding') ? undefined : response.headers.get('content-length') || undefined,
                 'content-range': response.headers.get('content-range') || undefined,
                 'accept-ranges': response.headers.get('accept-ranges') || 'bytes',
                 'etag': response.headers.get('etag') || undefined,

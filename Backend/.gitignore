@@ -80,3 +80,6 @@ node_modules/
 **/node_modules/
 .vitest-cache/
 **/.vitest-cache/
+
+# ORG 12.1A isolated local environment (disposable state, logs, outbox)
+.isolated/

@@ -89,16 +89,16 @@ describe('Super Admin account status', () => {
 
     it('active Super Admin passes', async () => {
         mockUser({ _id: userId, isActive: true, status: 'ACTIVE', role: { name: 'SUPER_ADMIN' } });
-        expect(await SuperAdminStatusService.isActive(userId)).toBe(true);
+        expect(await SuperAdminStatusService.getActive(userId)).not.toBeNull();
     });
 
     it('deactivated, suspended or missing Super Admin is refused', async () => {
         mockUser({ _id: userId, isActive: false, status: 'ACTIVE' });
-        expect(await SuperAdminStatusService.isActive(userId)).toBe(false);
+        expect(await SuperAdminStatusService.getActive(userId)).toBeNull();
         mockUser({ _id: userId, isActive: true, status: 'SUSPENDED' });
-        expect(await SuperAdminStatusService.isActive(userId)).toBe(false);
+        expect(await SuperAdminStatusService.getActive(userId)).toBeNull();
         mockUser(null);
-        expect(await SuperAdminStatusService.isActive(userId)).toBe(false);
+        expect(await SuperAdminStatusService.getActive(userId)).toBeNull();
     });
 });
 

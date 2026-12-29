@@ -51,7 +51,8 @@ export const comparisonQuerySchema = z.object({
         currentEnd:    dateStringSchema,
         previousStart: dateStringSchema,
         previousEnd:   dateStringSchema,
-        employeeId:    optionalObjectId
+        employeeId:    optionalObjectId,
+        projectId:     optionalObjectId
     }).refine(data => data.currentStart <= data.currentEnd, {
         message: 'currentStart must be on or before currentEnd',
         path: ['currentStart']
@@ -67,7 +68,8 @@ export const projectDistributionQuerySchema = z.object({
     query: z.object({
         startDate:  dateStringSchema,
         endDate:    dateStringSchema,
-        employeeId: optionalObjectId
+        employeeId: optionalObjectId,
+        projectId:  optionalObjectId
     }).refine(data => data.startDate <= data.endDate, {
         message: 'startDate must be on or before endDate',
         path: ['startDate']

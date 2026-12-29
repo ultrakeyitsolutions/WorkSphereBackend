@@ -3,7 +3,8 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { FileService } from './file.service';
 import { sendSuccess, sendError } from '../../utils/response';
 import { FileContextType } from './file.types';
-import { generateStreamToken } from '../../utils/tokens';
+import { generateStreamToken, streamTokenTtlSeconds } from '../../utils/tokens';
+import { ConversationAccessService } from '../chat/conversation-access';
 
 export class FileController {
     /**
@@ -29,6 +30,12 @@ export class FileController {
             const contextType = (req.body.contextType || 'OTHER').toUpperCase() as FileContextType;
             const contextId = req.body.contextId;
             const folder = req.body.folder;
+
+            // A file placed in a conversation can be opened by everyone there: only its own people may add one.
+            if (contextId && companyId && !isSuperAdmin && (contextType === 'CHAT' || contextType === 'MESSAGE')) {
+                const { conversation, access } = await ConversationAccessService.open(contextId, { userId, companyId: String(companyId) }).catch(() => ({ conversation: null, access: null }));
+                if (!conversation || !access?.canPost) return sendError(res, 'You cannot add files to this conversation', 403);
+            }
 
             const uploadedFile = await FileService.upload({
                 file,
@@ -105,8 +112,10 @@ export class FileController {
                 role: req.user.role,
             });
 
-            // If caller requests json or specifies redirect=false, return JSON with signed URL and metadata for programmatic progress download
-            const acceptsJson = req.headers.accept?.includes('application/json');
+            // JSON only for a caller that wants nothing else. axios and other clients send
+            // "application/json, text/plain, */*" by default: they are asking for the file itself.
+            const accept = req.headers.accept || '';
+            const acceptsJson = accept.includes('application/json') && !accept.includes('*/*');
             const redirectFalse = req.query.redirect === 'false';
             const redirectTrue = req.query.redirect === 'true';
 
@@ -159,6 +168,10 @@ export class FileController {
                 sendError(res, 'You are not authorized to download this file', 403);
                 return;
             }
+            if (error.message === 'FILE_MISSING_IN_STORAGE') {
+                sendError(res, 'This file is no longer in storage', 404);
+                return;
+            }
             sendError(res, error.message || 'Failed to download file', 500);
         }
     }
@@ -198,6 +211,10 @@ export class FileController {
                 sendError(res, 'You are not authorized to stream this file', 403);
                 return;
             }
+            if (error.message === 'FILE_MISSING_IN_STORAGE') {
+                sendError(res, 'This file is no longer in storage', 404);
+                return;
+            }
             sendError(res, error.message || 'Failed to stream media', 500);
         }
     }
@@ -227,6 +244,7 @@ export class FileController {
             return sendSuccess(res, 'Stream URL resolved successfully', {
                 fileId: file._id,
                 streamUrl,
+                expiresInSeconds: streamTokenTtlSeconds(),
                 directUrl,
                 fileName: file.originalName,
                 mimeType: file.mimeType,

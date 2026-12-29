@@ -28,11 +28,13 @@ import { Company } from '../src/modules/super-admin/companies/company.model';
 import { User } from '../src/modules/users/user.model';
 import companySettingsRouter from '../src/modules/companyadmin/settings/company-settings.routes';
 import { authenticate } from '../src/middleware/auth.middleware';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 
 // Mock DB Models
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/companyadmin/settings/company-settings.model', () => ({
@@ -171,6 +173,8 @@ describe('Company Theme Customization Backend', () => {
                 role: { name: 'COMPANY_ADMIN' },
             }),
         } as any);
+
+        mockCompanyMembers(CompanyMember);
 
         vi.mocked(Company.findById).mockResolvedValue({
             _id: new Types.ObjectId(companyAId),

@@ -1,6 +1,4 @@
 import { Types, PipelineStage } from 'mongoose';
-import { LiveSignal } from '../companyadmin/live-monitoring/services/live-signal.service';
-import { MonitoringEventType } from '../companyadmin/live-monitoring/live-monitoring.types';
 import { AppError } from '../../utils/AppError';
 import { Attendance } from './attendance.model';
 import { AttendanceEvent } from './attendance-event.model';
@@ -12,10 +10,8 @@ import {
     PunchStatus,
     CheckInDto,
     CheckOutDto,
-    BreakEventDto,
     CalendarQueryDto,
     AttendanceSummaryQueryDto,
-    AdminAttendanceListQueryDto,
     CompanyAttendanceSummaryQueryDto,
     LateArrivalsQueryDto,
     CompanyAttendanceRecordsQueryDto,
@@ -34,6 +30,9 @@ import { CompOffService } from './comp-off.service';
 import { HolidayResolver } from './holiday-resolver';
 import { isScheduledWorkingDay } from '../shifts/work-schedule';
 import { EmployeeShiftAssignmentService } from '../shifts/employee-shift-assignment.service';
+import { AttendanceGeofenceService } from './geofence/attendance-geofence.service';
+import { BREAK_ERRORS, BreakService } from './breaks/break.service';
+import { breakMinutesWithin, breakPhrase, pairBreaks } from './breaks/break.rules';
 
 export class AttendanceService {
     /**
@@ -50,6 +49,10 @@ export class AttendanceService {
         const employeeObjId = new Types.ObjectId(employeeId);
         // Authoritative server-generated timestamp
         const punchTime = new Date();
+        // Location-based attendance check runs alongside the lookups below; it is awaited before
+        // anything is written. `.catch` only marks the rejection handled if we return early.
+        const geofencePending = AttendanceGeofenceService.validatePunch(companyId, employeeId, dto.location);
+        geofencePending.catch(() => undefined);
 
         // 1. Resolve company timezone
         const timezone = await TimezoneUtils.getCompanyTimezone(companyId);
@@ -99,6 +102,10 @@ export class AttendanceService {
             }
             throw AppError.conflict('An active check-in session is already open for today.');
         }
+
+        // 5b. Location-based attendance: when enabled, the punch must be inside an authorized
+        // location. Null (no change in behaviour) when geofencing is off for the company.
+        const geofence = await geofencePending;
 
         // 6. Calculate Lateness (only if shift is assigned)
         const { lateMinutes, punchStatus } = isAssigned && scheduledStartTime
@@ -196,11 +203,12 @@ export class AttendanceService {
             source: dto.source || reqInfo?.source || 'WEB',
             deviceId: dto.deviceId || reqInfo?.deviceId || null,
             ipAddress: reqInfo?.ip || null,
-            location: dto.location || {},
+            location: geofence ? geofence.location : dto.location || {},
             metadata: {
                 punchStatus,
                 lateMinutes,
                 cycleDate,
+                ...(geofence ? { geofence: geofence.verdict } : {}),
             },
         });
 
@@ -259,6 +267,10 @@ export class AttendanceService {
         const employeeObjId = new Types.ObjectId(employeeId);
         // Authoritative server-generated timestamp
         const punchTime = new Date();
+        // Location-based attendance check runs alongside the lookups below; it is awaited before
+        // anything is written. `.catch` only marks the rejection handled if we return early.
+        const geofencePending = AttendanceGeofenceService.validatePunch(companyId, employeeId, dto.location);
+        geofencePending.catch(() => undefined);
 
         const timezone = await TimezoneUtils.getCompanyTimezone(companyId);
 
@@ -293,29 +305,22 @@ export class AttendanceService {
             throw AppError.badRequest('Check-out timestamp cannot be earlier than check-in timestamp.');
         }
 
-        // Calculate break minutes from recorded break events
-        const breakEvents = await AttendanceEvent.find({
-            attendanceId: attendance._id,
-            companyId: companyObjId,
-            type: { $in: [AttendanceEventType.BREAK_START, AttendanceEventType.BREAK_END] },
-        })
-            .sort({ timestamp: 1 })
-            .lean();
+        // Location-based attendance: same rule as check-in (null when geofencing is off).
+        const geofence = await geofencePending;
 
-        let breakMinutes = 0;
-        let activeBreakStart: Date | null = null;
-        for (const ev of breakEvents) {
-            if (ev.type === AttendanceEventType.BREAK_START) {
-                activeBreakStart = ev.timestamp;
-            } else if (ev.type === AttendanceEventType.BREAK_END && activeBreakStart) {
-                const diff = Math.max(0, Math.round((ev.timestamp.getTime() - activeBreakStart.getTime()) / (60 * 1000)));
-                breakMinutes += diff;
-                activeBreakStart = null;
-            }
+        // A running break is ended by checking out, but only when that was confirmed.
+        const openBreak = await BreakService.openBreak(attendance);
+        if (openBreak && !dto.endBreak) {
+            throw AppError.conflict(
+                `You are on ${breakPhrase(openBreak.type)}. Resume work first, or confirm that checking out ends the break.`,
+                { code: BREAK_ERRORS.ACTIVE }
+            );
         }
-        if (activeBreakStart) {
-            breakMinutes += Math.max(0, Math.round((punchTime.getTime() - activeBreakStart.getTime()) / (60 * 1000)));
+        if (openBreak) {
+            await BreakService.closeForCheckOut(attendance, punchTime, dto.source || reqInfo?.source);
+            attendance.activeBreak = null;
         }
+        const breakMinutes = await BreakService.minutesBetween(attendance._id, attendance.actual.firstCheckIn, punchTime);
 
         // Calculate early departure / overtime metrics
         const { earlyLeaveMinutes, overtimeMinutes, checkoutStatus } =
@@ -363,7 +368,18 @@ export class AttendanceService {
         attendance.isFinalized = true;
         if (dto.notes) attendance.notes = dto.notes;
 
-        await attendance.save();
+        // A break started, or a second check-out, in this very moment must not be overwritten.
+        attendance.$where = { activeBreak: null, 'actual.lastCheckOut': null };
+        try {
+            await attendance.save();
+        } catch (err: any) {
+            if (err?.name === 'DocumentNotFoundError' || err?.name === 'VersionError') {
+                throw AppError.conflict('Your attendance has just changed on another device. Please try again.');
+            }
+            throw err;
+        } finally {
+            attendance.$where = undefined as any;
+        }
 
         // Worked on a day off → comp-off credit (pending approval), sized by the shift's thresholds
         CompOffService.recordFromAttendance(companyId, attendance, shiftResolution.shift).catch((err) =>
@@ -380,12 +396,14 @@ export class AttendanceService {
             source: dto.source || reqInfo?.source || 'WEB',
             deviceId: dto.deviceId || reqInfo?.deviceId || null,
             ipAddress: reqInfo?.ip || null,
-            location: dto.location || {},
+            location: geofence ? geofence.location : dto.location || {},
             metadata: {
                 workedMinutes,
+                breakMinutes,
                 checkoutStatus,
                 earlyLeaveMinutes,
                 overtimeMinutes,
+                ...(geofence ? { geofence: geofence.verdict } : {}),
             },
         });
 
@@ -402,94 +420,6 @@ export class AttendanceService {
                 date: shiftResolution.cycleDate,
             },
         });
-
-        return { attendance, event };
-    }
-
-    /**
-     * Record Break Start / Break End event
-     */
-    static async recordBreak(
-        companyId: string,
-        employeeId: string,
-        type: AttendanceEventType.BREAK_START | AttendanceEventType.BREAK_END,
-        dto: BreakEventDto = {},
-        reqInfo?: { ip?: string; source?: string }
-    ) {
-        const companyObjId = new Types.ObjectId(companyId);
-        const employeeObjId = new Types.ObjectId(employeeId);
-        const punchTime = dto.timestamp ? new Date(dto.timestamp) : new Date();
-
-        const timezone = await TimezoneUtils.getCompanyTimezone(companyId);
-        const shiftResolution = await AttendanceCalculationService.resolveShiftSchedule(
-            companyId,
-            employeeId,
-            punchTime,
-            timezone
-        );
-
-        const attendance = await Attendance.findOne({
-            companyId: companyObjId,
-            employeeId: employeeObjId,
-            date: shiftResolution.cycleDate,
-        });
-
-        if (!attendance) {
-            throw AppError.conflict('No active attendance record found for today.');
-        }
-
-        const event = await AttendanceEvent.create({
-            companyId: companyObjId,
-            employeeId: employeeObjId,
-            attendanceId: attendance._id,
-            type,
-            timestamp: punchTime,
-            source: dto.source || reqInfo?.source || 'WEB',
-        });
-
-        LiveSignal.activity({
-            companyId,
-            employeeId,
-            eventType: type === AttendanceEventType.BREAK_START ? MonitoringEventType.BREAK_STARTED : MonitoringEventType.BREAK_ENDED,
-            summary: (n) => (type === AttendanceEventType.BREAK_START ? `${n} started a break` : `${n} is back from a break`),
-        });
-
-        // Trigger Break Time Compliance Escalation if break concluded and duration exceeds limit
-        if (type === AttendanceEventType.BREAK_END) {
-            AttendanceEvent.findOne({
-                attendanceId: attendance._id,
-                type: AttendanceEventType.BREAK_START,
-                timestamp: { $lt: punchTime },
-            })
-                .sort({ timestamp: -1 })
-                .lean()
-                .then((lastStart) => {
-                    if (lastStart) {
-                        const breakDurationMins = Math.round(
-                            (punchTime.getTime() - new Date(lastStart.timestamp).getTime()) / 60000
-                        );
-                        if (breakDurationMins > 60) {
-                            EscalationEngine.getInstance().publishEvent({
-                                companyId,
-                                employeeId,
-                                category: EscalationCategory.BREAK_TIME_EXCEEDED,
-                                sourceModule: EscalationSourceModule.ATTENDANCE,
-                                sourceRecordId: event._id.toString(),
-                                eventTimestamp: punchTime,
-                                expectedValue: 'Max 60m break',
-                                actualValue: `${breakDurationMins}m break`,
-                                violationDuration: breakDurationMins - 60,
-                                metadata: {
-                                    attendanceId: attendance._id.toString(),
-                                    breakDurationMinutes: breakDurationMins,
-                                },
-                                idempotencyKey: `break_exceeded_${event._id.toString()}`,
-                            }).catch(() => {});
-                        }
-                    }
-                })
-                .catch(() => {});
-        }
 
         return { attendance, event };
     }
@@ -543,6 +473,9 @@ export class AttendanceService {
             shift: shiftResolution.shift,
             attendance: attendance || null,
             events,
+            // The server's clock, so a device with a wrong clock still shows the right break timer.
+            serverTime: new Date(),
+            breaks: await BreakService.today(attendance),
             holiday: dayHoliday
                 ? { id: dayHoliday._id, name: dayHoliday.name, type: dayHoliday.type, isHalfDay: dayHoliday.isHalfDay, halfDayPeriod: dayHoliday.halfDayPeriod }
                 : null,
@@ -746,6 +679,11 @@ export class AttendanceService {
                 });
             }
 
+            const dayBreaks = pairBreaks(attEvents, null);
+            const breakMinutes = att?.actual?.firstCheckIn
+                ? breakMinutesWithin(dayBreaks, new Date(att.actual.firstCheckIn), att.actual.lastCheckOut ? new Date(att.actual.lastCheckOut) : dayBreaks.at(-1)?.endedAt || new Date(att.actual.firstCheckIn))
+                : 0;
+
             // Compute real penalties
             const lateMinutes = att?.metrics?.lateMinutes || 0;
             const gracePeriodMinutes = att?.scheduled?.gracePeriodMinutes ?? activeShift?.gracePeriodMinutes ?? 0;
@@ -870,6 +808,8 @@ export class AttendanceService {
                 checkIn: att?.actual?.firstCheckIn || null,
                 checkOut: att?.actual?.lastCheckOut || null,
                 workedMinutes,
+                breakMinutes,
+                breakCount: dayBreaks.length,
                 lateMinutes,
                 earlyLeaveMinutes,
                 overtimeMinutes,
@@ -1001,112 +941,6 @@ export class AttendanceService {
             totalWorkedMinutes,
             totalOvertimeMinutes,
             attendancePercentage,
-        };
-    }
-
-    /**
-     * GET /api/admin/attendance
-     * Admin Dashboard: Paginated list of summarized employee rows for a date.
-     */
-    static async getAdminAttendanceList(
-        companyId: string,
-        query: AdminAttendanceListQueryDto
-    ) {
-        const companyObjId = new Types.ObjectId(companyId);
-        const timezone = await TimezoneUtils.getCompanyTimezone(companyId);
-        const targetDate = query.date || TimezoneUtils.formatDateInTimezone(new Date(), timezone);
-
-        const page = Math.max(1, Number(query.page) || 1);
-        const limit = Math.min(100, Math.max(1, Number(query.limit) || 20));
-        const skip = (page - 1) * limit;
-
-        // 1. Fetch active company members with search / department filter
-        const memberMatch: Record<string, any> = {
-            companyId: companyObjId,
-            status: 'ACTIVE',
-        };
-
-        if (query.employeeId) {
-            memberMatch.userId = new Types.ObjectId(query.employeeId);
-        }
-
-        const [members, totalMembers] = await Promise.all([
-            CompanyMember.find(memberMatch)
-                .skip(skip)
-                .limit(limit)
-                .populate('userId', 'name email avatar status')
-                .populate('roleId', 'name displayName')
-                .populate('designationId', 'title')
-                .lean(),
-            CompanyMember.countDocuments(memberMatch),
-        ]);
-
-        const employeeIds = members.map((m) => m.userId?._id).filter(Boolean);
-
-        // 2. Fetch Attendance for targetDate for these employees
-        const attendanceRecords = await Attendance.find({
-            companyId: companyObjId,
-            employeeId: { $in: employeeIds },
-            date: targetDate,
-        })
-            .populate('shiftId', 'name code startTime endTime')
-            .lean();
-
-        const attendanceMap = new Map<string, any>();
-        attendanceRecords.forEach((att) => attendanceMap.set(att.employeeId.toString(), att));
-
-        // 3. Resolve Holiday for targetDate
-        const holiday = await AttendanceCalculationService.resolveHoliday(companyId, targetDate);
-
-        // 4. Build summarized rows
-        const rows = members.map((m) => {
-            const empUser: any = m.userId || {};
-            const empIdStr = empUser._id?.toString() || '';
-            const att = attendanceMap.get(empIdStr);
-
-            let status = att?.status || AttendanceStatus.PENDING;
-            if (!att && holiday) {
-                status = AttendanceStatus.HOLIDAY;
-            }
-
-            const workedHours = att?.actual?.workedMinutes
-                ? Math.round((att.actual.workedMinutes / 60) * 100) / 100
-                : 0;
-
-            return {
-                employee: {
-                    id: empIdStr,
-                    name: empUser.name || 'Unknown',
-                    email: empUser.email || '',
-                    avatar: empUser.avatar || null,
-                    role: (m.roleId as any)?.name || 'EMPLOYEE',
-                    designation: (m.designationId as any)?.title || 'Member',
-                },
-                date: targetDate,
-                status,
-                shift: att?.shiftId || null,
-                checkIn: att?.actual?.firstCheckIn || null,
-                checkOut: att?.actual?.lastCheckOut || null,
-                workedHours,
-                lateMinutes: att?.metrics?.lateMinutes || 0,
-                earlyLeaveMinutes: att?.metrics?.earlyLeaveMinutes || 0,
-                punchStatus: att?.punchStatus || 'ON_TIME',
-            };
-        });
-
-        // Filter by status if query parameter specified
-        const filteredRows = query.status ? rows.filter((r) => r.status === query.status) : rows;
-
-        return {
-            date: targetDate,
-            timezone,
-            employees: filteredRows,
-            pagination: {
-                total: totalMembers,
-                page,
-                limit,
-                pages: Math.ceil(totalMembers / limit),
-            },
         };
     }
 

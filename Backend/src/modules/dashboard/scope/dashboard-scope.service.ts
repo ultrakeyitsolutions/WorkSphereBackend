@@ -4,6 +4,8 @@ import { AppError } from '../../../utils/AppError';
 import { Company } from '../../super-admin/companies/company.model';
 import { User } from '../../users/user.model';
 import { UserService } from '../../users/user.service';
+import { CompanyActorService } from '../../access-control/actor.service';
+import { dropConfidentialReachedThroughTeams } from '../../access-control/confidential-projects';
 import { Project, ProjectTeamMember, ProjectInCharge } from '../../companyadmin/projects/project.model';
 import { Team } from '../../teams/team.model';
 import { DashboardQueryDto, DashboardScopeContext, DashboardScopeType } from '../dashboard.types';
@@ -42,7 +44,7 @@ export class DashboardScopeService {
         // 2. Fetch User & Company Docs for Timezone and Role Validation
         const [companyDoc, userDoc] = await Promise.all([
             Company.findById(companyId).select('timezone').lean(),
-            User.findById(userId).select('timezone grantedPermissions revokedPermissions role').populate('role', 'name').lean(),
+            User.findById(userId).select('timezone grantedPermissions revokedPermissions role companyId').populate('role', 'name').lean(),
         ]);
 
         if (!userDoc) {
@@ -50,7 +52,12 @@ export class DashboardScopeService {
         }
 
         const roleObj = (userDoc as any).role;
-        const roleName = (typeof roleObj === 'string' ? roleObj : roleObj?.name || requester.role || '').toUpperCase();
+        const accountRole: string = typeof roleObj === 'string' ? roleObj : roleObj?.name || requester.role || '';
+        const companyRole = await CompanyActorService.roleFor(userDoc as any, companyIdStr, accountRole);
+        if (!companyRole.allowed) {
+            throw AppError.forbidden('You no longer have access to this organization.');
+        }
+        const roleName = companyRole.role.toUpperCase();
 
         const isCompanyWide = roleName === 'COMPANY_ADMIN' || roleName === 'ADMIN' || roleName === 'SUPER_ADMIN';
         const scopeType: DashboardScopeType = isCompanyWide ? 'COMPANY' : 'PROJECTS';
@@ -85,9 +92,14 @@ export class DashboardScopeService {
             teamMemberships.forEach((m) => pIdSet.add(String(m.projectId)));
             inCharges.forEach((m) => pIdSet.add(String(m.projectId)));
             createdProjects.forEach((p) => pIdSet.add(String(p._id)));
+            const direct = new Set(pIdSet);
             userTeams.forEach((t) => {
                 (t.projectIds || []).forEach((pId: any) => pIdSet.add(String(pId)));
             });
+            // A team link never opens a confidential project (rule: project-write).
+            await dropConfidentialReachedThroughTeams(
+                String(companyId), userId, pIdSet, [...pIdSet].filter((id) => !direct.has(id))
+            );
 
             accessibleProjectIds = Array.from(pIdSet).map((id) => new Types.ObjectId(id));
         }
@@ -123,8 +135,8 @@ export class DashboardScopeService {
 
         if (isCompanyWide) {
             [hasLiveMonitoring, hasUserReview] = await Promise.all([
-                UserService.hasPermission(requester.userId, 'LIVE_MONITORING_READ'),
-                UserService.hasPermission(requester.userId, 'USER_REVIEW_READ'),
+                UserService.hasPermission(requester.userId, 'LIVE_MONITORING_READ', companyIdStr),
+                UserService.hasPermission(requester.userId, 'USER_REVIEW_READ', companyIdStr),
             ]);
         }
 

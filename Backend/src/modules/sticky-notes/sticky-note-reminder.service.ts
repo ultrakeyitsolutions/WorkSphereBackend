@@ -4,7 +4,7 @@ import { UpcomingRemindersFilter, UpcomingTimeframe } from './sticky-note.types'
 import { NotificationService } from '../notifications/notification.service';
 import { User } from '../users/user.model';
 import { jobStartupDelayMs } from '../../utils/background';
-import { withHeartbeat } from '../../utils/heartbeat';
+import { noteJobProblem, withHeartbeat } from '../../utils/heartbeat';
 
 let reminderInterval: NodeJS.Timeout | null = null;
 
@@ -84,6 +84,7 @@ export class StickyNoteReminderService {
 
             return sentCount;
         } catch (error) {
+            noteJobProblem('STICKY_NOTE_REMINDERS', error);
             console.error('[StickyNoteReminderService] Error processing sticky note reminders:', error);
             return 0;
         }

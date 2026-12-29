@@ -42,6 +42,9 @@ export class CallController {
             if (error.message === 'CONVERSATION_NOT_FOUND' || error.message === 'INVALID_CONVERSATION_ID') {
                 return sendError(res, 'Conversation not found', 404);
             }
+            if (error.message === 'CALLS_NOT_AVAILABLE') {
+                return sendError(res, 'Calls are available in one-to-one project chats only', 400);
+            }
             if (error.message.startsWith('FORBIDDEN')) {
                 return sendError(res, 'You are not authorized to call in this conversation', 403);
             }

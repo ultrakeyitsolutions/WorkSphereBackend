@@ -7,7 +7,21 @@ import superAdminRouter from '../src/modules/super-admin';
 
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
+}));
+
+// What the health check reads: no recent errors, readable sessions, Redis answering.
+vi.mock('../src/modules/super-admin/system-health/server-error-log', async (original) => ({
+    ...(await original<any>()),
+    ServerErrorLog: { find: () => ({ lean: () => ({ exec: async () => [] }) }) },
+}));
+vi.mock('../src/modules/auth/session/auth-session.model', async (original) => ({
+    ...(await original<any>()),
+    AuthSession: { findOne: () => ({ lean: () => ({ exec: async () => null }) }) },
+}));
+vi.mock('../src/config/redis', async (original) => ({
+    ...(await original<any>()),
+    getRedisClient: () => ({ ping: async () => 'PONG' }),
 }));
 
 const app = express();

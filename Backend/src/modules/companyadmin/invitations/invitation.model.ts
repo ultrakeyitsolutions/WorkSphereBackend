@@ -27,6 +27,18 @@ export interface IInvitation {
     cancelledAt?: Date | null;
     revokedAt?: Date | null;
     revokedReason?: string | null;
+    /** PR 7: what a Company Admin chose for a person invited as Manager, applied when they join. */
+    managerSetup?: IInvitationManagerSetup | null;
+}
+
+export interface IInvitationManagerSetup {
+    workspaceAccess: boolean;
+    permissions: string[];
+    teamIds: Types.ObjectId[];
+    projectIds: Types.ObjectId[];
+    employeeIds: Types.ObjectId[];
+    accessLevel: 'READ_ONLY' | 'LIMITED' | 'FULL';
+    assignmentPermissions: string[];
 }
 
 export interface IInvitationDocument extends IInvitation, Document { }
@@ -64,6 +76,21 @@ const invitationSchema = new Schema<IInvitationDocument>(
             type: String,
             enum: ['EMPLOYEE', 'CLIENT', 'MANAGER'],
             required: true,
+        },
+        managerSetup: {
+            type: new Schema(
+                {
+                    workspaceAccess: { type: Boolean, default: false },
+                    permissions: { type: [String], default: [] },
+                    teamIds: { type: [Schema.Types.ObjectId], default: [] },
+                    projectIds: { type: [Schema.Types.ObjectId], default: [] },
+                    employeeIds: { type: [Schema.Types.ObjectId], default: [] },
+                    accessLevel: { type: String, enum: ['READ_ONLY', 'LIMITED', 'FULL'], default: 'READ_ONLY' },
+                    assignmentPermissions: { type: [String], default: [] },
+                },
+                { _id: false }
+            ),
+            default: null,
         },
         invitedByUserId: {
             type: Schema.Types.ObjectId,

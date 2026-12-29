@@ -67,6 +67,10 @@ export interface ReconciliationReport {
 
 export { storageUnitBytes };
 
+/** Concurrent reservations: how often and how long a request that fits in order waits for others to settle. */
+const QUOTA_SETTLE_ATTEMPTS = 6;
+const QUOTA_SETTLE_DELAY_MS = 25;
+
 export class SubscriptionQuotaService {
 
     // ─── Resource → Feature Catalog Key Mapping ───────────────────────────────
@@ -496,35 +500,60 @@ export class SubscriptionQuotaService {
             expiresAt: new Date(Date.now() + 30 * 1000), // 30-second TTL
         });
 
-        // 3. Concurrency check: sum all pending reservations created up to and including this one
-        const match: Record<string, any> = {
+        // 3. Concurrency check (PR 10H). Two sums of pending reservations:
+        //    - up to and including this one (by id): whether it fits in order;
+        //    - every visible one: whether granting it is safe now.
+        //    Ids are assigned when create() is called, not when the insert lands, so a request with
+        //    a lower id can still be in flight when this one counts. Granting only when the second
+        //    sum fits means that of two concurrent requests the later counter always sees the
+        //    other: the limit can no longer be exceeded. A request that fits in order but not yet
+        //    in total waits briefly for competing requests to settle (they are refused and removed,
+        //    or committed into live usage) and is refused if they do not.
+        const baseMatch: Record<string, any> = {
             companyId: new Types.ObjectId(companyId),
             resource,
             status: 'PENDING',
-            expiresAt: { $gt: new Date() },
-            _id: { $lte: reservation._id },
         };
         if (resource === 'tasks' && context?.projectId) {
-            match.contextId = String(context.projectId);
+            baseMatch.contextId = String(context.projectId);
+        }
+        const pendingSum = async (upToSelf: boolean): Promise<number> => {
+            const match: Record<string, any> = { ...baseMatch, expiresAt: { $gt: new Date() } };
+            if (upToSelf) match._id = { $lte: reservation._id };
+            const agg = await QuotaReservation.aggregate([
+                { $match: match },
+                { $group: { _id: null, totalReserved: { $sum: '$amount' } } },
+            ]);
+            return agg.length > 0 && agg[0].totalReserved ? agg[0].totalReserved : requestedAmount;
+        };
+        const liveUsageNow = async (): Promise<number> => {
+            if (resource === 'storage') return this.getStorageUsageBytes(companyId);
+            if (resource === 'projects') return this.getActiveProjectsCount(companyId);
+            if (resource === 'tasks') return this.getActiveTasksCount(companyId, context, check.unit);
+            return this.getActiveUsersCount(companyId);
+        };
+        const limitUnits = resource === 'storage' ? Math.floor(check.limit * storageUnitBytes(check.unit)) : check.limit;
+
+        let priorAndSelfReserved = await pendingSum(true);
+        let live = await liveUsageNow();
+        let fits = live + priorAndSelfReserved <= limitUnits;
+        for (let attempt = 0; fits && attempt < QUOTA_SETTLE_ATTEMPTS; attempt++) {
+            if (live + (await pendingSum(false)) <= limitUnits) break;
+            if (attempt === QUOTA_SETTLE_ATTEMPTS - 1) { fits = false; break; }
+            await new Promise((resolve) => setTimeout(resolve, QUOTA_SETTLE_DELAY_MS + Math.floor(Math.random() * QUOTA_SETTLE_DELAY_MS)));
+            priorAndSelfReserved = await pendingSum(true);
+            live = await liveUsageNow();
+            fits = live + priorAndSelfReserved <= limitUnits;
         }
 
-        const priorAgg = await QuotaReservation.aggregate([
-            { $match: match },
-            { $group: { _id: null, totalReserved: { $sum: '$amount' } } },
-        ]);
-        const priorAndSelfReserved = priorAgg.length > 0 && priorAgg[0].totalReserved ? priorAgg[0].totalReserved : requestedAmount;
-
-        // 4. Verify that live usage + prior & self reservations does not exceed limit
-        if (resource === 'storage') {
-            const multiplier = storageUnitBytes(check.unit);
-
-            const liveBytes = await this.getStorageUsageBytes(companyId);
-            const totalEffectiveBytes = liveBytes + priorAndSelfReserved;
-            const limitBytes = Math.floor(check.limit * multiplier);
-
-            if (totalEffectiveBytes > limitBytes) {
-                await QuotaReservation.deleteOne({ _id: reservation._id }).catch(() => {});
-                const usedBytes = liveBytes + priorAndSelfReserved - requestedAmount;
+        // 4. Refuse with the existing messages and codes
+        if (!fits) {
+            await QuotaReservation.deleteOne({ _id: reservation._id }).catch(() => {});
+            if (resource === 'storage') {
+                const multiplier = storageUnitBytes(check.unit);
+                const limitBytes = limitUnits;
+                const totalEffectiveBytes = live + priorAndSelfReserved;
+                const usedBytes = live + priorAndSelfReserved - requestedAmount;
                 throw new AppError(
                     `Not enough storage on your plan: this file is ${formatBytes(requestedAmount)}, ` +
                         `${formatBytes(Math.max(0, usedBytes))} of ${formatBytes(limitBytes)} is already used ` +
@@ -541,32 +570,22 @@ export class SubscriptionQuotaService {
                     }
                 );
             }
-        } else {
-            let liveUsage = 0;
-            if (resource === 'projects') liveUsage = await this.getActiveProjectsCount(companyId);
-            else if (resource === 'tasks') liveUsage = await this.getActiveTasksCount(companyId, context, check.unit);
-            else if (resource === 'users') liveUsage = await this.getActiveUsersCount(companyId);
-
-            const totalEffective = liveUsage + priorAndSelfReserved;
-            if (totalEffective > check.limit) {
-                await QuotaReservation.deleteOne({ _id: reservation._id }).catch(() => {});
-                let unitSuffix = this.getResourceDisplayName(resource);
-                if (check.unit === 'PER_PROJECT' && resource === 'tasks') unitSuffix = 'tasks per project';
-
-                throw new AppError(
-                    `Your plan allows up to ${check.limit} ${unitSuffix}. Your company currently has ${totalEffective} ${unitSuffix}.`,
-                    403,
-                    {
-                        code: 'PLAN_LIMIT_REACHED',
-                        resource,
-                        limit: check.limit,
-                        currentUsage: totalEffective,
-                        remaining: 0,
-                        unit: check.unit,
-                        upgradeGuidance: check.upgradeGuidance,
-                    }
-                );
-            }
+            const totalEffective = live + priorAndSelfReserved;
+            let unitSuffix = this.getResourceDisplayName(resource);
+            if (check.unit === 'PER_PROJECT' && resource === 'tasks') unitSuffix = 'tasks per project';
+            throw new AppError(
+                `Your plan allows up to ${check.limit} ${unitSuffix}. Your company currently has ${totalEffective} ${unitSuffix}.`,
+                403,
+                {
+                    code: 'PLAN_LIMIT_REACHED',
+                    resource,
+                    limit: check.limit,
+                    currentUsage: totalEffective,
+                    remaining: 0,
+                    unit: check.unit,
+                    upgradeGuidance: check.upgradeGuidance,
+                }
+            );
         }
 
         const reservationId = String(reservation._id);

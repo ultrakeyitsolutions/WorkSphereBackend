@@ -16,7 +16,7 @@ import impersonationRoutes from '../src/modules/super-admin/impersonation/impers
 // Mock mongoose models
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/users/user.model', () => {

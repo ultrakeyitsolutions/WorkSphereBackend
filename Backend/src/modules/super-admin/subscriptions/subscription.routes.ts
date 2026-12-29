@@ -8,6 +8,10 @@ import {
     resumeSubscriptionSchema,
     cancelSubscriptionSchema,
     complimentarySubscriptionSchema,
+    startTrialSchema,
+    extendTrialSchema,
+    endTrialSchema,
+    convertTrialSchema,
 } from './subscription.schema';
 import { authorizePermissions } from '../../../middleware/authorization.middleware';
 
@@ -94,5 +98,12 @@ router.post(
     authorizePermissions('SUBSCRIPTION_DELETE'),
     SubscriptionController.removeScheduledStop
 );
+
+// Free trial: start, extend, end, or turn into a paid plan that was paid outside WorkSphere
+const trial = authorizePermissions('SUBSCRIPTION_UPDATE');
+router.post('/trial/start', trial, validateRequest(startTrialSchema), SubscriptionController.startTrial);
+router.post('/trial/extend', trial, validateRequest(extendTrialSchema), SubscriptionController.extendTrial);
+router.post('/trial/end', trial, validateRequest(endTrialSchema), SubscriptionController.endTrial);
+router.post('/trial/convert', trial, validateRequest(convertTrialSchema), SubscriptionController.convertTrial);
 
 export default router;

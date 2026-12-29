@@ -4,6 +4,11 @@ import { Feature } from '../features/features.model';
 import { Subscription } from '../subscriptions/subscription.model';
 import { SubscriptionStatus } from '../subscriptions/subscription.types';
 
+/**
+ * Adapter over the one implementation (services/entitlement.service.ts), kept for its callers
+ * (requireFeature, the access engine, white labeling). PR 10: no logic of its own when rule
+ * entitlement-resolution is enforced for the company.
+ */
 export class EntitlementService {
     public static getFeatureKeyFilter(featureKey: string) {
         return CoreEntitlementService.getFeatureKeyFilter(featureKey);
@@ -31,6 +36,13 @@ export class EntitlementService {
             value: null,
         };
 
+        // PR 10: the core service decides (exact key, one validity policy incl. the period end).
+        if (CoreEntitlementService.mode(companyId) === 'enforce') {
+            const details = await CoreEntitlementService.getEntitlementDetails(companyId, featureKey);
+            if (!details.enabled) return defaultResponse;
+            return { enabled: true, limitType: details.limitType, value: details.value };
+        }
+
         const sub = await Subscription.findOne({
             companyId,
             status: { $in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING] },
@@ -42,7 +54,8 @@ export class EntitlementService {
         const feature = await Feature.findOne({ ...keyFilter, isActive: true }).lean();
         if (!feature) return defaultResponse;
 
-        const pf = await PlanFeature.findOne({ planId: sub.planId, featureId: feature._id });
+        const own = await PlanFeature.findOne({ planId: sub.planId, featureId: feature._id });
+        const pf = await CoreEntitlementService.withOverride(companyId, feature, own);
         if (!pf || !pf.enabled) return defaultResponse;
 
         return {

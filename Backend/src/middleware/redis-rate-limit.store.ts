@@ -44,7 +44,13 @@ export class RedisRateLimitStore implements Store {
                     .exec();
                 if (!results || results.some(([err]) => err)) throw new Error('redis rate-limit step failed');
                 const totalHits = Number(results[1][1]) || 1;
-                const ttl = Number(results[2][1]);
+                let ttl = Number(results[2][1]);
+                // A counter without an expiry (-1) would never reset and block the key for good:
+                // left by older code or another writer. Give it the current window.
+                if (ttl === -1) {
+                    await redis.pexpire(k, this.windowMs);
+                    ttl = this.windowMs;
+                }
                 const resetTime = new Date(Date.now() + (ttl > 0 ? ttl : this.windowMs));
                 return { totalHits, resetTime };
             } catch {
@@ -58,7 +64,11 @@ export class RedisRateLimitStore implements Store {
         const redis = this.redis();
         if (redis) {
             try {
-                await redis.decr(this.prefix + key);
+                const k = this.prefix + key;
+                const results = await redis.multi().decr(k).pttl(k).exec();
+                // DECR on a window that already expired creates a key without an expiry,
+                // which would never reset. That window is over: drop the key.
+                if (results && Number(results[1]?.[1]) === -1) await redis.del(k);
                 return;
             } catch {
                 // fall back below

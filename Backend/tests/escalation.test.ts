@@ -425,6 +425,7 @@ describe('WorkSphere Production-Grade Escalation System Test Suite', () => {
                 _id: new Types.ObjectId(caseId),
                 companyId: new Types.ObjectId(testCompanyId),
                 status: EscalationCaseStatus.PENDING,
+                assignedManager: new Types.ObjectId(testManagerId),
                 managerComments: [],
                 save: vi.fn().mockResolvedValue(true),
             };
@@ -454,6 +455,7 @@ describe('WorkSphere Production-Grade Escalation System Test Suite', () => {
                 _id: new Types.ObjectId(caseId),
                 companyId: new Types.ObjectId(testCompanyId),
                 status: EscalationCaseStatus.UNDER_REVIEW,
+                assignedManager: new Types.ObjectId(testManagerId),
                 managerComments: [],
                 save: vi.fn().mockResolvedValue(true),
             };

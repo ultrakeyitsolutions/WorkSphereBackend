@@ -18,6 +18,6 @@ export const updateMemberBiometric = catchAsync(async (req: AuthenticatedRequest
     const { memberId } = req.params;
     const { biometricId } = req.body;
 
-    const result = await MemberService.updateMember(companyId, memberId as string, { biometricId });
+    const result = await MemberService.updateMember(companyId, memberId as string, { biometricId }, req.user?.userId);
     return sendSuccess(res, 'Member biometric updated', result);
 });

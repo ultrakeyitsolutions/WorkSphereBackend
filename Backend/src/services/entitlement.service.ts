@@ -1,15 +1,38 @@
 import { PlanFeature } from '../modules/super-admin/plan-features/plan-features.model';
+import { bumpPolicyRevision, memoizeInRequest } from '../modules/access-control/access-context';
 import { Feature } from '../modules/super-admin/features/features.model';
 import { Subscription } from '../modules/super-admin/subscriptions/subscription.model';
 import { SubscriptionStatus } from '../modules/super-admin/subscriptions/subscription.types';
 import { getRedisClient, deleteKeysByPattern, createSubscriberConnection } from '../config/redis';
 import { FeatureAccessService } from '../modules/companyadmin/settings/feature-access.service';
+import { getRuleMode, noteRuleDifference, type RuleMode } from '../modules/access-control/access-rules';
+import { env } from '../config/env';
+import {
+    exactFeatureKeyFilter,
+    legacyFeatureKeyCandidates,
+    legacyFeatureKeyFilter,
+    parsePreservedKeys,
+    resolveFeatureKey,
+    targetFeatureKey,
+    type FeatureKeyResolution,
+} from '../modules/entitlements/feature-keys';
+import { applyOverride, CompanyOverrides, overrideIsActive, readCompanyOverrides } from '../modules/super-admin/feature-overrides/apply-override';
+import { evaluateSubscription, graceMs, type SubscriptionValidity } from '../modules/entitlements/subscription-validity';
 
 /**
  * EntitlementService
  *
  * Central authoritative service for resolving, checking, and enforcing
- * company plan feature entitlements, quotas, and limits.
+ * company plan feature entitlements, quotas, and limits. The only implementation: the
+ * Super Admin EntitlementService (modules/super-admin/entitlements) is an adapter over it.
+ *
+ * PR 10 (rule entitlement-resolution, per organization):
+ *   off      feature keys matched as before (partial text, legacyFeatureKeyFilter)
+ *   shadow   as off; the exact answer is computed and differences are logged both ways
+ *   enforce  exact key or approved alias only (feature-keys.ts); one subscription validity
+ *            policy (subscription-validity.ts). Keys in ENTITLEMENT_PRESERVED_LEGACY_KEYS keep the
+ *            legacy answer until the commercial decision is made (logged).
+ * Every mode makes the same model calls in the same order; only the filters differ.
  */
 const withTimeout = <T>(promise: Promise<T>, timeoutMs = 250, fallback: T): Promise<T> => {
     return Promise.race([
@@ -60,13 +83,71 @@ interface EntitlementsCacheEntry {
 
 const featureCache = new Map<string, FeatureCacheEntry>();
 const effectiveEntitlementsCache = new Map<string, EntitlementsCacheEntry>();
+/**
+ * PR 11A: plan details of Module Access modules (getEntitlementDetails with `cached`), per company, mode and key.
+ * Same lifetime and eviction as featureCache (invalidateCache, the Redis bus), so a plan, status,
+ * payment or expiry change is seen at once; otherwise at most CACHE_TTL_MS old, like hasFeature.
+ */
+type EntitlementDetails = Awaited<ReturnType<typeof EntitlementService.getEntitlementDetails>>;
+const moduleDetailsCache = new Map<string, { data: EntitlementDetails; cachedAt: number }>();
+/** Reads in progress, so concurrent callers share one (no caching: the result is not kept). */
+/** Exceptions made for a company on top of its plan. Same lifetime and eviction as the caches above. */
+const overridesCache = new Map<string, { data: CompanyOverrides; cachedAt: number }>();
+const planIdInFlight = new Map<string, Promise<string | null>>();
+/** Incremented on every eviction (the cached details never store an answer read before one). */
+let bumpCount = 0;
+const moduleDetailsInFlight = new Map<string, Promise<EntitlementDetails>>();
+const effectiveInFlight = new Map<string, Promise<EffectiveEntitlementsResponse>>();
 const CACHE_TTL_MS = 30 * 1000;
-const GRACE_PERIOD_MS = 3 * 24 * 60 * 60 * 1000; // 3-day grace period for renewals and UTC timing skew
+
+export const ENTITLEMENT_RULE = 'entitlement-resolution' as const;
+const PRESERVED_LEGACY_KEYS = parsePreservedKeys(env.ENTITLEMENT_PRESERVED_LEGACY_KEYS);
+
+/** One log line per company, key and direction per minute (checked on many requests). */
+const DIFFERENCE_LOG_MS = 60_000;
+const recentDifferences = new Map<string, number>();
+function noteEntitlementDifference(companyId: string, featureKey: string, reason: string): void {
+    const key = `${companyId}:${featureKey}:${reason}`;
+    const now = Date.now();
+    if ((recentDifferences.get(key) || 0) > now - DIFFERENCE_LOG_MS) return;
+    if (recentDifferences.size > 5000) recentDifferences.clear();
+    recentDifferences.set(key, now);
+    noteRuleDifference(ENTITLEMENT_RULE, { reason, companyId, resourceType: targetFeatureKey(featureKey).slice(0, 64) });
+}
 
 export const ENTITLEMENT_INVALIDATION_REDIS_CHANNEL = 'worksphere:entitlements_invalidated';
 
 export class EntitlementService {
     private static isSubscriberInit = false;
+
+    /** Rule entitlement-resolution for this company. */
+    static mode(companyId?: string): RuleMode {
+        return getRuleMode(ENTITLEMENT_RULE, companyId);
+    }
+
+    /** Whether this key keeps the legacy match while enforcing (ENTITLEMENT_PRESERVED_LEGACY_KEYS). */
+    static isPreservedLegacyKey(featureKey: string): boolean {
+        return PRESERVED_LEGACY_KEYS.has(targetFeatureKey(featureKey));
+    }
+
+    /** The Feature filter the company's mode uses for a key. */
+    static featureFilterFor(companyId: string | undefined, featureKey: string) {
+        const exact = this.mode(companyId) === 'enforce' && !this.isPreservedLegacyKey(featureKey);
+        return exact ? exactFeatureKeyFilter(featureKey) : legacyFeatureKeyFilter(featureKey);
+    }
+
+    /** One validity policy for every subscription check (subscription-validity.ts). */
+    static validity(sub: any, now: Date | number = Date.now()): SubscriptionValidity {
+        return evaluateSubscription(sub, now);
+    }
+
+    /**
+     * How a key resolves against a company's effective entitlements (exact key or approved alias,
+     * else unresolved). No query when the entitlements are cached.
+     */
+    static resolveAgainst(effective: EffectiveEntitlementsResponse, featureKey: string): FeatureKeyResolution {
+        return resolveFeatureKey(featureKey, Object.keys(effective.features));
+    }
 
     // ─── Redis Cross-Instance Synchronization ─────────────────────────────────
 
@@ -96,15 +177,38 @@ export class EntitlementService {
         }
     }
 
+    private static readonly invalidationListeners: Array<() => void> = [];
+
+    /** Calls back after every invalidation, made on this server or another. */
+    static onInvalidated(listener: () => void): void {
+        this.invalidationListeners.push(listener);
+    }
+
     private static evictLocalCache(companyId?: string): void {
+        bumpCount++;
+        for (const listener of this.invalidationListeners) listener();
+        // Reads that started before this eviction are not joined by later callers.
+        if (!companyId) {
+            effectiveInFlight.clear();
+            planIdInFlight.clear();
+            moduleDetailsInFlight.clear();
+        } else {
+            const id = String(companyId);
+            effectiveInFlight.delete(id);
+            planIdInFlight.delete(id);
+            for (const key of moduleDetailsInFlight.keys()) if (key.startsWith(`${id}:`)) moduleDetailsInFlight.delete(key);
+        }
         if (!companyId) {
             featureCache.clear();
             effectiveEntitlementsCache.clear();
+            moduleDetailsCache.clear();
+            overridesCache.clear();
             FeatureAccessService.clearAllCache();
             return;
         }
         const norm = String(companyId);
         effectiveEntitlementsCache.delete(norm);
+        overridesCache.delete(norm);
         FeatureAccessService.invalidateCache(norm);
         const prefix = `${norm}:`;
         for (const key of featureCache.keys()) {
@@ -112,11 +216,17 @@ export class EntitlementService {
                 featureCache.delete(key);
             }
         }
+        for (const key of moduleDetailsCache.keys()) {
+            if (key.startsWith(prefix)) {
+                moduleDetailsCache.delete(key);
+            }
+        }
     }
 
     // ─── Cache Management ─────────────────────────────────────────────────────
 
     static invalidateCache(companyId?: string): void {
+        bumpPolicyRevision();
         this.evictLocalCache(companyId);
 
         try {
@@ -149,6 +259,28 @@ export class EntitlementService {
      * Supports yearly plans with UTC timestamps and grace period.
      */
     private static async getPlanIdForCompany(_companyId: string): Promise<string | null> {
+        // PR 11A: callers running at the same moment (Module Access asks for every module at
+        // once) share one read. Nothing is kept once it has answered.
+        // Inside one request the answer is reused even after it has arrived, so the number of
+        // reads does not depend on timing; keyed by the eviction count, so a change made during
+        // the request is read again.
+        const key = String(_companyId || '');
+        return memoizeInRequest(`plan-id:${bumpCount}:${key}`, () => this.sharedPlanIdRead(key, _companyId));
+    }
+
+    private static async sharedPlanIdRead(key: string, _companyId: string): Promise<string | null> {
+        const running = planIdInFlight.get(key);
+        if (running) return running;
+        const lookup = this.readPlanIdForCompany(_companyId);
+        planIdInFlight.set(key, lookup);
+        try {
+            return await lookup;
+        } finally {
+            planIdInFlight.delete(key);
+        }
+    }
+
+    private static async readPlanIdForCompany(_companyId: string): Promise<string | null> {
         try {
             if (!_companyId) return null;
             // Search first for an active, trialing, or past_due subscription with latest period end
@@ -175,11 +307,7 @@ export class EntitlementService {
 
             if (sub) {
                 const nowMs = Date.now();
-                const periodEndMs = sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : Infinity;
-                const isNotExpired = !sub.currentPeriodEnd || (periodEndMs + GRACE_PERIOD_MS) >= nowMs;
-                const isValidStatus = sub.status === 'ACTIVE' || sub.status === 'TRIALING';
-
-                if (isValidStatus && isNotExpired) {
+                if (evaluateSubscription(sub, nowMs).valid) {
                     // If scheduled plan transition has arrived, return scheduledPlanId and trigger durable rollover
                     if (sub.scheduledPlanId && sub.currentPeriodEnd && nowMs >= new Date(sub.currentPeriodEnd).getTime()) {
                         const scheduledId = sub.scheduledPlanId?._id || sub.scheduledPlanId;
@@ -207,167 +335,44 @@ export class EntitlementService {
     }
 
     /**
-     * Builds possible key variations and aliases for a feature key.
+     * The previous partial-text filter for a key (kept for compatibility and for rule
+     * entitlement-resolution off/shadow). New code should use featureFilterFor(companyId, key).
      */
     public static getFeatureKeyFilter(featureKey: string) {
-        const clean = (featureKey || '').trim();
-        const upper = clean.toUpperCase();
-        const withUnderscores = upper.replace(/[\s-]+/g, '_');
-        const withSpaces = upper.replace(/[_\s-]+/g, ' ');
-        const withHyphens = upper.replace(/[_\s-]+/g, '-');
-        const stripped = upper.replace(/[_\s-]+/g, '');
-
-        const candidates = new Set<string>([
-            upper,
-            withUnderscores,
-            withSpaces,
-            withHyphens,
-            stripped,
-        ]);
-
-        if (upper.includes('GOOGLE') || upper.includes('MEET')) {
-            candidates.add('GOOGLE_MEET');
-            candidates.add('GOOGLE MEET');
-            candidates.add('GOOGLE-MEET');
-            candidates.add('GOOGLEMEET');
-            candidates.add('GOOGLE_MEET_INTEGRATION');
-            candidates.add('GOOGLE MEET INTEGRATION');
-        }
-
-        if (upper.includes('TEAM') || upper.includes('MS_TEAMS') || upper.includes('MICROSOFT')) {
-            candidates.add('MS_TEAMS');
-            candidates.add('MS TEAMS');
-            candidates.add('MS-TEAMS');
-            candidates.add('TEAMS_MEET');
-            candidates.add('TEAMS MEET');
-            candidates.add('TEAMS-MEET');
-            candidates.add('MICROSOFT_TEAMS');
-            candidates.add('MICROSOFT TEAMS');
-            candidates.add('TEAMS');
-            candidates.add('MICROSOFT_TEAMS_INTEGRATION');
-            candidates.add('MICROSOFT TEAMS INTEGRATION');
-        }
-
-        if (upper.includes('QUICK')) {
-            candidates.add('QUICK_MEETINGS');
-            candidates.add('QUICK MEETINGS');
-            candidates.add('QUICK_MEETING');
-            candidates.add('QUICK MEETING');
-        }
-
-        if (
-            upper.includes('EMAIL') ||
-            upper.includes('CUSTOM_COMPANY_EMAIL') ||
-            upper.includes('CUSTOM_EMAIL') ||
-            upper.includes('INVITATION') ||
-            upper.includes('INVITAION')
-        ) {
-            candidates.add('CUSTOM_COMPANY_EMAIL');
-            candidates.add('CUSTOM COMPANY EMAIL');
-            candidates.add('CUSTOM-COMPANY-EMAIL');
-            candidates.add('CUSTOM_EMAIL');
-            candidates.add('CUSTOM EMAIL');
-            candidates.add('CUSTOM_EMAIL_SENDER');
-            candidates.add('CUSTOM COMPANY EMAIL SENDER');
-            candidates.add('INVITATION EMAIL');
-            candidates.add('INVITATION_EMAIL');
-            candidates.add('INVITAION EMAIL');
-            candidates.add('INVITAION_EMAIL');
-            candidates.add('COMPANY_EMAIL');
-            candidates.add('COMPANY EMAIL');
-        }
-
-        if (upper.includes('LIVE') && upper.includes('MONITOR')) {
-            candidates.add('LIVE_MONITORING');
-            candidates.add('LIVE MONITORING');
-            candidates.add('LIVEMONITORING');
-        }
-
-        if (upper.includes('DETAILED') && upper.includes('MONITOR')) {
-            candidates.add('DETAILED_MONITORING');
-            candidates.add('DETAILED MONITORING');
-            candidates.add('DETAILEDMONITORING');
-        }
-
-        if (upper.includes('THEME') || upper.includes('BRANDING')) {
-            candidates.add('CUSTOM_COMPANY_THEME');
-            candidates.add('CUSTOM COMPANY THEME');
-            candidates.add('CUSTOM_THEME');
-            candidates.add('CUSTOM THEME');
-            candidates.add('CUSTOM_BRANDING');
-            candidates.add('CUSTOM BRANDING');
-        }
-
-        if (upper.includes('REVIEW')) {
-            candidates.add('USER_REVIEW_LINKS');
-            candidates.add('USER REVIEW LINKS');
-            candidates.add('USER_REVIEW');
-            candidates.add('USER REVIEW');
-        }
-
-        if (upper.includes('USER') || upper.includes('MEMBER') || upper.includes('EMPLOYEE') || upper.includes('SEAT')) {
-            candidates.add('USERS');
-            candidates.add('MAX_USERS');
-            candidates.add('MAX USERS');
-            candidates.add('USER_LIMIT');
-            candidates.add('USER LIMIT');
-            candidates.add('EMPLOYEES');
-            candidates.add('MAX_EMPLOYEES');
-            candidates.add('SEATS');
-        }
-
-        if (upper.includes('PROJECT')) {
-            candidates.add('PROJECTS');
-            candidates.add('MAX_PROJECTS');
-            candidates.add('MAX PROJECTS');
-            candidates.add('PROJECT_LIMIT');
-            candidates.add('PROJECT LIMIT');
-            candidates.add('ACTIVE_PROJECTS');
-        }
-
-        if (upper.includes('TASK')) {
-            candidates.add('TASKS');
-            candidates.add('MAX_TASKS');
-            candidates.add('MAX TASKS');
-            candidates.add('TASK_LIMIT');
-            candidates.add('TASK LIMIT');
-            candidates.add('TASKS_PER_PROJECT');
-        }
-
-        if (upper.includes('STORAGE') || upper.includes('DISK') || upper.includes('FILE_STORAGE')) {
-            candidates.add('STORAGE');
-            candidates.add('MAX_STORAGE');
-            candidates.add('MAX STORAGE');
-            candidates.add('STORAGE_LIMIT');
-            candidates.add('STORAGE LIMIT');
-            candidates.add('STORAGE_GB');
-            candidates.add('STORAGE_LIMIT_GB');
-            candidates.add('MAX_STORAGE_GB');
-        }
-
-        const candidateArray = Array.from(candidates);
-        const regexPatterns = candidateArray.map((c) => `^${c.replace(/[_\s-]+/g, '[-_\\s]?')}$`).join('|');
-
-        return {
-            $or: [
-                { key: { $in: candidateArray } },
-                { key: { $regex: new RegExp(`^(${regexPatterns})$`, 'i') } },
-            ],
-        };
+        return legacyFeatureKeyFilter(featureKey);
     }
 
     /**
      * Looks up the PlanFeature entitlement for a company's active plan.
      */
-    private static async getEntitlement(companyId: string, featureKey: string) {
+    private static async getEntitlement(companyId: string, featureKey: string): Promise<any> {
         const planId = await this.getPlanIdForCompany(companyId);
         if (!planId) return null;
 
-        const keyFilter = this.getFeatureKeyFilter(featureKey);
+        const keyFilter = this.featureFilterFor(companyId, featureKey);
         const feature: any = await Feature.findOne({ ...keyFilter, isActive: true }).lean();
         if (!feature) return null;
 
-        return PlanFeature.findOne({ planId, featureId: feature._id }).lean();
+        const own = await PlanFeature.findOne({ planId, featureId: feature._id }).lean();
+        return this.withOverride(companyId, feature, own);
+    }
+
+    /** The exceptions made for this company (Super Admin → company → Features). */
+    static async companyOverrides(companyId: string): Promise<CompanyOverrides> {
+        const id = String(companyId);
+        const cached = overridesCache.get(id);
+        const now = Date.now();
+        if (cached && now - cached.cachedAt < CACHE_TTL_MS) return cached.data;
+        const revision = bumpCount;
+        const data = await readCompanyOverrides(id);
+        if (revision === bumpCount) overridesCache.set(id, { data, cachedAt: now });
+        return data;
+    }
+
+    /** The plan's setting for a feature, changed by the company's exception if there is one. */
+    static async withOverride(companyId: string, feature: any, own: any): Promise<any> {
+        const override = (await this.companyOverrides(companyId)).get(String(feature._id));
+        return overrideIsActive(override) ? applyOverride(own, override, feature.type) : own;
     }
 
     // ─── Authoritative Source of Truth ────────────────────────────────────────
@@ -384,6 +389,24 @@ export class EntitlementService {
         if (cached && now - cached.cachedAt < CACHE_TTL_MS) {
             return cached.data;
         }
+        // PR 11A: callers arriving before the first read has finished share it (not a new cache:
+        // the result is stored exactly as before, by the read itself).
+        const running = effectiveInFlight.get(normalizedCompanyId);
+        if (running) return running;
+        const lookup = this.readEffectiveEntitlements(normalizedCompanyId, now, bumpCount);
+        effectiveInFlight.set(normalizedCompanyId, lookup);
+        try {
+            return await lookup;
+        } finally {
+            effectiveInFlight.delete(normalizedCompanyId);
+        }
+    }
+
+    private static async readEffectiveEntitlements(normalizedCompanyId: string, now: number, startedAt = bumpCount): Promise<EffectiveEntitlementsResponse> {
+        // An answer read before an eviction is returned to its callers but not stored.
+        const store = (data: EffectiveEntitlementsResponse) => {
+            if (startedAt === bumpCount) effectiveEntitlementsCache.set(normalizedCompanyId, { data, cachedAt: now });
+        };
 
         const defaultResult: EffectiveEntitlementsResponse = {
             companyId: normalizedCompanyId,
@@ -425,11 +448,7 @@ export class EntitlementService {
             const allFeatures: any[] = (await Feature.find({ isActive: true }).lean()) || [];
 
             const nowMs = Date.now();
-            const periodEndMs = sub?.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : Infinity;
-            const isNotExpired = !sub?.currentPeriodEnd || (periodEndMs + GRACE_PERIOD_MS) >= nowMs;
-            const isActiveStatus = sub && (sub.status === 'ACTIVE' || sub.status === 'TRIALING');
-
-            if (!sub || !isActiveStatus || !isNotExpired) {
+            if (!evaluateSubscription(sub, nowMs).valid) {
                 // Inactive, expired, or non-existent subscription
                 const inactiveFeatures: Record<string, EffectiveFeatureEntitlement> = {};
                 for (const f of allFeatures) {
@@ -464,7 +483,7 @@ export class EntitlementService {
                     features: inactiveFeatures,
                 };
 
-                effectiveEntitlementsCache.set(normalizedCompanyId, { data: result, cachedAt: now });
+                store(result);
                 return result;
             }
 
@@ -481,9 +500,12 @@ export class EntitlementService {
                 pfMap.set(String(pf.featureId), pf);
             }
 
+            const overrides = await this.companyOverrides(normalizedCompanyId);
             const featureEntitlements: Record<string, EffectiveFeatureEntitlement> = {};
             for (const f of allFeatures) {
-                const pf = pfMap.get(String(f._id));
+                const override = overrides.get(String(f._id));
+                const changed = overrideIsActive(override);
+                const pf = changed ? applyOverride(pfMap.get(String(f._id)), override, f.type) : pfMap.get(String(f._id));
                 if (pf && pf.enabled) {
                     featureEntitlements[f.key] = {
                         key: f.key,
@@ -495,7 +517,7 @@ export class EntitlementService {
                         limitType: pf.limitType || (f.type === 'LIMIT' ? 'LIMITED' : 'NONE'),
                         value: pf.value ?? null,
                         isExplicitlyGranted: true,
-                        source: 'PLAN',
+                        source: changed ? 'OVERRIDE' : 'PLAN',
                     };
                 } else {
                     // Fail closed: not included in plan or explicitly disabled
@@ -509,7 +531,7 @@ export class EntitlementService {
                         limitType: 'NONE',
                         value: null,
                         isExplicitlyGranted: false,
-                        source: 'PLAN',
+                        source: changed ? 'OVERRIDE' : 'PLAN',
                     };
                 }
             }
@@ -529,7 +551,7 @@ export class EntitlementService {
                 features: featureEntitlements,
             };
 
-            effectiveEntitlementsCache.set(normalizedCompanyId, { data: result, cachedAt: now });
+            store(result);
             return result;
         } catch {
             return defaultResult;
@@ -544,40 +566,28 @@ export class EntitlementService {
      */
     static async hasFeature(companyId: string, featureKey: string): Promise<boolean> {
         if (!companyId || !featureKey) return false;
-        const cacheKey = `${String(companyId)}:${featureKey.trim().toUpperCase()}`;
+        const mode = this.mode(companyId);
+        const cacheKey = `${String(companyId)}:${mode}:${featureKey.trim().toUpperCase()}`;
         const cached = featureCache.get(cacheKey);
         const now = Date.now();
         if (cached && now - cached.cachedAt < CACHE_TTL_MS) {
             return cached.hasFeature;
         }
 
+        const exact = mode === 'enforce' && !this.isPreservedLegacyKey(featureKey);
+        let effective: EffectiveEntitlementsResponse | null = null;
         let result = false;
 
         try {
-            const effective = await this.getEffectiveEntitlements(companyId);
+            effective = await this.getEffectiveEntitlements(companyId);
             if (effective && effective.subscription) {
-                const clean = featureKey.trim().toUpperCase();
-                if (effective.features[clean]) {
-                    result = effective.features[clean].enabled;
-                } else {
-                    // Alias match
-                    const filter = this.getFeatureKeyFilter(featureKey);
-                    const candidates = (filter.$or[0] as any)?.key?.$in as string[];
-                    for (const [k, f] of Object.entries(effective.features)) {
-                        if (candidates && (candidates.includes(k) || candidates.includes(k.replace(/_/g, ' ')))) {
-                            if (f.enabled) {
-                                result = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                result = exact ? this.exactFromEffective(effective, featureKey) : this.legacyFromEffective(effective, featureKey);
             }
         } catch {
             result = false;
         }
 
-        // Direct fallback to PlanFeature lookup for tests and legacy models
+        // Direct fallback to PlanFeature lookup for tests and legacy models (exact filter when enforcing)
         if (!result) {
             try {
                 const entitlement = await this.getEntitlement(companyId, featureKey);
@@ -587,8 +597,36 @@ export class EntitlementService {
             }
         }
 
+        if (mode === 'shadow' || (mode === 'enforce' && !exact)) {
+            // Both directions; no extra query (the entitlements are already loaded).
+            const exactAnswer = effective?.subscription ? this.exactFromEffective(effective, featureKey) : false;
+            if (exactAnswer !== result) {
+                const preserved = mode === 'enforce' ? '_PRESERVED' : '';
+                noteEntitlementDifference(String(companyId), featureKey, (result ? 'ENTITLEMENT_WOULD_DENY' : 'ENTITLEMENT_WOULD_ALLOW') + preserved);
+            }
+        }
+
         featureCache.set(cacheKey, { hasFeature: result, cachedAt: now });
         return result;
+    }
+
+    /** The previous answer from the entitlements map: exact key, then any partial-text candidate. */
+    private static legacyFromEffective(effective: EffectiveEntitlementsResponse, featureKey: string): boolean {
+        const clean = featureKey.trim().toUpperCase();
+        if (effective.features[clean]) return effective.features[clean].enabled;
+        const candidates = legacyFeatureKeyCandidates(featureKey);
+        for (const [k, f] of Object.entries(effective.features)) {
+            if (candidates.includes(k) || candidates.includes(k.replace(/_/g, ' '))) {
+                if (f.enabled) return true;
+            }
+        }
+        return false;
+    }
+
+    /** The exact answer from the entitlements map: the key or an approved alias, else false. */
+    private static exactFromEffective(effective: EffectiveEntitlementsResponse, featureKey: string): boolean {
+        const resolved = this.resolveAgainst(effective, featureKey);
+        return resolved.key ? Boolean(effective.features[resolved.key]?.enabled) : false;
     }
 
     /**
@@ -637,7 +675,7 @@ export class EntitlementService {
      * Returns the full entitlement details for a feature key.
      * Guaranteed non-null return with enabled: false when feature is absent or disabled.
      */
-    static async getEntitlementDetails(companyId: string, featureKey: string): Promise<{
+    static async getEntitlementDetails(companyId: string, featureKey: string, options: { cached?: boolean } = {}): Promise<{
         enabled: boolean;
         limitType: 'NONE' | 'LIMITED' | 'UNLIMITED';
         value: number | null;
@@ -647,6 +685,7 @@ export class EntitlementService {
         hasActiveSubscription?: boolean;
         featureFound?: boolean;
     }> {
+        if (options.cached) return this.cachedEntitlementDetails(companyId, featureKey);
         const planId = await this.getPlanIdForCompany(companyId);
         if (!planId) {
             return {
@@ -658,8 +697,15 @@ export class EntitlementService {
             };
         }
 
-        const keyFilter = this.getFeatureKeyFilter(featureKey);
+        const keyFilter = this.featureFilterFor(companyId, featureKey);
         const feature: any = await Feature.findOne({ ...keyFilter, isActive: true }).lean();
+        if (this.mode(companyId) === 'shadow') {
+            // Would the exact filter find another feature (or none)? One extra lookup, shadow only.
+            const exactFeature: any = await Feature.findOne({ ...exactFeatureKeyFilter(featureKey), isActive: true }).lean();
+            if (String(exactFeature?._id ?? '') !== String(feature?._id ?? '')) {
+                noteEntitlementDifference(String(companyId), featureKey, exactFeature ? 'ENTITLEMENT_FEATURE_WOULD_CHANGE' : 'ENTITLEMENT_FEATURE_WOULD_BE_UNRESOLVED');
+            }
+        }
         if (!feature) {
             return {
                 enabled: false,
@@ -670,7 +716,8 @@ export class EntitlementService {
             };
         }
 
-        const entitlement: any = await PlanFeature.findOne({ planId, featureId: feature._id }).lean();
+        const own: any = await PlanFeature.findOne({ planId, featureId: feature._id }).lean();
+        const entitlement: any = await this.withOverride(companyId, feature, own);
         if (!entitlement) {
             return {
                 enabled: false,
@@ -697,10 +744,46 @@ export class EntitlementService {
     }
 
     /**
+     * getEntitlementDetails with `{ cached: true }` (PR 11A): the same answer, kept for
+     * CACHE_TTL_MS and evicted with the other entitlement caches. Used where Module Access
+     * computes every module at once; endpoint middleware and quotas read without it.
+     */
+    private static async cachedEntitlementDetails(companyId: string, featureKey: string): Promise<EntitlementDetails> {
+        const cacheKey = `${String(companyId)}:${this.mode(companyId)}:${featureKey.trim().toUpperCase()}`;
+        const cached = moduleDetailsCache.get(cacheKey);
+        const now = Date.now();
+        if (cached && now - cached.cachedAt < CACHE_TTL_MS) return cached.data;
+        const running = moduleDetailsInFlight.get(cacheKey);
+        if (running) return running;
+        // An eviction while reading must not be overwritten by the older answer.
+        const revision = bumpCount;
+        const lookup = this.getEntitlementDetails(companyId, featureKey);
+        moduleDetailsInFlight.set(cacheKey, lookup);
+        try {
+            const data = await lookup;
+            if (revision === bumpCount) moduleDetailsCache.set(cacheKey, { data, cachedAt: now });
+            return data;
+        } finally {
+            moduleDetailsInFlight.delete(cacheKey);
+        }
+    }
+
+    /**
      * Resolves Quick Meeting quota and cycle based strictly on PlanFeature.
      * Fail closed: if QUICK_MEETINGS is not in the plan, returns enabled: false.
      */
     static async getQuickMeetingLimits(companyId: string): Promise<{
+        enabled: boolean;
+        monthlyLimit: number;
+        isUnlimited: boolean;
+        billingCycle: string;
+        planName: string;
+    }> {
+        // Read once per request where reuse is on (several capabilities ask for it).
+        return memoizeInRequest(`quick-meeting-limits:${String(companyId)}`, () => this.readQuickMeetingLimits(companyId));
+    }
+
+    private static async readQuickMeetingLimits(companyId: string): Promise<{
         enabled: boolean;
         monthlyLimit: number;
         isUnlimited: boolean;
@@ -728,8 +811,15 @@ export class EntitlementService {
 
         const nowMs = Date.now();
         const periodEndMs = sub?.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : Infinity;
-        const isNotExpired = !sub?.currentPeriodEnd || (periodEndMs + GRACE_PERIOD_MS) >= nowMs;
-        const isActive = sub && (sub.status === 'ACTIVE' || sub.status === 'TRIALING' || (sub.status === 'PAST_DUE' && isNotExpired)) && isNotExpired;
+        const isNotExpired = !sub?.currentPeriodEnd || (periodEndMs + graceMs()) >= nowMs;
+        // Previously also PAST_DUE inside the grace period; the one policy does not count PAST_DUE.
+        const legacyActive = Boolean(sub && (sub.status === 'ACTIVE' || sub.status === 'TRIALING' || (sub.status === 'PAST_DUE' && isNotExpired)) && isNotExpired);
+        const centralActive = evaluateSubscription(sub, nowMs).valid;
+        const qmMode = this.mode(companyId);
+        if (qmMode === 'shadow' && legacyActive !== centralActive) {
+            noteEntitlementDifference(String(companyId), 'QUICK_MEETINGS', legacyActive ? 'SUBSCRIPTION_WOULD_BE_INVALID' : 'SUBSCRIPTION_WOULD_BE_VALID');
+        }
+        const isActive = qmMode === 'enforce' ? centralActive : legacyActive;
 
         if (!isActive) {
             return {

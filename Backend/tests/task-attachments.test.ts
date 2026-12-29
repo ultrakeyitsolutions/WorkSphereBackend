@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import { app } from '../src/app';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 
 const mocks = vi.hoisted(() => ({
     taskFindOne: vi.fn(),
@@ -13,6 +15,10 @@ const mocks = vi.hoisted(() => ({
     userFindById: vi.fn(),
     companyFindById: vi.fn(),
 }));
+
+// Authorization is stubbed in this file (see below); rule task-write answers the same.
+vi.mock('../src/modules/access-control/task-access.service', async (importOriginal) =>
+    (await import('./helpers/allow-task-access')).allowTaskAccess(importOriginal));
 
 vi.mock('../src/modules/tasks/task.model', () => ({
     Task: {
@@ -114,15 +120,20 @@ describe('Task Attachments & Voice Notes API', () => {
             status: 'ACTIVE'
         });
 
-        mocks.userFindById.mockReturnValue({
-            populate: vi.fn().mockResolvedValue({
-                _id: '65f000000000000000000210',
-                name: 'P Kanka Raju',
-                email: 'kanakaraju.pilli@ultrakeyit.com',
-                isActive: true,
-                companyId: '65f000000000000000000028'
-            })
-        });
+        // Each token's own account: the admin token belongs to the admin.
+        mocks.userFindById.mockImplementation((id: any) => ({
+            populate: vi.fn().mockResolvedValue(String(id) === '65f000000000000000000001'
+                ? { _id: '65f000000000000000000001', email: 'admin@company.com', isActive: true, companyId: '65f000000000000000000028', role: { name: 'COMPANY_ADMIN' } }
+                : {
+                    _id: '65f000000000000000000210',
+                    name: 'P Kanka Raju',
+                    email: 'kanakaraju.pilli@ultrakeyit.com',
+                    isActive: true,
+                    companyId: '65f000000000000000000028',
+                    role: { name: 'EMPLOYEE' },
+                })
+        }));
+        mockCompanyMembers(CompanyMember, { '65f000000000000000000210': { status: 'ACTIVE', memberType: 'EMPLOYEE' } }, 'original');
 
         mocks.taskFindOne.mockResolvedValue({
             _id: TASK_ID,

@@ -4,31 +4,43 @@ import { env } from './env';
 // ─── Mail transporter (lazy-initialised singleton) ────────────────────────────
 
 let _transporter: Transporter | null = null;
+/** The settings it was made with: they can change on the platform settings page. */
+let madeWith = '';
+
+export interface SmtpSettings {
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+    encryption: string;
+}
+
+export function createSmtpTransport(s: SmtpSettings): Transporter {
+    return nodemailer.createTransport({
+        host: s.host,
+        port: s.port,
+        secure: s.encryption === 'ssl' || (s.port === 465 && s.encryption !== 'none'), // 465 (SMTPS), otherwise STARTTLS
+        auth: s.username ? { user: s.username, pass: s.password } : undefined,
+        tls: {
+            // Always verify the mail server's certificate; a self-signed dev
+            // server needs an explicit MAIL_ALLOW_SELF_SIGNED=true.
+            rejectUnauthorized: process.env.MAIL_ALLOW_SELF_SIGNED !== 'true',
+        },
+        connectionTimeout: 10000,
+        greetingTimeout: 10000,
+        socketTimeout: 20000,
+    });
+}
 
 export function getMailTransporter(): Transporter {
-    if (_transporter) return _transporter;
-
     const driver = env.MAIL_DRIVER;
+    const smtp: SmtpSettings = { host: env.MAIL_HOST, port: env.MAIL_PORT, username: env.MAIL_USERNAME, password: env.MAIL_PASSWORD, encryption: env.MAIL_ENCRYPTION };
+    const settings = JSON.stringify([driver, smtp]);
+    if (_transporter && settings === madeWith) return _transporter;
+    madeWith = settings;
 
     if (driver === 'smtp') {
-        const isSecure = env.MAIL_ENCRYPTION === 'ssl' || (env.MAIL_PORT === 465 && env.MAIL_ENCRYPTION !== 'none');
-        _transporter = nodemailer.createTransport({
-            host: env.MAIL_HOST,
-            port: env.MAIL_PORT,
-            secure: isSecure, // true for port 465 (SMTPS), false for 587 (STARTTLS)
-            auth: {
-                user: env.MAIL_USERNAME,
-                pass: env.MAIL_PASSWORD,
-            },
-            tls: {
-                // Always verify the mail server's certificate; a self-signed dev
-                // server needs an explicit MAIL_ALLOW_SELF_SIGNED=true.
-                rejectUnauthorized: process.env.MAIL_ALLOW_SELF_SIGNED !== 'true',
-            },
-            connectionTimeout: 10000,
-            greetingTimeout: 10000,
-            socketTimeout: 20000,
-        });
+        _transporter = createSmtpTransport(smtp);
     } else if (driver === 'sendmail') {
         _transporter = nodemailer.createTransport({ sendmail: true });
     } else {
@@ -40,7 +52,10 @@ export function getMailTransporter(): Transporter {
 }
 
 export const mailDefaults = {
-    from: `"${env.MAIL_FROM_NAME}" <${env.MAIL_FROM_ADDRESS}>`,
+    /** Read each time: the sender name can change on the platform settings page. */
+    get from() {
+        return `"${env.MAIL_FROM_NAME}" <${env.MAIL_FROM_ADDRESS}>`;
+    },
 };
 
 /**

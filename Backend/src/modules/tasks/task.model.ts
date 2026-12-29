@@ -2,6 +2,7 @@
 import './status.model';
 import './stage.model';
 import { softDeletePlugin } from '../../utils/soft-delete.plugin';
+import { taskChanges } from './task-changes';
 
 export enum TaskPriority {
     LOW = 'LOW',
@@ -236,6 +237,24 @@ taskSchema.pre('save', async function () {
     } else if (this.completedDate) {
         this.completedDate = undefined;
     }
+});
+
+// Companies' webhooks hear about every saved task (after the hook above, which sets completedDate).
+taskSchema.pre('save', function () {
+    this.$locals.change = this.isNew ? 'created'
+        : this.isModified('deletedAt') && this.deletedAt ? 'deleted'
+        : this.isModified('completedDate') && this.completedDate ? 'completed'
+        : this.isModified() ? 'updated' : null;
+});
+taskSchema.post('save', function () {
+    const kind = this.$locals.change as 'created' | 'updated' | 'completed' | 'deleted' | null;
+    if (kind) taskChanges.emit('change', { companyId: String(this.companyId), taskId: String(this._id), kind, title: this.title, projectId: String(this.projectId) });
+});
+// Finishing a task with its timer updates it without loading it.
+taskSchema.post('updateOne', function () {
+    const { _id } = this.getFilter();
+    const set = (this.getUpdate() as any)?.$set;
+    if (_id && set?.completedDate) taskChanges.emit('change', { taskId: String(_id), kind: 'completed' });
 });
 
 export const Task = model<ITask>('Task', taskSchema);

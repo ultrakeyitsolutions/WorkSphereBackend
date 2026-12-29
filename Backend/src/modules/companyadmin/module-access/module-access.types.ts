@@ -43,9 +43,18 @@ export interface IEmployeeOverride {
     updatedBy?: Types.ObjectId | null;
 }
 
+/** A department's or team's own page switches (applied while the company uses the simple switches). */
+export interface IGroupModuleOverride {
+    /** `DEPARTMENT:<id>` or `TEAM:<id>`. */
+    targetKey: string;
+    overrides: Map<string, OverrideState> | Record<string, OverrideState>;
+    updatedAt?: Date;
+    updatedBy?: Types.ObjectId | null;
+}
+
 export interface IModuleAccessAuditEntry {
     actorId: Types.ObjectId;
-    action: 'GLOBAL_UPDATE' | 'EMPLOYEE_OVERRIDE_UPDATE' | 'BULK_OVERRIDE_UPDATE' | 'OVERRIDE_RESET';
+    action: 'GLOBAL_UPDATE' | 'EMPLOYEE_OVERRIDE_UPDATE' | 'BULK_OVERRIDE_UPDATE' | 'OVERRIDE_RESET' | 'GROUP_OVERRIDE_UPDATE';
     affectedModuleKeys: ModuleKey[];
     affectedEmployeeIds?: Types.ObjectId[];
     details?: string;
@@ -56,6 +65,7 @@ export interface ICompanyModuleAccess {
     companyId: Types.ObjectId;
     globalSettings: Record<ModuleKey, boolean>;
     employeeOverrides: IEmployeeOverride[];
+    groupOverrides?: IGroupModuleOverride[];
     auditHistory: IModuleAccessAuditEntry[];
     schemaVersion: number;
     updatedBy?: Types.ObjectId | null;

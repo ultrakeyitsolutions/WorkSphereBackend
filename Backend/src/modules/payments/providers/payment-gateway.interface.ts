@@ -4,6 +4,30 @@ export interface CreateOrderParams {
     currency: string;
     notes?: Record<string, string>;
     idempotencyKey?: string;
+    /** Capture the payment without a separate call (required for automatic renewal charges). */
+    autoCapture?: boolean;
+    /** Present when this payment also authorises automatic renewals. */
+    mandate?: { customerId: string; method: 'card' | 'upi'; maxAmount: number; expireAt: Date };
+}
+
+export interface CreateCustomerParams {
+    name: string;
+    email?: string;
+    contact?: string;
+    notes?: Record<string, string>;
+}
+
+export interface ChargeTokenParams {
+    email: string;
+    contact: string;
+    amount: number; // minor units, equal to the order amount
+    currency: string;
+    orderId: string;
+    customerId: string;
+    tokenId: string;
+    method: 'card' | 'upi';
+    description?: string;
+    notes?: Record<string, string>;
 }
 
 export interface GatewayOrderResult {
@@ -28,6 +52,10 @@ export interface GatewayPaymentResult {
     currency: string;
     status: 'captured' | 'authorized' | 'failed' | 'refunded' | string;
     method?: string;
+    /** Mandate created or used by this payment. */
+    tokenId?: string | null;
+    email?: string | null;
+    contact?: string | null;
     errorCode?: string | null;
     errorDescription?: string | null;
     errorSource?: string | null;
@@ -79,4 +107,7 @@ export interface IPaymentGatewayAdapter {
     refundPayment(params: RefundParams): Promise<GatewayRefundResult>;
     createSubscription?(params: CreateSubscriptionParams): Promise<GatewaySubscriptionResult>;
     cancelSubscription?(providerSubscriptionId: string): Promise<boolean>;
+    createCustomer?(params: CreateCustomerParams): Promise<string>;
+    chargeToken?(params: ChargeTokenParams): Promise<{ providerPaymentId: string }>;
+    cancelToken?(customerId: string, tokenId: string): Promise<void>;
 }

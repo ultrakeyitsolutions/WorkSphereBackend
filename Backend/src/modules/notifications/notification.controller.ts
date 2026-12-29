@@ -25,7 +25,10 @@ export const getNotifications = async (req: AuthenticatedRequest, res: Response)
         const rawIsRead = req.query.isRead;
         const isRead = rawIsRead === 'true' ? true : rawIsRead === 'false' ? false : undefined;
 
-        const result = await service.getUserNotifications(userId, companyId, page, limit, isRead);
+        // Optional: only one notification type (the announcement card asks for SYSTEM_ANNOUNCEMENT)
+        const type = typeof req.query.type === 'string' && req.query.type ? req.query.type : undefined;
+
+        const result = await service.getUserNotifications(userId, companyId, page, limit, isRead, type);
 
         return res.status(200).json({
             success: true,

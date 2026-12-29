@@ -104,6 +104,8 @@ export interface OvertimeRecord {
 export type TimelineEventKind =
     | 'CHECK_IN'
     | 'CHECK_OUT'
+    | 'BREAK_START'
+    | 'BREAK_END'
     | 'TASK_STARTED'
     | 'TASK_PAUSED'
     | 'TASK_RESUMED'

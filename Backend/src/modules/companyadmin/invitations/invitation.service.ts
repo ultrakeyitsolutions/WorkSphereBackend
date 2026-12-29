@@ -1,4 +1,5 @@
 
+import { CompanySecurityPolicyService } from '../settings/company-security-policy.service';
 import crypto from 'crypto';
 import mongoose, { Types } from 'mongoose';
 import { env } from '../../../config/env';
@@ -18,6 +19,10 @@ import { SubscriptionQuotaService } from '../../../services/subscription-quota.s
 import { AppError } from '../../../utils/AppError';
 import { isEmailProviderQuotaError } from './invitation-rate-limit.service';
 import { buildTenantBaseUrl } from '../../../utils/tenant-url.util';
+import { Team } from '../../teams/team.model';
+import { Project } from '../projects/project.model';
+import { ALL_MANAGER_PERMISSION_KEYS } from '../../manager/constants/manager.constants';
+import { MembershipPermissionService } from '../../access-control/membership-permissions.service';
 
 /**
  * An invitation opened on another company's subdomain must not be usable there.
@@ -61,6 +66,78 @@ export interface InviteMemberInput {
     roleId: string;
     designationId: string;
     memberType: 'EMPLOYEE' | 'CLIENT' | 'MANAGER';
+    /** PR 7: Manager invitations only. Nothing sensitive is chosen unless the admin chose it. */
+    managerSetup?: {
+        workspaceAccess?: boolean;
+        permissions?: string[];
+        teamIds?: string[];
+        projectIds?: string[];
+        employeeIds?: string[];
+        accessLevel?: 'READ_ONLY' | 'LIMITED' | 'FULL';
+        assignmentPermissions?: string[];
+    } | null;
+}
+
+const MANAGER_KEYS = new Set<string>(ALL_MANAGER_PERMISSION_KEYS);
+const uniqueIds = (ids: unknown): string[] => [...new Set((Array.isArray(ids) ? ids : []).map(String))];
+
+/** The teams, projects and employees of this company among those requested (one query each per batch). */
+export async function validManagerResources(companyId: Types.ObjectId, members: InviteMemberInput[]) {
+    const all = (field: 'teamIds' | 'projectIds' | 'employeeIds') =>
+        [...new Set(members.flatMap((m) => uniqueIds(m.managerSetup?.[field])))].filter((id) => Types.ObjectId.isValid(id));
+    const [teamIds, projectIds, employeeIds] = [all('teamIds'), all('projectIds'), all('employeeIds')];
+    const [teams, projects, employees] = await Promise.all([
+        teamIds.length ? Team.find({ _id: { $in: teamIds }, companyId, isArchived: false }, '_id', { lean: true }) : [],
+        projectIds.length ? Project.find({ _id: { $in: projectIds }, companyId, deletedAt: null }, '_id', { lean: true }) : [],
+        employeeIds.length ? CompanyMember.find({ companyId, userId: { $in: employeeIds }, status: 'ACTIVE' }, 'userId', { lean: true }) : [],
+    ]);
+    return {
+        teams: new Set((teams as any[]).map((t) => String(t._id))),
+        projects: new Set((projects as any[]).map((p) => String(p._id))),
+        employees: new Set((employees as any[]).map((e) => String(e.userId))),
+    };
+}
+
+/** The setup as stored, or an error naming what is wrong. */
+export function normalizeManagerSetup(
+    setup: NonNullable<InviteMemberInput['managerSetup']>,
+    valid: Awaited<ReturnType<typeof validManagerResources>>
+) {
+    const permissions = uniqueIds(setup.permissions);
+    const assignmentPermissions = uniqueIds(setup.assignmentPermissions);
+    if ([...permissions, ...assignmentPermissions].some((p) => !MANAGER_KEYS.has(p))) {
+        throw new Error('Unknown manager permission in the manager setup');
+    }
+    const ids = (field: 'teamIds' | 'projectIds' | 'employeeIds', set: Set<string>) => {
+        const list = uniqueIds(setup[field]);
+        if (list.some((id) => !set.has(id))) throw new Error('Some selected teams, projects or employees are not in this organization');
+        return list.map((id) => new Types.ObjectId(id));
+    };
+    const accessLevel = setup.accessLevel ?? 'READ_ONLY';
+    return {
+        workspaceAccess: setup.workspaceAccess === true,
+        permissions,
+        teamIds: ids('teamIds', valid.teams),
+        projectIds: ids('projectIds', valid.projects),
+        employeeIds: ids('employeeIds', valid.employees),
+        accessLevel,
+        assignmentPermissions: accessLevel === 'LIMITED' ? assignmentPermissions : [],
+    };
+}
+
+/**
+ * The Manager Workspace chosen at invitation, granted once the person has joined (through
+ * Module Access, like every grant). A failure here never undoes the joining: it is logged
+ * without personal data and the admin can grant it in Module Access.
+ */
+async function grantInvitedManagerWorkspace(companyId: unknown, userId: unknown, invitedBy: unknown) {
+    try {
+        const { ManagerLifecycleService } = await import('../../manager/services/manager-lifecycle.service.js');
+        const actor = invitedBy && Types.ObjectId.isValid(String(invitedBy)) ? String(invitedBy) : String(userId);
+        await ManagerLifecycleService.setWorkspaceAccess(String(companyId), String(userId), actor, true);
+    } catch (error: any) {
+        console.warn(JSON.stringify({ level: 'warn', component: 'invitation-service', event: 'manager_workspace_grant_failed', companyId: String(companyId), userId: String(userId), error: String(error?.name || 'Error') }));
+    }
 }
 
 export interface AcceptInvitationInput {
@@ -136,6 +213,10 @@ export class InvitationService {
             }).lean(),
         ]);
 
+        const managerResources = members.some((m) => m.managerSetup)
+            ? await validManagerResources(companyObjId, members)
+            : { teams: new Set<string>(), projects: new Set<string>(), employees: new Set<string>() };
+
         const roleById = new Map<string, any>();
         for (const r of roles) roleById.set(String(r._id), r);
         const designationById = new Map<string, any>();
@@ -181,7 +262,7 @@ export class InvitationService {
         }
 
         const outcomes = await processWithLimit<MemberOutcome>(members, async (member) => {
-            const { emailOrPhone, roleId, designationId, memberType } = member;
+            const { emailOrPhone, roleId, designationId, memberType, managerSetup } = member;
             const memberStart = Date.now();
 
             try {
@@ -209,6 +290,10 @@ export class InvitationService {
                 const designation = designationById.get(designationId);
                 if (!designation) throw new Error(`Designation ${designationId} not found or does not belong to this company`);
                 if (!designation.isActive) throw new Error(`Designation "${designation.name}" is not active`);
+
+                // ── Manager setup (PR 7) ───────────────────────────────────
+                if (managerSetup && memberType !== 'MANAGER') throw new Error('Manager setup applies only to invitations as Manager');
+                const storedManagerSetup = managerSetup ? normalizeManagerSetup(managerSetup, managerResources) : null;
 
                 // ── Strict: already a member of THIS company? ──────────────
                 if (email) {
@@ -276,6 +361,7 @@ export class InvitationService {
                     roleId: new Types.ObjectId(roleId),
                     designationId: new Types.ObjectId(designationId),
                     memberType,
+                    managerSetup: storedManagerSetup,
                     invitedByUserId: invitedByObjId,
                     tokenHash,
                     expiresAt,
@@ -568,9 +654,20 @@ export class InvitationService {
                     memberType: invitation.memberType,
                     status: 'ACTIVE',
                     joinedAt: new Date(),
+                    // PR 9: company-specific permissions from the start, nothing overridden:
+                    // no individual grant of another organization is carried in.
+                    ...MembershipPermissionService.newMembershipFields(),
                 }],
                 { session }
             );
+
+            // Joining as Manager goes through the shared lifecycle (view-only baseline in enforce).
+            let grantManagerWorkspace = false;
+            if (invitation.memberType === 'MANAGER') {
+                const { ManagerLifecycleService } = await import('../../manager/services/manager-lifecycle.service.js');
+                ({ grantWorkspace: grantManagerWorkspace } = await ManagerLifecycleService.onInvitedManagerJoined(
+                    company._id as any, user._id as any, (invitation as any).invitedByUserId, session, (invitation as any).managerSetup));
+            }
 
             // Mark invitation as ACCEPTED
             await Invitation.findByIdAndUpdate(
@@ -584,6 +681,7 @@ export class InvitationService {
             );
 
             await session.commitTransaction();
+            if (grantManagerWorkspace) await grantInvitedManagerWorkspace(company._id, user._id, (invitation as any).invitedByUserId);
 
             // Generate tokens
             const payload = { userId: String(user._id), email: user.email, role: (user.role as any)?.name || 'User', ...companySessionClaims(company) };
@@ -651,6 +749,11 @@ export class InvitationService {
                 systemRole = created;
             }
 
+            CompanySecurityPolicyService.assertLength(
+                input.password,
+                (await CompanySecurityPolicyService.get(String(company._id))).minPasswordLength
+            );
+
             // Hash password
             const passwordHash = await hashPassword(input.password);
 
@@ -681,9 +784,20 @@ export class InvitationService {
                     memberType: invitation.memberType,
                     status: 'ACTIVE',
                     joinedAt: new Date(),
+                    // PR 9: company-specific permissions from the start, nothing overridden:
+                    // no individual grant of another organization is carried in.
+                    ...MembershipPermissionService.newMembershipFields(),
                 }],
                 { session }
             );
+
+            // Joining as Manager goes through the shared lifecycle (view-only baseline in enforce).
+            let grantManagerWorkspace = false;
+            if (invitation.memberType === 'MANAGER') {
+                const { ManagerLifecycleService } = await import('../../manager/services/manager-lifecycle.service.js');
+                ({ grantWorkspace: grantManagerWorkspace } = await ManagerLifecycleService.onInvitedManagerJoined(
+                    company._id as any, newUser._id as any, (invitation as any).invitedByUserId, session, (invitation as any).managerSetup));
+            }
 
             // Mark invitation ACCEPTED
             await Invitation.findByIdAndUpdate(
@@ -697,6 +811,7 @@ export class InvitationService {
             );
 
             await session.commitTransaction();
+            if (grantManagerWorkspace) await grantInvitedManagerWorkspace(company._id, newUser._id, (invitation as any).invitedByUserId);
 
             const payload = { userId: String(newUser._id), email: newUser.email, role: 'User', ...companySessionClaims(company) };
             const accessToken = generateAccessToken(payload);

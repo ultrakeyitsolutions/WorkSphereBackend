@@ -23,6 +23,8 @@ const conversationParticipantSchema = new Schema<IConversationParticipantDocumen
             type: Date,
             default: Date.now,
         },
+        role: { type: String, enum: ['ADMIN', 'MEMBER'] },
+        muted: { type: Boolean },
     },
     {
         timestamps: false,

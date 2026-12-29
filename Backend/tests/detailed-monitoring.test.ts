@@ -149,7 +149,7 @@ describe('Break time comes from real break events', () => {
             ],
             new Date('2026-12-09T08:10:00Z')
         );
-        expect(res).toEqual({ minutes: 30, count: 2, isOnBreak: true });
+        expect(res).toMatchObject({ minutes: 30, count: 2, isOnBreak: true });
     });
 
     it('ignores a stray end and an open break with no end time', () => {

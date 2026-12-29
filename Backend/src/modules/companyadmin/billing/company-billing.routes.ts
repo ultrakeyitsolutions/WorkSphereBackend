@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { RedisRateLimitStore } from '../../../middleware/redis-rate-limit.store';
 import { CompanyBillingController } from './company-billing.controller';
 import { authenticate } from '../../../middleware/auth.middleware';
 import { authorizeRoles } from '../../../middleware/authorization.middleware';
@@ -15,6 +17,18 @@ router.use(authenticate);
  */
 const companyAdminOnly = authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin');
 
+/** Codes must not be found by trying. Per company. */
+const couponLimiter = rateLimit({
+    store: new RedisRateLimitStore('coupon-quote'),
+    passOnStoreError: true,
+    windowMs: 15 * 60 * 1000,
+    limit: 40,
+    keyGenerator: (req: any) => String(req.currentUser?.companyId || req.user?.userId || 'unknown'),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { success: false, message: 'Too many tries. Please wait 15 minutes.' },
+});
+
 // GET /api/v1/company/billing/overview
 router.get('/overview', CompanyBillingController.getOverview);
 
@@ -26,6 +40,9 @@ router.get('/invoices/:attemptId', CompanyBillingController.getInvoice);
 
 // POST /api/v1/company/billing/upgrade
 router.post('/upgrade', companyAdminOnly, CompanyBillingController.initiateUpgrade);
+
+// POST /api/v1/company/billing/quote — price with a coupon, nothing is charged
+router.post('/quote', companyAdminOnly, couponLimiter, CompanyBillingController.quote);
 
 // POST /api/v1/company/billing/schedule-change — cheaper plan, starts after the current paid plan ends
 router.post('/schedule-change', companyAdminOnly, CompanyBillingController.scheduleChange);
@@ -41,6 +58,9 @@ router.delete('/plan-change-requests/:requestId', companyAdminOnly, CompanyBilli
 
 // POST /api/v1/company/billing/upgrade-requests
 router.post('/upgrade-requests', companyAdminOnly, CompanyBillingController.requestUpgrade);
+
+// DELETE /api/v1/company/billing/autopay — turn automatic renewal off
+router.delete('/autopay', companyAdminOnly, CompanyBillingController.turnOffAutoPay);
 
 // GET /api/v1/company/billing/notifications
 router.get('/notifications', CompanyBillingController.getNotifications);

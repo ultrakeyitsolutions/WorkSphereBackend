@@ -418,7 +418,8 @@ export class CloudinaryStorageProvider implements StorageProvider {
             } catch {}
         }
 
-        const reqHeaders: Record<string, string> = {};
+        // The bytes as stored: a compressed answer would not match its Content-Length.
+        const reqHeaders: Record<string, string> = { 'Accept-Encoding': 'identity' };
         if (range) {
             reqHeaders['Range'] = range;
         }
@@ -441,7 +442,7 @@ export class CloudinaryStorageProvider implements StorageProvider {
                         statusCode: response.status,
                         headers: {
                             'content-type': response.headers.get('content-type') || (resourceType === 'video' ? 'video/mp4' : 'application/octet-stream'),
-                            'content-length': response.headers.get('content-length') || undefined,
+                            'content-length': response.headers.get('content-encoding') ? undefined : response.headers.get('content-length') || undefined,
                             'content-range': response.headers.get('content-range') || undefined,
                             'accept-ranges': response.headers.get('accept-ranges') || 'bytes',
                             'etag': response.headers.get('etag') || undefined,

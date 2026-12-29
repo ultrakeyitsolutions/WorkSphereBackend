@@ -8,7 +8,12 @@ import {
     EscalationCategory,
 } from '../constants/escalation.constants';
 import { sendSuccess, sendError } from '../../../utils/response';
-import { EscalationController } from './escalation.controller';
+import { EscalationAccess } from '../services/EscalationAccess';
+
+/** Managers' reports cover their own people only (EscalationAccess). */
+const userOf = (req: AuthenticatedRequest) => ({
+    userId: String(req.currentUser?.userId), companyId: String(req.currentUser?.companyId), role: String(req.currentUser?.role || ''),
+});
 
 export class EscalationReportController {
     /**
@@ -31,6 +36,8 @@ export class EscalationReportController {
             if (Object.keys(dateMatch).length > 0) {
                 matchStage.createdAt = dateMatch;
             }
+            const eventMatch = { ...matchStage, ...(await EscalationAccess.eventFilter(userOf(req))) };
+            Object.assign(matchStage, await EscalationAccess.caseFilter(userOf(req)));
 
             // Status counts aggregation
             const statusAggregation = await EscalationCase.aggregate([
@@ -59,7 +66,7 @@ export class EscalationReportController {
 
             // Total violations & unique employees from EscalationEvent
             const eventAggregation = await EscalationEvent.aggregate([
-                { $match: matchStage },
+                { $match: eventMatch },
                 {
                     $group: {
                         _id: null,
@@ -206,7 +213,7 @@ export class EscalationReportController {
             const companyObjId = new Types.ObjectId(companyId);
             const { startDate, endDate } = req.query as any;
 
-            const matchStage: any = { companyId: companyObjId };
+            const matchStage: any = { companyId: companyObjId, ...(await EscalationAccess.caseFilter(userOf(req))) };
             if (startDate || endDate) {
                 matchStage.createdAt = {};
                 if (startDate) matchStage.createdAt.$gte = new Date(`${startDate}T00:00:00.000Z`);
@@ -249,6 +256,7 @@ export class EscalationReportController {
             const cases = await EscalationCase.find({
                 companyId: new Types.ObjectId(companyId),
                 category: category as any,
+                ...(await EscalationAccess.caseFilter(userOf(req))),
             })
                 .populate('employeeId', 'name email avatar')
                 .populate('assignedManager', 'name email')
@@ -269,6 +277,10 @@ export class EscalationReportController {
         try {
             const companyId = req.currentUser?.companyId;
             const { employeeId } = req.params as { employeeId: string };
+            const allowed = await EscalationAccess.employeeIds(userOf(req));
+            if (allowed && !allowed.includes(employeeId)) {
+                return sendError(res, 'Access denied: This person is outside your authorized scope', 403);
+            }
 
             const [cases, events] = await Promise.all([
                 EscalationCase.find({
@@ -308,14 +320,15 @@ export class EscalationReportController {
             const limitNum = Math.min(100, Math.max(1, Number(limit)));
             const skip = (pageNum - 1) * limitNum;
 
+            const filter = { companyId: new Types.ObjectId(companyId), ...(await EscalationAccess.eventFilter(userOf(req))) };
             const [events, total] = await Promise.all([
-                EscalationEvent.find({ companyId: new Types.ObjectId(companyId) })
+                EscalationEvent.find(filter)
                     .populate('employeeId', 'name email avatar')
                     .sort({ eventTimestamp: -1 })
                     .skip(skip)
                     .limit(limitNum)
                     .lean(),
-                EscalationEvent.countDocuments({ companyId: new Types.ObjectId(companyId) }),
+                EscalationEvent.countDocuments(filter),
             ]);
 
             return sendSuccess(res, 'Escalation events history retrieved', {

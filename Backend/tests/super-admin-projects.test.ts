@@ -11,7 +11,7 @@ import superAdminRouter from '../src/modules/super-admin';
 
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/companyadmin/projects/project.model', () => ({

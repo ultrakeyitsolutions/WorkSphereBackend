@@ -28,6 +28,11 @@ export class CallService {
             throw new Error('CONVERSATION_NOT_FOUND');
         }
 
+        // Calls are part of project chats only
+        if (!conversation.projectId || (conversation.type && conversation.type !== 'PRIVATE')) {
+            throw new Error('CALLS_NOT_AVAILABLE');
+        }
+
         // 2. Verify caller is a participant
         const isParticipant = await ConversationParticipant.exists({
             conversationId,

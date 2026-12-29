@@ -36,10 +36,10 @@ const ACTIVE_TRACKING = [TrackingState.TRACKING, TrackingState.PAUSED, TrackingS
  *
  *   workStatus (first match wins):
  *     ON_LEAVE     approved leave today and not checked in
+ *     ON_BREAK     checked in with an open break
  *     IN_MEETING   joined an in-progress meeting and has not left it
  *     WORKING      a task timer is running
- *     ON_BREAK     checked in with an open break, or the task timer is paused / on hold
- *     IDLE         checked in, no task timer running
+ *     IDLE         checked in, no task timer running (none, paused or on hold)
  *     CHECKED_OUT  checked in and out today
  *     OFFLINE      not checked in today
  *
@@ -217,7 +217,7 @@ export class EmployeePresenceService {
                       attendanceId: { $in: attendanceIds },
                       type: { $in: [AttendanceEventType.BREAK_START, AttendanceEventType.BREAK_END] },
                   })
-                      .select('attendanceId type timestamp')
+                      .select('attendanceId type timestamp metadata')
                       .lean()
                 : Promise.resolve([] as any[]),
             liveMeetings.length
@@ -283,12 +283,8 @@ export class EmployeePresenceService {
             // Breaks (an open break runs until check-out, or now while still checked in)
             const breakEvs = att ? breaksByAttendance.get(String(att._id)) ?? [] : [];
             const brk = sumBreakMinutes(breakEvs, checkOut ?? (isCheckedIn ? now : null));
-            let breakStartedAt: Date | null = null;
-            if (brk.isOnBreak) {
-                const starts = breakEvs.filter((e: any) => e.type === AttendanceEventType.BREAK_START).map((e: any) => new Date(e.timestamp).getTime());
-                breakStartedAt = starts.length ? new Date(Math.max(...starts)) : null;
-            }
-            const isOnAttendanceBreak = isCheckedIn && brk.isOnBreak;
+            const currentBreak = isCheckedIn ? brk.open : null;
+            const isOnAttendanceBreak = !!currentBreak;
             const breakMinutesToday = brk.minutes;
             const breakMs = brk.minutes * MS_PER_MIN;
 
@@ -304,9 +300,9 @@ export class EmployeePresenceService {
 
             let workStatus: EmployeeWorkStatus;
             if (onLeave) workStatus = 'ON_LEAVE';
+            else if (isOnAttendanceBreak) workStatus = 'ON_BREAK';
             else if (inMeeting.has(uid)) workStatus = 'IN_MEETING';
             else if (tracking?.state === TrackingState.TRACKING) workStatus = 'WORKING';
-            else if (isOnAttendanceBreak || (tracking && tracking.state !== TrackingState.TRACKING)) workStatus = 'ON_BREAK';
             else if (isCheckedIn) workStatus = 'IDLE';
             else if (checkIn && checkOut) workStatus = 'CHECKED_OUT';
             else workStatus = 'OFFLINE';
@@ -361,7 +357,9 @@ export class EmployeePresenceService {
                 lateMinutes,
                 isLate: lateMinutes > 0 || att?.punchStatus === 'LATE',
                 timerStartedAt,
-                breakStartedAt: isOnAttendanceBreak && breakStartedAt ? breakStartedAt.toISOString() : null,
+                breakStartedAt: currentBreak ? currentBreak.startedAt.toISOString() : null,
+                breakType: currentBreak?.type ?? null,
+                breakLimitMinutes: currentBreak?.limitMinutes ?? null,
                 meetingTitle: workStatus === 'IN_MEETING' ? inMeeting.get(uid) || null : null,
                 lastSeenAt: meta?.lastSeenAt ? meta.lastSeenAt.toISOString() : isOnline ? now.toISOString() : null,
                 lastHeartbeatAt: meta?.lastHeartbeatAt ? meta.lastHeartbeatAt.toISOString() : null,

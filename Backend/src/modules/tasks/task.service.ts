@@ -26,6 +26,7 @@ import { DeletionLogService, isCompanyAdminRole, requireDeleteReason } from '../
 import { SubscriptionQuotaService } from '../../services/subscription-quota.service';
 import { EscalationEngine } from '../escalation/services/EscalationEngine';
 import { EscalationCategory, EscalationSourceModule } from '../escalation/constants/escalation.constants';
+import { TaskAccessService, TaskCapabilities } from '../access-control/task-access.service';
 
 export class TaskService {
 
@@ -115,6 +116,8 @@ export class TaskService {
     static async getTaskContext(projectId: string, companyId: string, userId: string) {
         const project = await Project.findOne({ _id: projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        // The people and settings of a project are for those who can open it (rule: task-write).
+        await TaskAccessService.check({ userId, companyId }, { project }, 'VIEW', true, "You're not a member of this project.");
 
         const settings = await ProjectSettings.findOne({ projectId }).lean();
 
@@ -165,7 +168,7 @@ export class TaskService {
                     // Access through a linked team follows the same rule as createTask.
                     canCreateTask = true;
                 }
-                if (!canCreateTask && (await ProjectService.isCompanyAdminUser(userId))) canCreateTask = true;
+                if (!canCreateTask && (await ProjectService.isCompanyAdminUser(userId, companyId))) canCreateTask = true;
             }
         }
 
@@ -188,12 +191,17 @@ export class TaskService {
             nextItemNumber: ((settings as any)?.showTaskItemNumber ?? true)
                 ? ((settings as any)?.lastTaskItemNumber ?? 0) + 1
                 : null,
-            permissions: { canCreateTask }
+            permissions: { canCreateTask: await TaskAccessService.mayCreate({ userId, companyId }, project, canCreateTask) }
         };
     }
 
     // ─── Create Task ──────────────────────────────────────────────────────────
-    static async createTask(data: any, companyId: string, userId: string) {
+    /**
+     * @param options.managerScopeChecked the Manager Workspace has already decided this: the
+     *        manager holds "Create tasks" and their assignment covers the project, so they need
+     *        not be a member of it (as updateTask).
+     */
+    static async createTask(data: any, companyId: string, userId: string, options: { managerScopeChecked?: boolean } = {}) {
         const {
             projectId,
             moduleId,
@@ -223,12 +231,16 @@ export class TaskService {
             // rule getTaskContext uses for the "Create task" button. TASK_CREATE is not a
             // default member permission and cannot be granted in Member Permissions, so
             // requiring it here blocked every assigned member.
-            const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
+            const canAccess = options.managerScopeChecked || await ProjectService.canAccessProject(companyId, userId, projectId);
             if (!canAccess) throw new Error('PERMISSION_DENIED'); // Uses PERMISSION_DENIED to map to 403 Forbidden in controller
 
         // 2b. Project setting "Team members can create tasks"
         const settings = await ProjectSettings.findOne({ projectId }).lean();
-        await this.assertProjectAllowsTaskCreation(project, settings, companyId, userId);
+        if (!options.managerScopeChecked) {
+            await this.assertProjectAllowsTaskCreation(project, settings, companyId, userId);
+            // Clients create tasks only with an explicit grant (rule: task-write).
+            await TaskAccessService.check({ userId, companyId }, { project }, 'CREATE', true, 'You do not have permission to create tasks in this project');
+        }
 
         // 3. Validate the assignee is a project member
         if (assignedToId) {
@@ -459,7 +471,7 @@ export class TaskService {
     }
 
     /** Owner, project manager (in-charge) or team member of the project. */
-    private static async isProjectParticipant(project: any, userId: string): Promise<boolean> {
+    static async isProjectParticipant(project: any, userId: string): Promise<boolean> {
         if (!Types.ObjectId.isValid(userId)) return false;
         if (String(project.createdById) === String(userId)) return true;
         const [inCharge, member] = await Promise.all([
@@ -476,7 +488,7 @@ export class TaskService {
      */
     private static async assertProjectAllowsTaskCreation(project: any, settings: any, companyId: string, userId: string) {
         if (String(project.createdById) === String(userId)) return;
-        if (await ProjectService.isCompanyAdminUser(userId)) return;
+        if (await ProjectService.isCompanyAdminUser(userId, companyId)) return;
         if (await ProjectInCharge.exists({ projectId: project._id, userId })) return;
 
         const projectAllows = settings?.allowTeamMembersToCreateTasks ?? true;
@@ -606,7 +618,7 @@ export class TaskService {
     }
 
 
-    static async getTasksByProject(projectId: string, companyId: string, query: any = {}, userId?: string) {
+    static async getTasksByProject(projectId: string, companyId: string, query: any = {}, userId?: string, role?: string) {
         if (!Types.ObjectId.isValid(projectId)) throw new Error('PROJECT_NOT_FOUND');
         const project = await Project.findOne({ _id: projectId, companyId }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
@@ -614,6 +626,7 @@ export class TaskService {
         if (userId) {
             const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
             if (!canAccess) throw new Error('PERMISSION_DENIED');
+            await TaskAccessService.check({ userId, companyId, role }, { project }, 'VIEW', true, "You're not a member of this project.", { projectAccess: true });
         }
 
         const page = Math.max(1, Number(query.page) || 1);
@@ -675,7 +688,9 @@ export class TaskService {
             Task.countDocuments(filter)
         ]);
 
-        const mapped = tasks.map(t => this.mapTaskResponse(t, project.name));
+        const mapped = await this.withCapabilities(
+            userId ? { userId, companyId, role } : null, project, tasks, tasks.map(t => this.mapTaskResponse(t, project.name))
+        );
 
         return {
             tasks: mapped,
@@ -750,7 +765,7 @@ export class TaskService {
     }
 
     // ─── Get Task by ID ───────────────────────────────────────────────────────
-    static async getTaskById(taskId: string, companyId: string, userId?: string) {
+    static async getTaskById(taskId: string, companyId: string, userId?: string, role?: string) {
         const task = await Task.findOne({ _id: taskId, isArchived: false })
             .populate('assignedToId', 'name email avatar')
             .populate('createdBy', 'name email avatar')
@@ -769,17 +784,54 @@ export class TaskService {
         if (userId && !(await ProjectService.canAccessProject(companyId, userId, String(task.projectId)))) {
             throw new Error('PERMISSION_DENIED');
         }
+        if (userId) {
+            await TaskAccessService.check({ userId, companyId, role }, { project, task }, 'VIEW', true, "You're not a member of this task's project.", { projectAccess: true });
+        }
 
-        return this.mapTaskResponse(task, project.name);
+        const [mapped] = await this.withCapabilities(userId ? { userId, companyId, role } : null, project, [task], [this.mapTaskResponse(task, project.name)]);
+        return mapped;
+    }
+
+    /**
+     * Adds what this person may do with each task (`canEdit`, `canUpdateStatus`, `canAssign`,
+     * `canDelete`, `canComment`). Off and shadow: today's answers. Enforce: rule task-write.
+     */
+    private static async withCapabilities<T extends object>(
+        user: { userId: string; companyId: string; role?: string } | null,
+        project: any,
+        tasks: any[],
+        mapped: T[]
+    ): Promise<(T & Partial<TaskCapabilities>)[]> {
+        if (!user) return mapped;
+        const capabilities = await TaskAccessService.capabilitiesFor(user, project, tasks);
+        return mapped.map((item, i) => ({ ...item, ...capabilities[i] }));
     }
 
     // ─── Update Task ──────────────────────────────────────────────────────────
-    static async updateTask(taskId: string, data: any, companyId: string, userId: string) {
+    static async updateTask(
+        taskId: string,
+        data: any,
+        companyId: string,
+        userId: string,
+        options: { role?: string; managerScopeChecked?: boolean } = {}
+    ) {
         const task = await Task.findOne({ _id: taskId, isArchived: false });
         if (!task) throw new Error('TASK_NOT_FOUND');
 
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+        // What the change needs, from the fields it really changes (rule: task-write). The
+        // Manager Workspace has already checked the manager's scope (TeamAccessService).
+        if (!options.managerScopeChecked) {
+            await TaskAccessService.check(
+                { userId, companyId, role: options.role },
+                { project, task },
+                TaskAccessService.actionsForUpdate(task, data),
+                true,
+                'You do not have permission to change this task'
+            );
+        }
 
         const { isRecurring, recurrence, ...taskData } = data;
 
@@ -988,9 +1040,17 @@ export class TaskService {
         const project = await Project.findOne({ _id: task.projectId, companyId }).select('name').lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
 
-        if (!isCompanyAdminRole(actor.role) && String(task.createdBy) !== actor.userId) {
-            throw AppError.forbidden('Only the person who created this task or a company admin can delete it.');
-        }
+        // Today: the creator or a company admin. Rule task-write: also TASK_DELETE with a relationship to the project.
+        const deletableToday = isCompanyAdminRole(actor.role) || String(task.createdBy) === actor.userId;
+        await TaskAccessService.check(
+            { userId: actor.userId, companyId, role: actor.role },
+            () => TaskAccessService.loadTask(task._id),
+            'DELETE',
+            deletableToday,
+            TaskAccessService.mode() === 'enforce'
+                ? 'You do not have permission to delete this task.'
+                : 'Only the person who created this task or a company admin can delete it.'
+        );
 
         await this.stopActiveTracking(taskId, companyId);
         if (task.recurringRuleId) {
@@ -1030,6 +1090,7 @@ export class TaskService {
 
         const canAccess = await ProjectService.canAccessProject(companyId, userId, task.projectId.toString());
         if (!canAccess) throw new Error('PERMISSION_DENIED');
+        await TaskAccessService.check({ userId, companyId }, { project, task }, 'EDIT', true, 'You do not have permission to archive this task');
 
         // Stop active time tracking sessions
         await this.stopActiveTracking(taskId, companyId);
@@ -1080,6 +1141,7 @@ export class TaskService {
 
         const canAccess = await ProjectService.canAccessProject(companyId, userId, task.projectId.toString());
         if (!canAccess) throw new Error('PERMISSION_DENIED');
+        await TaskAccessService.check({ userId, companyId }, { project, task }, 'EDIT', true, 'You do not have permission to restore this task');
 
         // Enforce task quota before unarchiving
         await SubscriptionQuotaService.assertQuota(companyId, 'tasks', 1, { projectId: String(task.projectId) });
@@ -1120,6 +1182,7 @@ export class TaskService {
 
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        await TaskAccessService.check({ userId, companyId }, { project, task }, 'EDIT', true, 'You do not have permission to cancel this task');
 
         const cancelledStatus = await Status.findOne({ companyId, name: { $regex: /^cancelled$/i } }).lean();
         if (cancelledStatus) {
@@ -1168,21 +1231,23 @@ export class TaskService {
     }
 
     // ─── Recurrence Management ────────────────────────────────────────────────
-    static async getTaskRecurrence(taskId: string, companyId: string) {
+    static async getTaskRecurrence(taskId: string, companyId: string, userId?: string) {
         const task = await Task.findOne({ _id: taskId, isArchived: false }).lean();
         if (!task) throw new Error('TASK_NOT_FOUND');
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        if (userId) await TaskAccessService.check({ userId, companyId }, { project, task }, 'VIEW', true, "You're not a member of this task's project.");
         if (!task.recurringRuleId) return null;
         return RecurringRule.findOne({ _id: task.recurringRuleId }).lean();
     }
 
-    static async updateTaskRecurrence(taskId: string, recurrence: any, companyId: string) {
+    static async updateTaskRecurrence(taskId: string, recurrence: any, companyId: string, userId?: string) {
         const task = await Task.findOne({ _id: taskId, isArchived: false }).lean();
         if (!task) throw new Error('TASK_NOT_FOUND');
         if (!task.isRecurring || !task.recurringRuleId) throw new Error('NOT_RECURRING');
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        if (userId) await TaskAccessService.check({ userId, companyId }, { project, task }, 'EDIT', true, 'You do not have permission to change how this task repeats');
         const rule = await RecurringRule.findOne({ _id: task.recurringRuleId });
         if (!rule) throw new Error('RULE_NOT_FOUND');
 
@@ -1221,11 +1286,12 @@ export class TaskService {
         rule.isActive = !!next;
     }
 
-    static async deleteTaskRecurrence(taskId: string, companyId: string) {
+    static async deleteTaskRecurrence(taskId: string, companyId: string, userId?: string) {
         const task = await Task.findOne({ _id: taskId, isArchived: false });
         if (!task) throw new Error('TASK_NOT_FOUND');
         const project = await Project.findOne({ _id: task.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        if (userId) await TaskAccessService.check({ userId, companyId }, { project, task }, 'EDIT', true, 'You do not have permission to change how this task repeats');
         if (task.recurringRuleId) {
             await RecurringRule.updateOne({ _id: task.recurringRuleId }, { isActive: false });
         }
@@ -1267,6 +1333,13 @@ export class TaskService {
         // 2. Validate project
         const project = await Project.findOne({ _id: originalTask.projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+        // Reopening edits the task; reopening it for someone else also assigns it (rule: task-write).
+        const reassigns = !!data.assignedToId && String(data.assignedToId) !== String(originalTask.assignedToId ?? '');
+        await TaskAccessService.check(
+            { userId, companyId }, { project, task: originalTask }, reassigns ? ['EDIT', 'ASSIGN'] : 'EDIT', true,
+            'You do not have permission to reopen this task'
+        );
 
         // 3. Task must be in "Completed" or "Cancelled" state
         const stageName = (originalTask.stageId as any)?.name || '';
@@ -1414,9 +1487,10 @@ export class TaskService {
     }
 
     // ─── Get Project Members (for reopen assignment) ───────────────────────────
-    static async getProjectMembers(projectId: string, companyId: string) {
+    static async getProjectMembers(projectId: string, companyId: string, userId?: string) {
         const project = await Project.findOne({ _id: projectId, companyId, isArchived: false }).lean();
         if (!project) throw new Error('PROJECT_NOT_FOUND');
+        if (userId) await TaskAccessService.check({ userId, companyId }, { project }, 'VIEW', true, "You're not a member of this project.");
 
         const teamMembers = await ProjectTeamMember.find({ projectId })
             .populate('userId', 'name email avatar')
@@ -1466,6 +1540,9 @@ export class TaskService {
 
         const task = await Task.findOne({ _id: taskId, projectId, companyId });
         if (!task) throw AppError.notFound('Task not found');
+        await TaskAccessService.check(
+            { userId, companyId }, () => TaskAccessService.loadTask(task._id), 'EDIT', true, 'You do not have permission to plan this task'
+        );
 
         let sprintName = '';
         const previousSprintId = task.sprintId?.toString();
@@ -1544,6 +1621,9 @@ export class TaskService {
 
         const task = await Task.findOne({ _id: taskId, projectId, companyId });
         if (!task) throw AppError.notFound('Task not found');
+        await TaskAccessService.check(
+            { userId, companyId }, () => TaskAccessService.loadTask(task._id), 'EDIT', true, 'You do not have permission to plan this task'
+        );
 
         let releaseName = '';
         if (releaseId) {
@@ -1622,6 +1702,9 @@ export class TaskService {
 
         const task = await Task.findOne({ _id: taskId, projectId, companyId });
         if (!task) throw AppError.notFound('Task not found');
+        await TaskAccessService.check(
+            { userId, companyId }, () => TaskAccessService.loadTask(task._id), 'EDIT', true, 'You do not have permission to plan this task'
+        );
 
         if (sprintId !== undefined) {
             if (sprintId) {

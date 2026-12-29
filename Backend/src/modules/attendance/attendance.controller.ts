@@ -9,7 +9,9 @@ import { LeaveService } from './leave.service';
 import { HolidayService } from './holiday.service';
 import { CompOffService } from './comp-off.service';
 import { AttendanceReportService } from './attendance-report.service';
-import { AttendanceEventType } from './attendance.types';
+import { AttendanceRosterService } from './attendance-roster.service';
+import { assertCan } from '../access-control/can';
+import { isAdminRoleName } from '../permissions/effective-permissions';
 
 export class AttendanceController {
     // ── Employee Punch Endpoints ─────────────────────────────────────────────
@@ -44,34 +46,6 @@ export class AttendanceController {
         sendSuccess(res, 'Checked out successfully.', result, 200);
     });
 
-    static breakStart = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-        const companyId = req.user?.companyId;
-        const userId = req.user?.userId;
-        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
-
-        const result = await AttendanceService.recordBreak(
-            companyId,
-            userId,
-            AttendanceEventType.BREAK_START,
-            req.body
-        );
-        sendSuccess(res, 'Break started.', result, 200);
-    });
-
-    static breakEnd = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
-        const companyId = req.user?.companyId;
-        const userId = req.user?.userId;
-        if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
-
-        const result = await AttendanceService.recordBreak(
-            companyId,
-            userId,
-            AttendanceEventType.BREAK_END,
-            req.body
-        );
-        sendSuccess(res, 'Break ended.', result, 200);
-    });
-
     static getCurrentStatus = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
         const companyId = req.user?.companyId;
         const userId = req.user?.userId;
@@ -89,7 +63,7 @@ export class AttendanceController {
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
         const role = req.user?.role;
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const isAdmin = isAdminRoleName(role);
         if (isAdmin && req.query.employeeId) {
             userId = String(req.query.employeeId);
         }
@@ -104,7 +78,7 @@ export class AttendanceController {
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
         const role = req.user?.role;
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const isAdmin = isAdminRoleName(role);
         if (isAdmin && req.query.employeeId) {
             userId = String(req.query.employeeId);
         }
@@ -120,6 +94,15 @@ export class AttendanceController {
         const userId = req.user?.userId;
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
+        // An admin naming a person decides it there and then; everyone else sends a request about their own day.
+        const { employeeId } = req.body;
+        const isAdmin = isAdminRoleName(req.user?.role);
+        if (employeeId && (isAdmin || employeeId !== userId)) {
+            if (!isAdmin) throw AppError.forbidden('Only an admin can correct another person\'s attendance.');
+            const result = await AttendanceAdjustmentService.adjustForEmployee(companyId, userId, String(employeeId), req.body);
+            return sendSuccess(res, 'Attendance corrected.', result, 201);
+        }
+
         const adjustment = await AttendanceAdjustmentService.requestAdjustment(companyId, userId, req.body);
         sendSuccess(res, 'Attendance adjustment requested.', { adjustment }, 201);
     });
@@ -130,7 +113,7 @@ export class AttendanceController {
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
         const role = req.user?.role;
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const isAdmin = isAdminRoleName(role);
 
         const result = await AttendanceAdjustmentService.getAdjustments(companyId, {
             ...req.query,
@@ -184,7 +167,7 @@ export class AttendanceController {
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
         const role = req.user?.role;
-        const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const isAdmin = isAdminRoleName(role);
 
         const result = await LeaveService.getLeaves(companyId, {
             ...req.query,
@@ -262,7 +245,7 @@ export class AttendanceController {
         const companyId = req.user?.companyId;
         if (!companyId) throw AppError.unauthorized('Unauthorized');
 
-        const result = await AttendanceService.getAdminAttendanceList(companyId, req.query);
+        const result = await AttendanceRosterService.getDay(companyId, req.query);
         sendSuccess(res, 'Admin attendance list retrieved.', result, 200);
     });
 
@@ -299,7 +282,7 @@ export class AttendanceController {
         if (!companyId) throw AppError.unauthorized('Unauthorized');
 
         const role = req.user?.role;
-        const isAdmin = role === 'ADMIN' || role === 'Admin' || role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN';
+        const isAdmin = isAdminRoleName(role);
         const holidays = await HolidayService.getHolidays(companyId, req.query as any, { includeDrafts: isAdmin });
         sendSuccess(res, 'Holidays retrieved.', { holidays }, 200);
     });
@@ -495,6 +478,8 @@ export class AttendanceController {
 
         const attendanceId = String(req.params.attendanceId);
         const result = await AttendanceService.getCompanyAttendanceRecordById(companyId, attendanceId);
+        const owner: any = result.attendance.employeeId;
+        await assertCan(req.user, 'VIEW', { type: 'ATTENDANCE', employeeIds: [owner?._id ?? owner] });
         sendSuccess(res, 'Attendance record retrieved successfully.', result, 200);
     });
 

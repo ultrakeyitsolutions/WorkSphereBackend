@@ -2,7 +2,7 @@ import { Subscription } from '../subscriptions/subscription.model';
 import { SubscriptionEvent } from '../subscriptions/subscription-event.model';
 import { SubscriptionEventType } from '../subscriptions/subscription-event.types';
 import { SubscriptionStatus } from '../subscriptions/subscription.types';
-import { SUBSCRIPTION_GRACE_MS } from '../subscriptions/subscription-status.util';
+import { graceMs } from '../subscriptions/subscription-status.util';
 import { PaymentAttempt } from '../../payments/models/payment-attempt.model';
 import { PaymentAttemptState } from '../../payments/models/payment-attempt.types';
 import { Company } from '../companies/company.model';
@@ -157,7 +157,7 @@ export class RevenueAnalyticsService {
 
     /** Monthly value of every subscription that is paying right now. */
     private static async mrr(now: Date) {
-        const cutoff = new Date(now.getTime() - SUBSCRIPTION_GRACE_MS);
+        const cutoff = new Date(now.getTime() - graceMs());
         const subs = await Subscription.find({
             status: SubscriptionStatus.ACTIVE,
             $or: [{ currentPeriodEnd: null }, { currentPeriodEnd: { $gte: cutoff } }],

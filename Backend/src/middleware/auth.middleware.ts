@@ -15,6 +15,11 @@ import CompanyMember from '../modules/companyadmin/invitations/company-member.mo
 import { TenantMembership } from '../modules/super-admin/white-label/tenant-membership.model';
 import { TokenRevocationService } from '../services/token-revocation.service';
 import { SuperAdminStatusService } from '../services/super-admin-status.service';
+import { PlatformSettingsService } from '../modules/super-admin/platform-settings/platform-settings.service';
+import { CompanySecurityPolicyService } from '../modules/companyadmin/settings/company-security-policy.service';
+import { CompanyActorService } from '../modules/access-control/actor.service';
+import { env } from '../config/env';
+import { canImpersonate, isPlatformPath, platformRoleAllows, platformRoleOf } from '../modules/super-admin/team/platform-access';
 import { setMonitoringUser } from '../utils/monitoring';
 
 /** Tenant of the host this request came from (null on the main domain). */
@@ -51,6 +56,14 @@ const PASSWORD_CHANGE_ALLOWED = [
     /\/auth\/mfa\/status(\?|$)/,
 ];
 
+/** Routes still allowed while an admin has to set up required two-factor authentication. */
+const MFA_SETUP_ALLOWED = [
+    /\/auth\/mfa\//,
+    /\/auth\/change-password(\?|$)/,
+    /\/auth\/logout(-all)?(\?|$)/,
+    /\/auth\/sessions?(\/|\?|$)/,
+];
+
 async function hasActiveMembership(user: any, companyId: string, _role: string): Promise<boolean> {
     // No primary company recorded (legacy accounts): keep prior behaviour — the
     // account-status and company-status checks in the caller still apply.
@@ -72,7 +85,7 @@ async function hasActiveMembership(user: any, companyId: string, _role: string):
 }
 
 /** Fields the status checks below need — nothing else is loaded. */
-const AUTH_USER_FIELDS = 'isActive isDeleted status accountStatus mustChangePassword companyId role';
+const AUTH_USER_FIELDS = 'isActive isDeleted status accountStatus mustChangePassword mfaEnabled platformRole companyId role';
 const AUTH_COMPANY_FIELDS = 'status isActive';
 
 async function loadAuthUser(userId: string): Promise<CachedAuthUser | null> {
@@ -90,6 +103,8 @@ async function loadAuthCompany(companyId: string): Promise<CachedAuthCompany | n
     if (company) AuthContextCache.setCompany(companyId, company as any);
     return (company as any) || null;
 }
+
+const IP_NOT_ALLOWED = 'The superadmin area can only be used from an approved network.';
 
 /** GET/HEAD …/files/:fileId/stream|download — the only URLs that may carry `?token=`. */
 const MEDIA_URL_RE = /\/files\/([a-f0-9]{24})\/(stream|download)\/?$/i;
@@ -243,6 +258,16 @@ export const authenticate = async (
                 }
             }
 
+            // Staff limits also hold while impersonating (some platform routes accept these sessions).
+            if (actualAdminRole === 'SUPER_ADMIN') {
+                const url = req.originalUrl || req.url;
+                if (!PlatformSettingsService.superAdminIpAllowed(req.ip)) return sendError(res, IP_NOT_ALLOWED, 403, undefined, 'IP_NOT_ALLOWED');
+                const staffRole = platformRoleOf(actualAdmin);
+                if (!canImpersonate(staffRole) || (isPlatformPath(url) && !platformRoleAllows(staffRole, req.method, url))) {
+                    return sendError(res, 'Your platform role does not allow this.', 403, undefined, 'PLATFORM_ROLE_DENIED');
+                }
+            }
+
             // Dual Identity Context Attachment
             req.authenticatedUser = {
                 userId: String(actualAdmin._id),
@@ -317,8 +342,20 @@ export const authenticate = async (
 
         // Super Admin tokens: the account must still exist and be active (cached briefly).
         if (decoded.role === 'SUPER_ADMIN') {
-            if (!(await SuperAdminStatusService.isActive(decoded.userId))) {
+            const staff = await SuperAdminStatusService.getActive(decoded.userId);
+            if (!staff) {
                 return sendError(res, 'User account is deactivated', 403);
+            }
+            if (!PlatformSettingsService.superAdminIpAllowed(req.ip)) return sendError(res, IP_NOT_ALLOWED, 403, undefined, 'IP_NOT_ALLOWED');
+            const url = req.originalUrl || req.url;
+            if (staff.mustChangePassword && !PASSWORD_CHANGE_ALLOWED.some((r) => r.test(url))) {
+                return sendError(res, 'Please set a new password to continue.', 403, undefined, 'PASSWORD_CHANGE_REQUIRED');
+            }
+            if (env.SUPER_ADMIN_MFA_REQUIRED && !staff.mfaEnabled && !MFA_SETUP_ALLOWED.some((r) => r.test(url))) {
+                return sendError(res, 'Set up two-factor authentication to use the platform area.', 403, undefined, 'MFA_SETUP_REQUIRED');
+            }
+            if (!platformRoleAllows(platformRoleOf(staff), req.method, url)) {
+                return sendError(res, 'Your platform role does not allow this.', 403, undefined, 'PLATFORM_ROLE_DENIED');
             }
         }
 
@@ -363,6 +400,39 @@ export const authenticate = async (
                 if (company.status === 'DELETED' || !company.isActive) {
                     return sendError(res, 'Your organization account is no longer active.', 403);
                 }
+            }
+
+            // The role in the token is the account's role. Use the one held in THIS company,
+            // so tokens that are already issued are covered too (rule: company-role).
+            const sessionRole = await CompanyActorService.roleFor(
+                user,
+                String(decoded.companyId || user.companyId || ''),
+                decoded.role
+            );
+            if (!sessionRole.allowed) {
+                return sendError(res, 'You no longer have access to this organization.', 403);
+            }
+            if (sessionRole.role !== decoded.role) {
+                req.user = { ...decoded, role: sessionRole.role };
+                req.authenticatedUser.role = sessionRole.role;
+                req.currentUser.role = sessionRole.role;
+            }
+
+            // Company rule "admins must use two-factor": nothing else works until it is set up.
+            if (
+                !user.mfaEnabled &&
+                tokenCompanyId &&
+                CompanySecurityPolicyService.isAdminRole(sessionRole.role) &&
+                !MFA_SETUP_ALLOWED.some((r) => r.test(req.originalUrl || req.url)) &&
+                (await CompanySecurityPolicyService.requiresMfa(tokenCompanyId, sessionRole.role))
+            ) {
+                return sendError(
+                    res,
+                    'Your company requires two-factor authentication for admins. Set it up on the web app to continue.',
+                    403,
+                    undefined,
+                    'MFA_SETUP_REQUIRED'
+                );
             }
         }
 

@@ -108,6 +108,15 @@ const hoisted = vi.hoisted(() => {
     };
 });
 
+// Promotion and demotion run in ManagerLifecycleService (PR 6C), against a real database in
+// tests/access-manager-identity.*; here only the delegation is checked.
+vi.mock('../src/modules/manager/services/manager-lifecycle.service', () => ({
+    ManagerLifecycleService: {
+        promote: vi.fn().mockResolvedValue({}),
+        demote: vi.fn().mockResolvedValue({}),
+    },
+}));
+
 vi.mock('../src/modules/audit-logs/audit-log.model', () => ({
     AuditLog: {
         create: vi.fn().mockResolvedValue({}),
@@ -256,5 +265,7 @@ describe('Manager Role, Team Management & Access Control', () => {
         );
         expect(res.success).toBe(true);
         expect(res.newRole).toBe('MANAGER');
+        const { ManagerLifecycleService } = await import('../src/modules/manager/services/manager-lifecycle.service');
+        expect(ManagerLifecycleService.promote).toHaveBeenCalledWith(COMPANY_ID, USER_1, ADMIN_ID, expect.objectContaining({ updateAccountRole: true }));
     });
 });

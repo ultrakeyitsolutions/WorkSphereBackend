@@ -10,6 +10,9 @@ router.use(requireSuperAdmin);
 // GET /api/superadmin/audit/logs
 router.get('/logs', SuperAdminAuditController.listLogs);
 
+// GET /api/superadmin/audit/logs/export (before :auditId)
+router.get('/logs/export', SuperAdminAuditController.exportLogs);
+
 // GET /api/superadmin/audit/logs/:auditId
 router.get('/logs/:auditId', SuperAdminAuditController.getLogById);
 

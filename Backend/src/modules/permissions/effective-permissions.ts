@@ -13,8 +13,26 @@ const permissionName = (p: unknown): string => {
 const names = (list: unknown): string[] =>
     (Array.isArray(list) ? list : []).map(permissionName).filter(Boolean);
 
+/** Permission names from populated Permission docs or name strings (unpopulated ids are skipped). */
+export const permissionNames = names;
+
 export const isAdminRoleName = (roleName: string | undefined | null): boolean =>
     ADMIN_ROLE_NAMES.has(String(roleName || '').toUpperCase());
+
+/** Whether a role is one of the listed ones, however it is spelled ('Admin', 'ADMIN'). */
+export const hasRole = (roleName: unknown, allowed: readonly string[]): boolean => {
+    const wanted = String(roleName || '').toUpperCase();
+    return !!wanted && allowed.some((name) => name.toUpperCase() === wanted);
+};
+
+/**
+ * For screens that show what a person can do: employees create tasks without holding TASK_CREATE
+ * (only clients need it), so unless it was turned off for them it counts as held.
+ */
+export function withTaskCreateDefault(computed: EffectivePermissions, isClient: boolean): EffectivePermissions {
+    if (isClient || computed.revokedPermissions.includes('TASK_CREATE') || computed.effectivePermissions.includes('TASK_CREATE')) return computed;
+    return { ...computed, effectivePermissions: [...computed.effectivePermissions, 'TASK_CREATE'] };
+}
 
 export interface EffectivePermissions {
     roleName: string;

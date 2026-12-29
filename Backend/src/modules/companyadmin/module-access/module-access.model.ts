@@ -27,6 +27,16 @@ const employeeOverrideSchema = new Schema(
     { _id: false }
 );
 
+const groupOverrideSchema = new Schema(
+    {
+        targetKey: { type: String, required: true, match: /^(DEPARTMENT|TEAM):[a-f0-9]{24}$/ },
+        overrides: { type: Map, of: String, default: {} },
+        updatedAt: { type: Date, default: Date.now },
+        updatedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    },
+    { _id: false }
+);
+
 const auditEntrySchema = new Schema(
     {
         actorId: {
@@ -36,7 +46,7 @@ const auditEntrySchema = new Schema(
         },
         action: {
             type: String,
-            enum: ['GLOBAL_UPDATE', 'EMPLOYEE_OVERRIDE_UPDATE', 'BULK_OVERRIDE_UPDATE', 'OVERRIDE_RESET'],
+            enum: ['GLOBAL_UPDATE', 'EMPLOYEE_OVERRIDE_UPDATE', 'BULK_OVERRIDE_UPDATE', 'OVERRIDE_RESET', 'GROUP_OVERRIDE_UPDATE'],
             required: true,
         },
         affectedModuleKeys: [{ type: String }],
@@ -76,6 +86,7 @@ const companyModuleAccessSchema = new Schema<ICompanyModuleAccessDocument>(
             manager: { type: Boolean, default: DEFAULT_GLOBAL_MODULE_SETTINGS.manager },
         },
         employeeOverrides: [employeeOverrideSchema],
+        groupOverrides: { type: [groupOverrideSchema], default: undefined },
         auditHistory: [auditEntrySchema],
         schemaVersion: {
             type: Number,

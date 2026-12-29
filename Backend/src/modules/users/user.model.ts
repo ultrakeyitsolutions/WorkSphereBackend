@@ -57,6 +57,10 @@ const userSchema = new Schema<IUserDocument>(
             type: Boolean,
             default: false,
         },
+        platformRole: {
+            type: String,
+            enum: ['OWNER', 'SUPPORT', 'FINANCE', 'READ_ONLY'],
+        },
         status: {
             type: String,
             enum: ['ACTIVE', 'INACTIVE', 'DEACTIVATED', 'SUSPENDED'],
@@ -75,6 +79,11 @@ const userSchema = new Schema<IUserDocument>(
                 ref: 'Permission',
             }
         ],
+        // PR 9 marker (see IUser.membershipPermissionsSince). No permission is stored here.
+        membershipPermissionsSince: {
+            type: Date,
+            default: undefined,
+        },
         isDeleted: {
             type: Boolean,
             default: false,

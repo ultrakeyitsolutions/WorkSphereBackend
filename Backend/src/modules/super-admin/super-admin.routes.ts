@@ -10,6 +10,9 @@ import auditLogRouter from '../audit-logs/audit-log.routes';
 import storageRouter from './storage/storage-config.routes';
 import { superAdminCompanyBrandingRouter } from './white-label/white-label.routes';
 import { uploadSingle } from '../../middleware/upload.middleware';
+import { validateRequest } from '../../middleware/validateRequest';
+import { BreakController, breakPolicySchema } from '../attendance/breaks/break.controller';
+import { WorkforceCalendarController } from '../calendar/workforce-calendar.controller';
 
 const router = Router();
 
@@ -78,6 +81,12 @@ companiesRouter.patch(
     CompanyController.activate
 );
 
+companiesRouter.post(
+    '/:companyId/restore',
+    authorizePermissions('COMPANY_ACTIVATE'),
+    CompanyController.restore
+);
+
 companiesRouter.delete(
     '/:companyId',
     authorizePermissions('COMPANY_DELETE'),
@@ -121,6 +130,17 @@ companiesRouter.patch(
     authorizePermissions('COMPANY_UPDATE'),
     CompanyController.updateBillingDiscountSettings
 );
+
+// A company's working days, shifts and leave (read-only; changes are made by impersonating its admin).
+companiesRouter.get('/:companyId/calendar/workforce', authorizePermissions('COMPANY_READ'), WorkforceCalendarController.getForCompany);
+companiesRouter.get('/:companyId/calendar/options', authorizePermissions('COMPANY_READ'), WorkforceCalendarController.getOptionsForCompany);
+
+// A company's breaks: history, working versus break hours, and its break policy.
+companiesRouter.get('/:companyId/breaks', authorizePermissions('COMPANY_READ'), BreakController.getHistoryForCompany);
+companiesRouter.get('/:companyId/breaks/report', authorizePermissions('COMPANY_READ'), BreakController.getReportForCompany);
+companiesRouter.get('/:companyId/breaks/options', authorizePermissions('COMPANY_READ'), BreakController.getOptionsForCompany);
+companiesRouter.get('/:companyId/breaks/policy', authorizePermissions('COMPANY_READ'), BreakController.getPolicyForCompany);
+companiesRouter.put('/:companyId/breaks/policy', authorizePermissions('COMPANY_UPDATE'), validateRequest(breakPolicySchema), BreakController.updatePolicyForCompany);
 
 companiesRouter.use('/:companyId/subscription', subscriptionRoutes);
 companiesRouter.use('/:companyId/branding', superAdminCompanyBrandingRouter);

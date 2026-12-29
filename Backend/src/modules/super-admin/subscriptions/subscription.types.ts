@@ -10,6 +10,25 @@ export enum SubscriptionStatus {
     PENDING = 'PENDING',
 }
 
+export type AutoPayMethod = 'card' | 'upi';
+
+/** Automatic renewal the company authorised at checkout (payments/services/autopay.service.ts). */
+export interface ISubscriptionAutoPay {
+    enabled: boolean;
+    /** The plan it was authorised for; no other plan is ever charged. */
+    planId: Types.ObjectId;
+    method: AutoPayMethod;
+    /** Highest amount per charge, in minor units. */
+    maxAmount: number;
+    customerId: string;
+    tokenId?: string | null;
+    authPaymentId: string;
+    authorizedBy: Types.ObjectId;
+    authorizedAt: Date;
+    disabledAt?: Date | null;
+    disabledReason?: 'COMPANY' | 'PLAN_CHANGED' | 'MANDATE_ENDED' | null;
+}
+
 export interface ISubscription {
     companyId: Types.ObjectId;
     planId: Types.ObjectId;
@@ -43,6 +62,7 @@ export interface ISubscription {
     complimentaryGrantedBy?: Types.ObjectId | null;
     complimentaryGrantedAt?: Date | null;
     pricingOverride?: number | null;
+    autoPay?: ISubscriptionAutoPay | null;
     /**
      * Which period end each billing notice was sent for. Storing the period end
      * (not a boolean) means a renewal automatically re-arms every notice.

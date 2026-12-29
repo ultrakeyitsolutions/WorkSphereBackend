@@ -1,9 +1,10 @@
 import { SubscriptionStatus } from './subscription.types';
+import { graceMs, SUBSCRIPTION_GRACE_MS } from '../../entitlements/subscription-validity';
 
-/** Same grace period the entitlement check uses (services/entitlement.service.ts). */
-export const SUBSCRIPTION_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+/** The one grace period (PR 10F: entitlements/subscription-validity.ts), re-exported for existing imports. */
+export { graceMs, SUBSCRIPTION_GRACE_MS };
 
-const cutoff = () => new Date(Date.now() - SUBSCRIPTION_GRACE_MS);
+const cutoff = () => new Date(Date.now() - graceMs());
 
 /**
  * Nothing flips a subscription's status to EXPIRED when its period ends, but

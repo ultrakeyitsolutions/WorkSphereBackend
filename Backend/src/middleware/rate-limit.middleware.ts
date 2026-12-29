@@ -86,6 +86,9 @@ export const apiRateLimiter = rateLimit({
             return true;
         }
 
+        // Calls with an API key have their own allowance per key (integration.routes.ts).
+        if (/^\/api\/ext\//i.test(req.originalUrl || '') && /^Bearer wsk_/i.test(req.headers.authorization ?? '')) return true;
+
         return false;
     },
     handler: (req: Request, res: Response, _next: NextFunction, options) => {

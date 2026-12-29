@@ -66,7 +66,7 @@ export class SubscriptionService {
     public static async assertWithinPlanLimits(companyId: string, targetPlanId: string): Promise<void> {
         const maxUsersFeature = await Feature.findOne({ key: 'MAX_USERS' });
         if (!maxUsersFeature) return;
-        const planLimit = await PlanFeature.findOne({ planId: targetPlanId, featureId: maxUsersFeature._id });
+        const planLimit = await EntitlementService.withOverride(companyId, maxUsersFeature, await PlanFeature.findOne({ planId: targetPlanId, featureId: maxUsersFeature._id }));
         if (planLimit && planLimit.enabled && planLimit.limitType === 'LIMITED' && planLimit.value !== null) {
             const userCount = await User.countDocuments({ companyId: new Types.ObjectId(companyId), status: 'ACTIVE' });
             if (userCount > planLimit.value) {
@@ -525,10 +525,11 @@ export class SubscriptionService {
             // Look up the target plan limits
             const maxUsersFeature = await Feature.findOne({ key: 'MAX_USERS' });
             if (maxUsersFeature) {
-                const planLimit = await PlanFeature.findOne({
-                    planId: targetPlanId,
-                    featureId: maxUsersFeature._id,
-                });
+                const planLimit = await EntitlementService.withOverride(
+                    companyId,
+                    maxUsersFeature,
+                    await PlanFeature.findOne({ planId: targetPlanId, featureId: maxUsersFeature._id })
+                );
 
                 if (planLimit && planLimit.enabled && planLimit.limitType === 'LIMITED' && planLimit.value !== null) {
                     if (userCount > planLimit.value) {

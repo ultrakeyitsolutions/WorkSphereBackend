@@ -112,6 +112,25 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
             type: Number,
             default: null,
         },
+        autoPay: {
+            type: new Schema(
+                {
+                    enabled: { type: Boolean, default: false },
+                    planId: { type: Schema.Types.ObjectId, ref: 'Plan' },
+                    method: { type: String, enum: ['card', 'upi'] },
+                    maxAmount: { type: Number },
+                    customerId: { type: String },
+                    tokenId: { type: String, default: null },
+                    authPaymentId: { type: String },
+                    authorizedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+                    authorizedAt: { type: Date },
+                    disabledAt: { type: Date, default: null },
+                    disabledReason: { type: String, enum: ['COMPANY', 'PLAN_CHANGED', 'MANDATE_ENDED', null], default: null },
+                },
+                { _id: false }
+            ),
+            default: undefined,
+        },
         lifecycleNotices: {
             d7: { type: Date, default: null },
             d1: { type: Date, default: null },

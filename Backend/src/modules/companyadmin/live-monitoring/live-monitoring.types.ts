@@ -137,6 +137,10 @@ export interface IEmployeePresenceRecord {
     timerStartedAt?: string | null;
     /** When the current break started (only while on a break). */
     breakStartedAt?: string | null;
+    /** LUNCH, TEA, PERSONAL or OTHER (only while on a break; null when no kind was chosen). */
+    breakType?: string | null;
+    /** Longest this break may be; null: no limit. */
+    breakLimitMinutes?: number | null;
     /** Title of the meeting they are in (only while IN_MEETING). */
     meetingTitle?: string | null;
     lastSeenAt: Date | string | null;

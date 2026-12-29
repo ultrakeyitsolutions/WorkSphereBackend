@@ -16,6 +16,8 @@ import { MemberTrendsAnalytics } from '../../src/modules/dashboard/analytics/mem
 import { MemberWorkAnalytics } from '../../src/modules/dashboard/analytics/member-work.analytics';
 import { MemberDashboardService } from '../../src/modules/companyadmin/members/member-dashboard.service';
 import { EntitlementService } from '../../src/services/entitlement.service';
+import { CompanyMember } from '../../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from '../helpers/membership-mocks';
 
 describe('Dashboard APIs HTTP & Security Integration Tests', () => {
     const mockCompanyId = new Types.ObjectId().toString();
@@ -79,6 +81,8 @@ describe('Dashboard APIs HTTP & Security Integration Tests', () => {
             query.lean = vi.fn().mockResolvedValue(doc);
             return query;
         });
+
+        mockCompanyMembers(CompanyMember, { [mockMemberUserId]: { status: 'ACTIVE', memberType: 'EMPLOYEE' } }, 'original');
 
         vi.spyOn(Company, 'findById').mockImplementation(() => {
             const query: any = Promise.resolve(mockCompanyDoc);

@@ -20,6 +20,8 @@ export interface ITaskAttachment extends Document {
     fileName: string;
     originalName?: string;
     storageKey?: string;
+    /** The uploaded file (files collection): what previews and downloads are opened with. */
+    fileId?: Types.ObjectId | null;
     url?: string;
     filePath?: string;
     fileType?: string;
@@ -49,6 +51,7 @@ const taskAttachmentSchema = new Schema<ITaskAttachment>(
         fileName: { type: String, required: true },
         originalName: { type: String },
         storageKey: { type: String },
+        fileId: { type: Schema.Types.ObjectId, ref: 'File', default: null },
         url: { type: String },
         filePath: { type: String },
         fileType: { type: String, default: 'document' },

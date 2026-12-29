@@ -1,3 +1,4 @@
+import { User } from '../src/modules/users/user.model';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import express from 'express';
@@ -211,6 +212,16 @@ describe('Razorpay Subscription Payment Amount Parity & Proration Integrity Suit
 
     beforeEach(() => {
         vi.clearAllMocks();
+        // Each admin token belongs to an admin account whose home is the token's company.
+        vi.mocked(User.findById).mockImplementation(((id: any) => ({
+            populate: vi.fn().mockResolvedValue({
+                _id: String(id),
+                isActive: true,
+                status: 'ACTIVE',
+                role: { name: 'COMPANY_ADMIN' },
+                companyId: companyId,
+            }),
+        })) as any);
 
         paymentService = new PaymentService();
 
@@ -225,6 +236,7 @@ describe('Razorpay Subscription Payment Amount Parity & Proration Integrity Suit
             _id: new Types.ObjectId(companyId),
             name: 'Acme Test Corp',
             status: 'ACTIVE',
+            isActive: true,
         } as any);
 
         // Plan mock

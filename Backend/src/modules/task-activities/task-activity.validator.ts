@@ -1,6 +1,31 @@
 import { z } from 'zod';
 
+import { isLocalOnlyUrl } from '../files/file-links';
+
 const idSchema = z.string().min(1, 'Invalid ID');
+/** A link that opens for others too, not one from the sender's own browser tab. */
+const sharedUrl = z.string().refine((url) => !isLocalOnlyUrl(url), 'The file was not uploaded');
+
+/** A voice note, recording or attached video. An attached file's length is not always known. */
+const mediaSchema = z.object({
+    url: sharedUrl,
+    storageKey: z.string(),
+    duration: z.number().nonnegative().optional(),
+    mimeType: z.string(),
+    size: z.number(),
+    fileId: z.string().optional()
+});
+
+const attachmentsSchema = z.array(z.object({
+    fileId: z.string().optional(),
+    url: sharedUrl.optional(),
+    filePath: sharedUrl.optional(),
+    fileName: z.string().optional(),
+    originalName: z.string().optional(),
+    mimeType: z.string().optional(),
+    size: z.number().optional(),
+    fileType: z.string().optional(),
+}));
 
 // ─── Create Activity ─────────────────────────────────────────────────────────────
 export const createActivitySchema = z.object({
@@ -13,30 +38,9 @@ export const createActivitySchema = z.object({
         parentId: idSchema.optional(),
         routedToRole: z.string().optional(),
         routedToUserId: idSchema.optional(),
-        audio: z.object({
-            url: z.string(),
-            storageKey: z.string(),
-            duration: z.number(),
-            mimeType: z.string(),
-            size: z.number()
-        }).optional(),
-        video: z.object({
-            url: z.string(),
-            storageKey: z.string(),
-            duration: z.number(),
-            mimeType: z.string(),
-            size: z.number()
-        }).optional(),
-        attachments: z.array(z.object({
-            fileId: z.string().optional(),
-            url: z.string().optional(),
-            filePath: z.string().optional(),
-            fileName: z.string().optional(),
-            originalName: z.string().optional(),
-            mimeType: z.string().optional(),
-            size: z.number().optional(),
-            fileType: z.string().optional(),
-        })).optional()
+        audio: mediaSchema.optional(),
+        video: mediaSchema.optional(),
+        attachments: attachmentsSchema.optional()
     }).refine(data => data.content || data.audio || data.video || (data as any).attachments?.length, { message: 'Must provide content, audio, video, or attachments' })
 });
 
@@ -47,29 +51,8 @@ export const createReplySchema = z.object({
     }),
     body: z.object({
         content: z.string().optional(),
-        audio: z.object({
-            url: z.string(),
-            storageKey: z.string(),
-            duration: z.number(),
-            mimeType: z.string(),
-            size: z.number()
-        }).optional(),
-        video: z.object({
-            url: z.string(),
-            storageKey: z.string(),
-            duration: z.number(),
-            mimeType: z.string(),
-            size: z.number()
-        }).optional(),
-        attachments: z.array(z.object({
-            fileId: z.string().optional(),
-            url: z.string().optional(),
-            filePath: z.string().optional(),
-            fileName: z.string().optional(),
-            originalName: z.string().optional(),
-            mimeType: z.string().optional(),
-            size: z.number().optional(),
-            fileType: z.string().optional(),
-        })).optional()
+        audio: mediaSchema.optional(),
+        video: mediaSchema.optional(),
+        attachments: attachmentsSchema.optional()
     }).refine(data => data.content || data.audio || data.video || (data as any).attachments?.length, { message: 'Must provide content, audio, video, or attachments' })
 });

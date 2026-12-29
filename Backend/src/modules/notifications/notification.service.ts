@@ -220,8 +220,8 @@ export class NotificationService {
 
     // ─── Query Delegates for API Controllers ───────────────────────────────
 
-    public async getUserNotifications(recipientId: string, companyId: string, page: number, limit: number, isRead?: boolean) {
-        return NotificationRepository.findByRecipient(recipientId, companyId, page, limit, isRead);
+    public async getUserNotifications(recipientId: string, companyId: string, page: number, limit: number, isRead?: boolean, type?: string) {
+        return NotificationRepository.findByRecipient(recipientId, companyId, page, limit, isRead, type);
     }
 
     public async getUnreadCount(recipientId: string, companyId: string): Promise<number> {

@@ -144,6 +144,13 @@ const companySchema = new Schema<ICompanyDocument>(
             default: null,
         },
 
+        /** Set for companies that signed up while approval was required. */
+        signupStatus: {
+            type: String,
+            enum: ['PENDING', 'APPROVED', 'REJECTED', null],
+            default: null,
+        },
+
         // Activation audit trail
         activatedAt: {
             type: Date,
@@ -180,6 +187,7 @@ const companySchema = new Schema<ICompanyDocument>(
 
 // ─── Indexes ──────────────────────────────────────────────────────────────────
 companySchema.index({ domain: 1 });
+companySchema.index({ signupStatus: 1 });
 
 // Keep the per-request auth cache in sync with company status changes.
 companySchema.plugin(authContextInvalidationPlugin('company'));

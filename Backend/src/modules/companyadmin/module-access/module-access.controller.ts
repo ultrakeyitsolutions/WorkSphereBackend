@@ -4,6 +4,7 @@ import { ModuleAccessService } from './module-access.service';
 import { sendSuccess, sendError } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
 import { ModuleKey } from './module-access.types';
+import { AccessSnapshotService } from '../../access-control/access-snapshot.service';
 
 export class ModuleAccessController {
     /**
@@ -295,8 +296,24 @@ export class ModuleAccessController {
                 return sendError(res, 'User or Company context not found', 400);
             }
 
-            const data = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
-            return sendSuccess(res, 'Effective module access retrieved', data, 200);
+            // PR 11: with ACCESS_SNAPSHOT_MODE off the response is exactly as before. Otherwise the
+            // unified access snapshot is added as `access`, computed in the same request-scoped
+            // context as the existing body (each lookup read once). Existing fields are unchanged.
+            if (AccessSnapshotService.mode() === 'off') {
+                const data = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
+                return sendSuccess(res, 'Effective module access retrieved', data, 200);
+            }
+            const role = String(req.currentUser?.role || req.user?.role || '');
+            const { data, access } = await AccessSnapshotService.withContext(async () => {
+                const existing = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
+                const snapshot = await AccessSnapshotService.build({
+                    userId: String(userId), companyId: String(companyId), role, impersonating: Boolean(req.isImpersonating),
+                });
+                return { data: existing, access: snapshot };
+            });
+            if (AccessSnapshotService.mode() === 'shadow') AccessSnapshotService.compare(access, data);
+            res.setHeader('Cache-Control', 'private, no-store');
+            return sendSuccess(res, 'Effective module access retrieved', { ...data, access }, 200);
         } catch (error: any) {
             if (error instanceof AppError) {
                 return sendError(res, error.message, error.statusCode);

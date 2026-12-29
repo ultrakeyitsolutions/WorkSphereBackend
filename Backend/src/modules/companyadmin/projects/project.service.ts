@@ -6,8 +6,11 @@ import { User } from '../../users/user.model';
 import { Company } from '../../super-admin/companies/company.model';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
+import { CompanyActorService } from '../../access-control/actor.service';
+import { applyRule, getRuleMode } from '../../access-control/access-rules';
 import { UserService } from '../../users/user.service';
 import { TeamAccessService } from '../../manager/services/team-access.service';
+import { ProjectAccessService } from '../../access-control/project-access.service';
 import { NotificationEventBus } from '../../notifications/notification.event-bus';
 import { CreateProjectBody } from './project.validator';
 import { AppError } from '../../../utils/AppError';
@@ -73,6 +76,10 @@ export interface CreateProjectResponse {
     };
     canEdit: boolean;
     isEdit: boolean;
+    /** Same rule the DELETE endpoint applies. */
+    canDelete: boolean;
+    /** May change settings, people and team links (rule project-write; equals canEdit otherwise). */
+    canManage: boolean;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -94,6 +101,8 @@ export interface ListProjectItem {
     isEdit: boolean;
     /** Creator or company admin — same rule the DELETE endpoint enforces. */
     canDelete: boolean;
+    /** May change settings, people and team links (rule project-write; equals canEdit otherwise). */
+    canManage: boolean;
     createdById: string | null;
     createdAt: Date;
 }
@@ -185,7 +194,7 @@ export class ProjectService {
      * which projects a member can see.
      */
     static async getAccessibleProjectIds(companyId: string, userId: string): Promise<Types.ObjectId[] | null> {
-        if (await this.isCompanyAdminUser(userId)) return null;
+        if (await this.isCompanyAdminUser(userId, companyId)) return null;
 
         const uId = new Types.ObjectId(userId);
         const companyOid = new Types.ObjectId(companyId);
@@ -223,7 +232,23 @@ export class ProjectService {
      */
     static async canAccessProject(companyId: string, userId: string, projectId: string | Types.ObjectId): Promise<boolean> {
         if (!Types.ObjectId.isValid(String(projectId)) || !Types.ObjectId.isValid(userId)) return false;
-        if (await this.isCompanyAdminUser(userId)) return true;
+        if (await this.isCompanyAdminUser(userId, companyId)) {
+            // Admins skip the membership checks, not the company boundary (rule: company-role).
+            const mode = getRuleMode('company-role');
+            // Super Admins are not bound to one company.
+            if (mode === 'off' || !Types.ObjectId.isValid(companyId)) return true;
+            let inCompany: boolean;
+            try {
+                inCompany = !!(await Project.findOne({ _id: projectId, companyId }).select('_id').lean())
+                    || (await UserService.findById(userId) as any)?.role?.name === 'SUPER_ADMIN';
+            } catch (error) {
+                if (mode === 'enforce') throw error;
+                return true; // shadow: a failed lookup never affects the request
+            }
+            return applyRule('company-role', inCompany, {
+                reason: 'PROJECT_IN_OTHER_COMPANY', userId, companyId, resourceType: 'PROJECT', resourceId: projectId,
+            });
+        }
 
         const pId = new Types.ObjectId(String(projectId));
         const uId = new Types.ObjectId(userId);
@@ -257,9 +282,11 @@ export class ProjectService {
         }));
     }
 
-    /** True for COMPANY_ADMIN / ADMIN / SUPER_ADMIN users. */
-    static async isCompanyAdminUser(userId: string): Promise<boolean> {
-        const user: any = await UserService.findById(userId);
+    /** True for COMPANY_ADMIN / ADMIN / SUPER_ADMIN users, in the given company. */
+    static async isCompanyAdminUser(userId: string, companyId?: string): Promise<boolean> {
+        const account: any = await UserService.findById(userId);
+        if (!account) return false;
+        const user: any = await CompanyActorService.permissionSubject(account, companyId);
         if (!user) return false;
         const role = user.role as any;
         return this.isAdminRole(typeof role === 'string' ? role : role?.name);
@@ -328,7 +355,7 @@ export class ProjectService {
         }
 
         // 2. Explicit permission check (e.g. PROJECT_UPDATE granted to user or custom role)
-        const hasUpdatePerm = await UserService.hasPermission(userId, 'PROJECT_UPDATE');
+        const hasUpdatePerm = await UserService.hasPermission(userId, 'PROJECT_UPDATE', companyId);
         if (hasUpdatePerm) {
             return true;
         }
@@ -361,6 +388,11 @@ export class ProjectService {
         if (!company.isActive || company.status !== 'ACTIVE') {
             throw AppError.unprocessable('Your company account is not active');
         }
+
+        // Clients create projects only when granted explicitly (rule: project-write).
+        await ProjectAccessService.check(
+            { userId: currentUserId, companyId, role: actorRole }, null, 'CREATE', true, 'You do not have permission to create projects'
+        );
 
         // ── 1b. Enforce Subscription Project Quota ────────────────────────────
         const quotaReservation = await SubscriptionQuotaService.reserveQuota(companyId, 'projects', 1);
@@ -634,6 +666,8 @@ export class ProjectService {
             },
             canEdit: true,
             isEdit: true,
+            canDelete: true,
+            canManage: true,
             createdAt: projectCreatedAt,
             updatedAt: projectUpdatedAt,
         };
@@ -696,7 +730,7 @@ export class ProjectService {
                 .sort({ isPinned: -1, createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
-                .select('_id name status priority isPinned startDate endDate createdAt')
+                .select('_id name status priority isPinned startDate endDate createdAt createdById')
                 .lean(),
             Project.countDocuments(filter),
         ]);
@@ -740,8 +774,19 @@ export class ProjectService {
 
         const isAdmin = this.isAdminRole(userRole);
         const canDeleteAny = isCompanyAdminRole(userRole);
-        const data: ListProjectItem[] = await Promise.all(projects.map(async (p) => {
-            const canEdit = isAdmin ? true : await this.canUserEditProject(companyId, userId, p._id as Types.ObjectId, userRole);
+        // Today's edit flag does not depend on the project: read the permission once, not per row.
+        const canEditToday = isAdmin || (projects.length > 0 && await this.canUserEditProject(companyId, userId, '', userRole));
+        const capabilities = await ProjectAccessService.capabilitiesFor(
+            { userId, companyId, role: userRole },
+            projects as any[],
+            (p) => ({
+                canEdit: canEditToday,
+                canManage: canEditToday,
+                canDelete: canDeleteAny || String(p.createdById) === String(userId),
+            })
+        );
+        const data: ListProjectItem[] = projects.map((p) => {
+            const { canEdit, canDelete, canManage } = capabilities.get(String(p._id))!;
             return {
                 id: String(p._id),
                 name: p.name,
@@ -757,11 +802,12 @@ export class ProjectService {
                 },
                 canEdit,
                 isEdit: canEdit,
-                canDelete: canDeleteAny || String(p.createdById) === String(userId),
+                canDelete,
+                canManage,
                 createdById: p.createdById ? String(p.createdById) : null,
                 createdAt: (p as any).createdAt as Date,
             };
-        }));
+        });
 
         return {
             data,
@@ -826,6 +872,13 @@ export class ProjectService {
         const managerAddedBy = inChargeDoc?.addedById as any;
         
         const creatorUser = project.createdById as any;
+        const creatorId = String(creatorUser?._id ?? project.createdById);
+        const canEditToday = await this.canUserEditProject(companyId, userId, projectId, userRole);
+        const capabilities = (await ProjectAccessService.capabilitiesFor(
+            { userId, companyId, role: userRole },
+            [{ _id: project._id, createdById: creatorId }],
+            () => ({ canEdit: canEditToday, canManage: canEditToday, canDelete: isCompanyAdminRole(userRole) || creatorId === String(userId) })
+        )).get(String(project._id))!;
 
         return {
             id: String(project._id),
@@ -894,8 +947,10 @@ export class ProjectService {
                 modules: 0,
                 documents: 0,
             },
-            canEdit: await this.canUserEditProject(companyId, userId, projectId, userRole),
-            isEdit: await this.canUserEditProject(companyId, userId, projectId, userRole),
+            canEdit: capabilities.canEdit,
+            isEdit: capabilities.canEdit,
+            canDelete: capabilities.canDelete,
+            canManage: capabilities.canManage,
             createdAt: project.createdAt as Date,
             updatedAt: project.updatedAt as Date,
         };
@@ -936,6 +991,15 @@ export class ProjectService {
         }
 
         const project = await ProjectService.resolveProject(projectId, companyId);
+        // Settings (visibility, confidentiality) and people need more than editing details (rule: project-write).
+        const changesPeopleOrSettings = input.settings !== undefined || input.teamMemberIds !== undefined
+            || input.projectManagerId !== undefined || input.clientIds !== undefined;
+        await ProjectAccessService.check(
+            { userId: actorId, companyId, role: actorRole }, project, changesPeopleOrSettings ? 'MANAGE' : 'EDIT', true,
+            changesPeopleOrSettings
+                ? 'You do not have permission to change this project\'s settings or people'
+                : 'You do not have permission to edit this project'
+        );
 
         // Check name uniqueness if name is being changed
         if (input.name && input.name.trim().toLowerCase() !== project.name.toLowerCase()) {
@@ -1241,6 +1305,7 @@ export class ProjectService {
         actorRole: string
     ): Promise<{ id: string; message: string }> {
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to change this project');
         if (project.isArchived) throw AppError.conflict('Project is already archived');
 
         await Project.updateOne(
@@ -1286,6 +1351,7 @@ export class ProjectService {
         actorRole: string
     ): Promise<{ id: string; message: string }> {
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to change this project');
         if (!project.isArchived) throw AppError.conflict('Project is not archived');
 
         await Project.updateOne(
@@ -1338,9 +1404,14 @@ export class ProjectService {
         const reason = requireDeleteReason(rawReason);
         const project = await ProjectService.resolveProject(projectId, companyId);
 
-        if (!isCompanyAdminRole(actorRole) && String(project.createdById) !== actorId) {
-            throw AppError.forbidden('Only the person who created this project or a company admin can delete it.');
-        }
+        // Today: the creator or a company admin. Rule project-write: also PROJECT_DELETE with a relationship to the project.
+        const deletableToday = isCompanyAdminRole(actorRole) || String(project.createdById) === actorId;
+        await ProjectAccessService.check(
+            { userId: actorId, companyId, role: actorRole }, project, 'DELETE', deletableToday,
+            ProjectAccessService.mode() === 'enforce'
+                ? 'You do not have permission to delete this project.'
+                : 'Only the person who created this project or a company admin can delete it.'
+        );
 
         const [teamMembers, inCharges] = await Promise.all([
             ProjectTeamMember.find({ projectId: new Types.ObjectId(projectId) }).lean(),
@@ -1412,6 +1483,7 @@ export class ProjectService {
         actorRole: string
     ): Promise<{ id: string; message: string }> {
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to change this project');
         if ((project as any).isPinned) throw AppError.conflict('Project is already pinned');
 
         await Project.updateOne(
@@ -1443,6 +1515,7 @@ export class ProjectService {
         actorRole: string
     ): Promise<{ id: string; message: string }> {
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to change this project');
         if (!(project as any).isPinned) throw AppError.conflict('Project is not pinned');
 
         await Project.updateOne(
@@ -1478,6 +1551,7 @@ export class ProjectService {
         if (!canEdit) throw AppError.forbidden('You do not have permission to modify this project');
 
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to modify this project');
         if (project.isActive && project.status === 'Active') {
             throw AppError.conflict('Project is already active');
         }
@@ -1532,6 +1606,7 @@ export class ProjectService {
         if (!canEdit) throw AppError.forbidden('You do not have permission to modify this project');
 
         const project = await ProjectService.resolveProject(projectId, companyId);
+        await ProjectAccessService.check({ userId: actorId, companyId, role: actorRole }, project, 'EDIT', true, 'You do not have permission to modify this project');
         if (project.status === 'OnHold') throw AppError.conflict('Project is already on hold');
 
         await Project.updateOne(

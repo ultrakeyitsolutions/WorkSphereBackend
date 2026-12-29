@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authenticate } from '../../../middleware/auth.middleware';
 import { authorizeRoles } from '../../../middleware/authorization.middleware';
+import { requireCompanyFeature } from '../../../middleware/feature-toggle.middleware';
 import { validateRequest } from '../../../middleware/validateRequest';
 import { EscalationController } from '../controllers/escalation.controller';
 import { EscalationRuleController } from '../controllers/escalationRule.controller';
@@ -37,6 +38,8 @@ const evidenceFileFilter = (_req: any, file: Express.Multer.File, cb: (err: Erro
 
 // All escalation routes require authentication
 router.use(authenticate);
+// Settings → Features → Escalations switches the whole area off.
+router.use(requireCompanyFeature('enableEscalations'));
 
 // ─── Employee Self-Service Compliance Routes ─────────────────────────────────
 // Allows any authenticated employee to view and respond to their own escalations

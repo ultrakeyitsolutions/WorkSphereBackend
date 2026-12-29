@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { env } from '../src/config/env';
 import { inflateRawSync } from 'zlib';
 import { buildZip } from '../src/utils/zip-writer';
 import { toCsv, CompanyDataService } from '../src/modules/super-admin/companies/company-data.service';
@@ -47,7 +48,7 @@ describe('company export CSV', () => {
 
 describe('purge schedule', () => {
     afterEach(() => {
-        delete process.env.COMPANY_PURGE_AFTER_DAYS;
+        env.COMPANY_PURGE_AFTER_DAYS = 0;
     });
 
     it('is off unless COMPANY_PURGE_AFTER_DAYS is set', () => {
@@ -55,7 +56,7 @@ describe('purge schedule', () => {
     });
 
     it('is deletedAt + N days, only for deleted, not-yet-purged companies', () => {
-        process.env.COMPANY_PURGE_AFTER_DAYS = '30';
+        env.COMPANY_PURGE_AFTER_DAYS = 30;
         const deletedAt = new Date('2026-11-01T00:00:00Z');
         expect(CompanyDataService.purgeDate({ status: 'DELETED', deletedAt })?.toISOString()).toBe('2026-12-01T00:00:00.000Z');
         expect(CompanyDataService.purgeDate({ status: 'ACTIVE', deletedAt })).toBeNull();

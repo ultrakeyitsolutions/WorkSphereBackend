@@ -32,6 +32,11 @@ export const getTaskById = catchAsync(async (req: ManagerRequest, res: Response)
     return sendSuccess(res, 'Task details retrieved successfully', result);
 });
 
+export const getAssignees = catchAsync(async (req: ManagerRequest, res: Response) => {
+    const result = await ManagerTaskService.getAssignees(req.managerScope!, req.params.projectId as string);
+    return sendSuccess(res, 'Assignable people retrieved successfully', result);
+});
+
 export const createTask = catchAsync(async (req: ManagerRequest, res: Response) => {
     const scope = req.managerScope!;
     const result = await ManagerTaskService.createTask(scope, req.body);

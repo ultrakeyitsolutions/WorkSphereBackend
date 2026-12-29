@@ -12,6 +12,7 @@ import { CompanyMember } from '../src/modules/companyadmin/invitations/company-m
 import { User } from '../src/modules/users/user.model';
 import { Company } from '../src/modules/super-admin/companies/company.model';
 import { generateAccessToken } from '../src/utils/tokens';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 import { Types } from 'mongoose';
 import { EntitlementService } from '../src/services/entitlement.service';
 import { TimezoneUtils } from '../src/modules/attendance/utils/timezone.utils';
@@ -124,6 +125,7 @@ describe('Attendance Shift Lifecycle & API Endpoints Tests', () => {
         } as any);
 
         // Mock CompanyMember
+        mockCompanyMembers(CompanyMember);
         vi.spyOn(CompanyMember, 'find').mockReturnValue({
             select: vi.fn().mockReturnValue({
                 lean: vi.fn().mockResolvedValue([

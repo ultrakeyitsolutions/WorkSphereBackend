@@ -74,6 +74,19 @@ const attendanceSchema = new Schema<IAttendanceDocument>(
             kind: { type: String, enum: ['HOLIDAY', 'WEEK_OFF', null], default: null },
             holidayName: { type: String, default: null },
         },
+        activeBreak: {
+            type: new Schema(
+                {
+                    startEventId: { type: Schema.Types.ObjectId, required: true },
+                    startedAt: { type: Date, required: true },
+                    type: { type: String, default: null },
+                    limitMinutes: { type: Number, default: null },
+                    pausedTaskId: { type: Schema.Types.ObjectId, default: null },
+                },
+                { _id: false }
+            ),
+            default: null,
+        },
         source: {
             type: String,
             default: 'WEB',

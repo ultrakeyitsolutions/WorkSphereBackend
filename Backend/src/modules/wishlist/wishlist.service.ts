@@ -11,6 +11,7 @@ import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
 import { SubscriptionQuotaService } from '../../services/subscription-quota.service';
+import { TaskAccessService } from '../access-control/task-access.service';
 
 export class WishlistService {
     /**
@@ -304,6 +305,8 @@ export class WishlistService {
 
         const project = await Project.findOne({ _id: projectId, companyId, isArchived: false }).lean();
         if (!project) throw AppError.notFound('Project not found');
+        // Converting creates a task: the same check as "Create task".
+        await TaskAccessService.check({ userId, companyId }, { project }, 'CREATE', true, 'You do not have permission to create tasks in this project');
 
         const session = await mongoose.startSession();
         session.startTransaction();

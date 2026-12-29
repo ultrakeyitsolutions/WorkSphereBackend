@@ -232,25 +232,35 @@ export class StatusUpdateService {
 
     /**
      * Get Company Admin high-level Status Overview statistics.
+     * @param employeeIds when given, everything counted is limited to these people (a reviewer's scope)
      */
-    static async getCompanyStatusOverview(companyId: string, query: { date?: string; startDate?: string; endDate?: string } = {}) {
+    static async getCompanyStatusOverview(
+        companyId: string,
+        query: { date?: string; startDate?: string; endDate?: string } = {},
+        employeeIds: string[] | null = null
+    ) {
         const companyObjId = new Types.ObjectId(companyId);
         const targetDate = query.date ? query.date.trim() : this.getTodayDateString();
+        const inScope = employeeIds ? { employeeId: { $in: employeeIds.map((id) => new Types.ObjectId(id)) } } : {};
 
         // 1. Total active workforce in company (resilient to schema configurations)
         let totalEmployees = 1;
-        try {
-            const [activeCompanyMembersCount, activeUsersCount] = await Promise.all([
-                CompanyMember.countDocuments({ companyId: companyObjId, status: 'ACTIVE' }),
-                User.countDocuments({ companyId: companyObjId, isDeleted: false }),
-            ]);
-            totalEmployees = Math.max(activeCompanyMembersCount, activeUsersCount, 1);
-        } catch {
-            totalEmployees = Math.max(1, await User.countDocuments({ companyId: companyObjId }));
+        if (employeeIds) {
+            totalEmployees = Math.max(employeeIds.length, 1);
+        } else {
+            try {
+                const [activeCompanyMembersCount, activeUsersCount] = await Promise.all([
+                    CompanyMember.countDocuments({ companyId: companyObjId, status: 'ACTIVE' }),
+                    User.countDocuments({ companyId: companyObjId, isDeleted: false }),
+                ]);
+                totalEmployees = Math.max(activeCompanyMembersCount, activeUsersCount, 1);
+            } catch {
+                totalEmployees = Math.max(1, await User.countDocuments({ companyId: companyObjId }));
+            }
         }
 
         // 2. Query date filter
-        const dateFilter: Record<string, any> = { companyId: companyObjId };
+        const dateFilter: Record<string, any> = { companyId: companyObjId, ...inScope };
         if (query.date) {
             dateFilter.date = query.date.trim();
         } else if (query.startDate && query.endDate) {
@@ -290,7 +300,7 @@ export class StatusUpdateService {
         const employeesNotSubmitted = Math.max(0, effectiveWorkforce - employeesSubmitted);
 
         // 4. All-time status updates in company
-        const totalAllTimeUpdates = await StatusUpdate.countDocuments({ companyId: companyObjId });
+        const totalAllTimeUpdates = await StatusUpdate.countDocuments({ companyId: companyObjId, ...inScope });
 
         return {
             targetDate,
@@ -308,10 +318,12 @@ export class StatusUpdateService {
 
     /**
      * Company Admin monitoring feed: paginated and multi-filter.
+     * @param employeeIds when given, only these people's updates are returned (a reviewer's scope)
      */
     static async getCompanyStatusUpdates(
         companyId: string,
-        query: StatusUpdateFilterQuery
+        query: StatusUpdateFilterQuery,
+        employeeIds: string[] | null = null
     ) {
         const companyObjId = new Types.ObjectId(companyId);
         const page = Math.max(1, Number(query.page) || 1);
@@ -378,6 +390,11 @@ export class StatusUpdateService {
             ];
         }
 
+        // A reviewer's scope applies on top of every filter above (they may set employeeId).
+        if (employeeIds) {
+            filter.$and = [{ employeeId: { $in: employeeIds.map((id) => new Types.ObjectId(id)) } }];
+        }
+
         // Text search
         if (query.search && query.search.trim()) {
             const regex = buildSearchRegex(query.search);
@@ -422,6 +439,12 @@ export class StatusUpdateService {
         };
     }
 
+    /** The author's id, whether `employeeId` is populated or not. */
+    static authorIdOf(update: Pick<IStatusUpdateDocument, 'employeeId'>): string {
+        const author: any = update.employeeId;
+        return String(author?._id ?? author);
+    }
+
     /**
      * Single status update lookup.
      */
@@ -463,7 +486,8 @@ export class StatusUpdateService {
         authorId: string,
         authorRole: string,
         updateId: string,
-        comment: string
+        comment: string,
+        canGiveFeedback?: (authorId: string) => Promise<boolean>
     ): Promise<IStatusUpdateDocument> {
         if (!Types.ObjectId.isValid(updateId)) {
             throw AppError.badRequest('Invalid status update ID format.');
@@ -480,6 +504,10 @@ export class StatusUpdateService {
 
         if (!update) {
             throw AppError.notFound('Status update not found.');
+        }
+
+        if (canGiveFeedback && !(await canGiveFeedback(this.authorIdOf(update)))) {
+            throw AppError.forbidden('You can only give feedback on the status updates of people you review.');
         }
 
         update.feedback.push({

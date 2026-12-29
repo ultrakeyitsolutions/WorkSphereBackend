@@ -134,7 +134,8 @@ export function buildPushCopy(n: Partial<INotification>, actorName?: string | nu
             break;
         case 'CHAT_MESSAGE':
         case 'MESSAGE_RECEIVED':
-            copy = { title: who, body: clean(m.messagePreview) || 'Sent you a message' };
+            // In a group or channel, say where.
+            copy = { title: clean(m.conversationName) ? `${who} in ${clean(m.conversationName)}` : who, body: clean(m.messagePreview) || 'Sent you a message' };
             break;
         case 'CHAT_MENTION':
         case 'MENTION_RECEIVED':

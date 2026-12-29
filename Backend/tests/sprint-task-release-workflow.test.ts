@@ -33,6 +33,10 @@ const mocks = vi.hoisted(() => ({
     statusFindOne: vi.fn(),
 }));
 
+// Authorization is stubbed in this file (see below); rule task-write answers the same.
+vi.mock('../src/modules/access-control/task-access.service', async (importOriginal) =>
+    (await import('./helpers/allow-task-access')).allowTaskAccess(importOriginal));
+
 vi.mock('../src/modules/sprints/sprint.model', () => ({
     Sprint: {
         create: mocks.sprintCreate,

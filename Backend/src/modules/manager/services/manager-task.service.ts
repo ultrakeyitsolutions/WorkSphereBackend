@@ -1,10 +1,13 @@
+import { MANAGER_PERMISSIONS } from '../constants/manager.constants';
+import { getRuleMode } from '../../access-control/access-rules';
 import { Types } from 'mongoose';
 import { AppError } from '../../../utils/AppError';
 import { ManagerAccessScope, TeamAccessService } from './team-access.service';
 import { Task } from '../../tasks/task.model';
 import { TaskAssignment } from '../../tasks/task-assignment.model';
 import { TaskActivity, ActivityType } from '../../task-activities/task-activity.model';
-import { Project } from '../../companyadmin/projects/project.model';
+import { Project, ProjectInCharge, ProjectTeamMember } from '../../companyadmin/projects/project.model';
+import { Status } from '../../tasks/status.model';
 import { User } from '../../users/user.model';
 import { TaskService } from '../../tasks/task.service';
 import { NotificationEventBus } from '../../notifications/notification.event-bus';
@@ -178,6 +181,7 @@ export class ManagerTaskService {
                     actualHours: t.actualHours,
                     isReopen: !!t.isReopen,
                     createdAt: t.createdAt,
+                    ...this.capabilities(scope, t),
                 };
             }),
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
@@ -216,6 +220,76 @@ export class ManagerTaskService {
     }
 
     /**
+     * Access levels (rule: manager-identity): the task's project or its assignee must allow the
+     * change at the level of the assignment that reaches it; a new assignee must allow assigning.
+     */
+    private static async assertTaskWrite(scope: ManagerAccessScope, taskIdStr: string, permission: string, newAssigneeId?: string) {
+        if ((getRuleMode('manager-identity') === 'off' && !TeamAccessService.accessLevelsApply()) || scope.isCompanyAdmin) return;
+        const task: any = await Task.findOne({ _id: taskIdStr, companyId: scope.companyId }).select('projectId assignedToId').lean();
+        if (!task) return; // the existing checks answer 404
+        TeamAccessService.assertScopeAllows(scope, permission, { projectIds: [task.projectId], employeeIds: [task.assignedToId] }, { type: 'task', id: taskIdStr });
+        if (newAssigneeId && String(newAssigneeId) !== String(task.assignedToId ?? '')) {
+            TeamAccessService.assertScopeAllows(scope, MANAGER_PERMISSIONS.TASKS_ASSIGN, { projectIds: [task.projectId], employeeIds: [newAssigneeId] }, { type: 'task', id: taskIdStr });
+        }
+    }
+
+    /** Which buttons the Manager Workspace offers on a task. */
+    private static capabilities(scope: ManagerAccessScope, task: any) {
+        const targets = { projectIds: [task.projectId?._id ?? task.projectId], employeeIds: [task.assignedToId?._id ?? task.assignedToId] };
+        return {
+            canUpdate: TeamAccessService.mayChange(scope, MANAGER_PERMISSIONS.TASKS_UPDATE, targets),
+            canAssign: TeamAccessService.mayChange(scope, MANAGER_PERMISSIONS.TASKS_ASSIGN, targets),
+        };
+    }
+
+    /**
+     * Who a manager may give a task to: someone in their own scope, or, in a project of their
+     * scope, someone taking part in that project.
+     */
+    private static async assertAssignee(scope: ManagerAccessScope, projectId: unknown, employeeId: string) {
+        const [companyId, managerId] = [scope.companyId.toString(), scope.managerId.toString()];
+        if (await TeamAccessService.canAccessEmployee(companyId, managerId, employeeId)) return;
+        if (!scope.allAccessibleProjectIds.some((id) => String(id) === String(projectId))) {
+            throw AppError.forbidden('Forbidden: You do not have access to this employee');
+        }
+        const project = await Project.findOne({ _id: String(projectId), companyId: scope.companyId }).select('createdById').lean();
+        if (!project || !(await TaskService.isProjectParticipant(project, employeeId))) {
+            throw AppError.badRequest('This person is not part of the project. Add them to the project first.');
+        }
+    }
+
+    /** People a task of this project can be given to (for the assign list). */
+    public static async getAssignees(scope: ManagerAccessScope, projectId: string) {
+        await TeamAccessService.assertProjectAccess(scope.companyId.toString(), scope.managerId.toString(), projectId);
+        const [project, inCharges, members] = await Promise.all([
+            Project.findOne({ _id: projectId, companyId: scope.companyId, deletedAt: null }).select('createdById').lean(),
+            ProjectInCharge.find({ projectId }).select('userId').lean(),
+            ProjectTeamMember.find({ projectId }).select('userId').lean(),
+        ]);
+        if (!project) throw AppError.notFound('Project not found');
+        const ids = [project.createdById, ...inCharges.map((i) => i.userId), ...members.map((m) => m.userId)];
+        const people = await User.find({ _id: { $in: ids }, status: { $ne: 'SUSPENDED' } }).select('name avatar').sort({ name: 1 }).lean();
+        return people.map((u: any) => ({ id: u._id, name: u.name, avatar: u.avatar }));
+    }
+
+    /** TaskService refusals as clear answers instead of a server error. */
+    private static async clearErrors<T>(run: () => Promise<T>): Promise<T> {
+        try {
+            return await run();
+        } catch (error: any) {
+            switch (error?.message) {
+                case 'PERMISSION_DENIED': throw AppError.forbidden('You do not have permission to create tasks for this project');
+                case 'PROJECT_NOT_FOUND': throw AppError.notFound('Project not found');
+                case 'TASK_NOT_FOUND': throw AppError.notFound('Task not found');
+                case 'ASSIGNEE_NOT_IN_PROJECT': throw AppError.badRequest('This person is not part of the project. Add them to the project first.');
+                case 'FEATURE_NOT_AVAILABLE': throw AppError.forbidden('Your current plan does not support recurring tasks or templates.');
+                case 'FEATURE_NOT_AVAILABLE_TEMPLATES': throw AppError.forbidden('Your current plan does not support task templates.');
+                default: throw error;
+            }
+        }
+    }
+
+    /**
      * Create task within manager scope
      */
     public static async createTask(scope: ManagerAccessScope, data: any) {
@@ -226,13 +300,17 @@ export class ManagerTaskService {
         // Validate project is accessible
         await TeamAccessService.assertProjectAccess(scope.companyId.toString(), scope.managerId.toString(), data.projectId);
 
-        // If assigning to an employee, validate employee is in manager scope
-        if (data.assignedToId) {
-            await TeamAccessService.assertEmployeeAccess(scope.companyId.toString(), scope.managerId.toString(), data.assignedToId);
+        // The same owner TaskService will use, wherever the client put it.
+        const assignee: string | undefined = data.assignedToId || data.assignedToIds?.[0] || data.recurrence?.assignedToId || data.recurrence?.assignedToIds?.[0];
+        if (assignee) await this.assertAssignee(scope, data.projectId, String(assignee));
+        TeamAccessService.assertScopeAllows(scope, MANAGER_PERMISSIONS.TASKS_CREATE, { projectIds: [data.projectId] }, { type: 'project', id: data.projectId });
+        if (assignee) {
+            TeamAccessService.assertScopeAllows(scope, MANAGER_PERMISSIONS.TASKS_ASSIGN, { projectIds: [data.projectId], employeeIds: [assignee] }, { type: 'project', id: data.projectId });
         }
 
         // Reuse existing TaskService to handle itemNumbering, quota, templates, and notifications
-        return TaskService.createTask(data, scope.companyId.toString(), scope.managerId.toString());
+        const managerScopeChecked = TeamAccessService.scopeAllows(scope, MANAGER_PERMISSIONS.TASKS_CREATE, { projectIds: [data.projectId] });
+        return this.clearErrors(() => TaskService.createTask(data, scope.companyId.toString(), scope.managerId.toString(), { managerScopeChecked }));
     }
 
     /**
@@ -241,11 +319,14 @@ export class ManagerTaskService {
     public static async updateTask(scope: ManagerAccessScope, taskIdStr: string, data: any) {
         await TeamAccessService.assertTaskAccess(scope.companyId.toString(), scope.managerId.toString(), taskIdStr);
 
-        if (data.assignedToId) {
-            await TeamAccessService.assertEmployeeAccess(scope.companyId.toString(), scope.managerId.toString(), data.assignedToId);
+        const assignee: string | undefined = data.assignedToId || data.recurrence?.assignedToId;
+        if (assignee) {
+            const task = await Task.findOne({ _id: taskIdStr, companyId: scope.companyId }).select('projectId').lean();
+            if (task) await this.assertAssignee(scope, task.projectId, String(assignee));
         }
+        await this.assertTaskWrite(scope, taskIdStr, MANAGER_PERMISSIONS.TASKS_UPDATE, assignee);
 
-        return TaskService.updateTask(taskIdStr, data, scope.companyId.toString(), scope.managerId.toString());
+        return this.clearErrors(() => TaskService.updateTask(taskIdStr, data, scope.companyId.toString(), scope.managerId.toString(), { managerScopeChecked: true }));
     }
 
     /**
@@ -253,10 +334,12 @@ export class ManagerTaskService {
      */
     public static async assignTask(scope: ManagerAccessScope, taskIdStr: string, newAssigneeIdStr: string) {
         await TeamAccessService.assertTaskAccess(scope.companyId.toString(), scope.managerId.toString(), taskIdStr);
-        await TeamAccessService.assertEmployeeAccess(scope.companyId.toString(), scope.managerId.toString(), newAssigneeIdStr);
+        if (!Types.ObjectId.isValid(newAssigneeIdStr)) throw AppError.badRequest('Choose a person');
 
         const task = await Task.findOne({ _id: taskIdStr, companyId: scope.companyId });
         if (!task) throw AppError.notFound('Task not found');
+        await this.assertAssignee(scope, task.projectId, newAssigneeIdStr);
+        await this.assertTaskWrite(scope, taskIdStr, MANAGER_PERMISSIONS.TASKS_ASSIGN, newAssigneeIdStr);
 
         const newAssignee = await User.findById(newAssigneeIdStr).lean();
         if (!newAssignee) throw AppError.notFound('Target employee not found');
@@ -313,6 +396,8 @@ export class ManagerTaskService {
         await TeamAccessService.assertTaskAccess(scope.companyId.toString(), scope.managerId.toString(), taskIdStr);
 
         if (!Types.ObjectId.isValid(statusIdStr)) throw AppError.badRequest('Invalid statusId');
+        if (!(await Status.exists({ _id: statusIdStr, companyId: scope.companyId }))) throw AppError.badRequest('Invalid statusId');
+        await this.assertTaskWrite(scope, taskIdStr, MANAGER_PERMISSIONS.TASKS_UPDATE);
 
         const task = await Task.findOne({ _id: taskIdStr, companyId: scope.companyId });
         if (!task) throw AppError.notFound('Task not found');
@@ -328,6 +413,7 @@ export class ManagerTaskService {
      */
     public static async updatePriority(scope: ManagerAccessScope, taskIdStr: string, priority: string) {
         await TeamAccessService.assertTaskAccess(scope.companyId.toString(), scope.managerId.toString(), taskIdStr);
+        await this.assertTaskWrite(scope, taskIdStr, MANAGER_PERMISSIONS.TASKS_UPDATE);
 
         const task = await Task.findOne({ _id: taskIdStr, companyId: scope.companyId });
         if (!task) throw AppError.notFound('Task not found');

@@ -25,11 +25,16 @@ vi.mock('../src/modules/companyadmin/projects/project.model', () => ({
 }));
 vi.mock('../src/modules/teams/team.model', () => ({ Team: { exists: vi.fn(async () => s.teamLinked) } }));
 vi.mock('../src/modules/teams/team.model.js', () => ({ Team: { exists: vi.fn(async () => s.teamLinked) } }));
+// A member of COMPANY, as a real account is: id, home company and role.
 vi.mock('../src/modules/users/user.service', () => ({
-    UserService: { findById: vi.fn(async () => ({ role: { name: s.role } })) },
+    UserService: { findById: vi.fn(async () => ({ _id: USER, companyId: COMPANY, role: { name: s.role } })) },
 }));
-vi.mock('../src/modules/permissions/effective-permissions', () => ({
+vi.mock('../src/modules/permissions/effective-permissions', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../src/modules/permissions/effective-permissions')>()),
     computeEffectivePermissions: vi.fn(() => ({ effectivePermissions: s.perms })),
+}));
+vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => ({
+    CompanyMember: { findOne: vi.fn(async () => ({ status: 'ACTIVE', memberType: 'EMPLOYEE' })) },
 }));
 
 import { ProjectService } from '../src/modules/companyadmin/projects/project.service';

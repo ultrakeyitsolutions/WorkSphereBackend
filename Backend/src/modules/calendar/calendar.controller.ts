@@ -14,6 +14,11 @@ import {
     connectOAuthSchema,
     oauthConfigSchema,
 } from './calendar.validation';
+import { AdminAccessService } from '../access-control/admin-access.service';
+import { WorkforceScopeService } from '../access-control/workforce-scope.service';
+
+/** Company calendar credentials are managed by Company Admins (rule: admin-endpoints). */
+const CREDENTIALS_REFUSED = 'Only company admins can change the calendar app credentials.';
 
 export class CalendarController {
     /**
@@ -32,7 +37,7 @@ export class CalendarController {
             provider: provider as string,
             status: status as string,
             search: search as string,
-        });
+        }, (await WorkforceScopeService.resolve(req.user!)).employeeIds);
 
         return sendSuccess(res, 'Calendar events retrieved successfully', events, 200);
     });
@@ -262,7 +267,9 @@ export class CalendarController {
 
         const provider = req.params.provider as string;
         const data = await CalendarOAuthService.getOAuthPublicConfig(companyId, provider);
-        return sendSuccess(res, 'OAuth configuration retrieved successfully', data, 200);
+        // Never includes the secret. `canManage` tells the page whether to offer editing.
+        const canManage = await AdminAccessService.canManageCompanySettings(req.user!);
+        return sendSuccess(res, 'OAuth configuration retrieved successfully', { ...data, canManage }, 200);
     });
 
     /**
@@ -273,6 +280,9 @@ export class CalendarController {
         const userId = req.user?.userId;
         if (!companyId || !userId) throw AppError.unauthorized('Unauthorized');
 
+        await AdminAccessService.requireCompanyAdmin(
+            req.user!, { reason: 'CALENDAR_CREDENTIALS_NOT_ADMIN', resourceType: 'CALENDAR_CONFIG' }, CREDENTIALS_REFUSED
+        );
         const provider = CalendarOAuthService.normalizeProvider(req.params.provider as string);
         const parsed = oauthConfigSchema.safeParse(req.body);
         if (!parsed.success) {
@@ -311,6 +321,13 @@ export class CalendarController {
                 message: 'Validation Error',
                 details: parsed.error.format(),
             });
+        }
+
+        // Connecting with a client ID and secret also saves them as the company's credentials.
+        if (parsed.data.clientId && parsed.data.clientSecret) {
+            await AdminAccessService.requireCompanyAdmin(
+                req.user!, { reason: 'CALENDAR_CREDENTIALS_NOT_ADMIN', resourceType: 'CALENDAR_CONFIG' }, CREDENTIALS_REFUSED
+            );
         }
 
         const data = await CalendarOAuthService.connectProvider(

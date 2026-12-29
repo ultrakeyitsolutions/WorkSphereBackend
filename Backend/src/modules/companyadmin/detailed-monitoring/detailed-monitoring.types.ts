@@ -64,6 +64,8 @@ export interface ILiveStateDto {
     checkOutTime: string | null;
     workedMinutesToday: number;
     breakMinutesToday: number;
+    breakStartedAt: string | null;
+    breakType: string | null;
     isLate: boolean;
     lateMinutes: number;
     currentTask: ICurrentTaskDto | null;

@@ -1,0 +1,7 @@
+{
+  // Type check for the access preflight and manager reconciliation scripts and tests, which tsconfig.json leaves out.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": ".", "module": "ESNext", "moduleResolution": "Bundler" },
+  "include": ["src/scripts/access-preflight.ts", "src/scripts/reconcile-manager-identity.ts", "src/scripts/migrate-member-permissions.ts", "src/scripts/member-permissions-preflight.ts", "src/scripts/entitlement-preflight.ts", "tests/entitlement-*.test.ts", "tests/access-*.test.ts", "tests/helpers/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

@@ -53,6 +53,8 @@ export interface ICompanySettings {
     securityPolicies: ISecurityPolicies;
     theme?: ICompanyThemeConfig;
     email?: ICompanyEmailSettings;
+    /** Chat settings; read them through ChatPolicyService, which fills in the defaults. */
+    communication?: Record<string, unknown>;
     schemaVersion: number;
     updatedBy?: Types.ObjectId | null;
     createdAt?: Date;

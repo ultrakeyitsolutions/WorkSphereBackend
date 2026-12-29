@@ -112,7 +112,7 @@ export class SprintController {
             const projectId = req.params.projectId as string;
             const sprintId = req.params.sprintId as string;
 
-            const result = await SprintService.getSprintTasks(projectId, sprintId, companyId, userId, req.query as any);
+            const result = await SprintService.getSprintTasks(projectId, sprintId, companyId, userId, req.query as any, req.user?.role);
             return res.status(200).json({
                 success: true,
                 message: 'Sprint tasks retrieved successfully',

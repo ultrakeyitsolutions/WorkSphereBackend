@@ -13,6 +13,7 @@ import { AppError } from '../../utils/AppError';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
+import { TaskAccessService } from '../access-control/task-access.service';
 
 export class SprintService {
     /**
@@ -570,7 +571,8 @@ export class SprintService {
             assigneeId?: string;
             assignedToId?: string;
             search?: string;
-        }
+        },
+        role?: string
     ) {
         const canAccess = await ProjectService.canAccessProject(companyId, userId, projectId);
         if (!canAccess) throw AppError.forbidden('You do not have permission to access this project');
@@ -649,8 +651,14 @@ export class SprintService {
             Task.countDocuments(filter),
         ]);
 
+        // What this person may do with each task on the board (rule: task-write; today's answers otherwise).
+        const project: any = TaskAccessService.mode() === 'enforce' && tasks.length
+            ? await Project.findById(projectId).select('createdById companyId').lean()
+            : { _id: projectId };
+        const capabilities = project ? await TaskAccessService.capabilitiesFor({ userId, companyId, role }, project, tasks) : [];
+
         return {
-            tasks,
+            tasks: tasks.map((task, i) => ({ ...task, ...capabilities[i] })),
             pagination: {
                 page,
                 limit,
@@ -879,6 +887,10 @@ export class SprintService {
         });
 
         if (!task) throw AppError.notFound('Task not found in this project');
+        // Moving a task between columns is work on it: its assignee, or someone who may edit it (rule: task-write).
+        await TaskAccessService.check(
+            { userId, companyId }, TaskAccessService.forTask(task), 'WORK', true, 'You do not have permission to move this task'
+        );
 
         if (!task.sprintId || task.sprintId.toString() !== sprintId) {
             throw AppError.badRequest('Task does not belong to this sprint');

@@ -1,17 +1,19 @@
+import { once } from 'events';
+import { csvCell } from '../../../utils/csv';
+import type { Writable } from 'stream';
+import { buildSearchRegex } from '../../../utils/regex';
 import { Types } from 'mongoose';
 import { AuditLog } from '../../audit-logs/audit-log.model';
 import { PaginationParams, PaginatedResult, buildPaginationMeta } from '../shared/pagination.util';
 import { AuditLogFilters } from './audit.types';
 import { AppError } from '../../../utils/AppError';
 
+const SECRET_KEY = /password|token|secret|hash|otp/i;
+const withoutSecrets = (v: any): any =>
+    v && typeof v === 'object' && !(v instanceof Date) && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !SECRET_KEY.test(k))) : v;
+
 export class SuperAdminAuditService {
-    /**
-     * List audit logs with comprehensive filters and search.
-     */
-    public static async listLogs(
-        pagination: PaginationParams,
-        filters: AuditLogFilters
-    ): Promise<PaginatedResult<any>> {
+    private static filter(filters: AuditLogFilters): any {
         const query: any = {};
 
         if (filters.action) {
@@ -21,6 +23,9 @@ export class SuperAdminAuditService {
         if (filters.actorUserId && Types.ObjectId.isValid(filters.actorUserId)) {
             query.actorId = new Types.ObjectId(filters.actorUserId);
         }
+
+        if (filters.actorEmail) query.actorEmail = buildSearchRegex(filters.actorEmail);
+        if (filters.success === 'true' || filters.success === 'false') query.success = filters.success === 'true';
 
         if (filters.targetUserId && Types.ObjectId.isValid(filters.targetUserId)) {
             query.targetUserId = new Types.ObjectId(filters.targetUserId);
@@ -46,7 +51,7 @@ export class SuperAdminAuditService {
         }
 
         if (filters.search) {
-            const regex = new RegExp(filters.search.trim(), 'i');
+            const regex = buildSearchRegex(filters.search);
             query.$or = [
                 { actorEmail: regex },
                 { targetEmail: regex },
@@ -55,7 +60,31 @@ export class SuperAdminAuditService {
                 { ipAddress: regex },
             ];
         }
+        return query;
+    }
 
+    /** The filtered log as CSV, written row by row so a large log does not fill the memory. */
+    public static async exportCsv(filters: AuditLogFilters, out: Writable): Promise<number> {
+        const columns = ['createdAt', 'action', 'success', 'description', 'actorEmail', 'actorRole', 'targetEmail', 'companyName', 'ipAddress', 'userAgent', 'metadata'];
+        out.write(`\uFEFFTime (UTC),Action,Success,Description,Done by,Role,Affected account,Company,IP address,Device,Details\r\n`);
+        let rows = 0;
+        const cursor = AuditLog.find(this.filter(filters)).sort({ createdAt: -1 }).select(columns.join(' ')).lean().cursor({ batchSize: 1000 });
+        for await (const log of cursor as any) {
+            if (out.destroyed) break;
+            rows++;
+            if (!out.write(`${columns.map((c) => csvCell(withoutSecrets(c === 'metadata' ? log.metadata : log[c]))).join(',')}\r\n`)) await once(out, 'drain');
+        }
+        return rows;
+    }
+
+    /**
+     * List audit logs with comprehensive filters and search.
+     */
+    public static async listLogs(
+        pagination: PaginationParams,
+        filters: AuditLogFilters
+    ): Promise<PaginatedResult<any>> {
+        const query = this.filter(filters);
         const sort: any = {};
         sort[pagination.sortBy] = pagination.sortOrder === 'asc' ? 1 : -1;
 

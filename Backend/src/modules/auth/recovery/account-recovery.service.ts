@@ -10,6 +10,7 @@ import { AccountRecoveryEmailService } from './account-recovery-email.service';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import { AppError } from '../../../utils/AppError';
+import { assertMayManageAccount } from '../../super-admin/team/platform-access';
 import { env } from '../../../config/env';
 import { SuperAdminNotificationService } from '../../super-admin/notifications/super-admin-notification.service';
 
@@ -266,6 +267,8 @@ export class AccountRecoveryService {
         if (!user) {
             throw AppError.notFound('Associated user account was not found');
         }
+
+        await assertMayManageAccount(adminId, String(user._id));
 
         if (!user.isDeleted && user.status === 'ACTIVE') {
             throw AppError.badRequest('User account is already active and does not require recovery');

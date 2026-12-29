@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
+import { isLocalOnlyUrl } from '../files/file-links';
+
 const idSchema = z.string().min(1, 'Invalid ID');
+/** A link that opens for others too, not one from the sender's own browser tab. */
+const sharedUrl = z.string().refine((url) => !isLocalOnlyUrl(url), 'The file was not uploaded');
 
 export const createAttachmentSchema = z.object({
     params: z.object({
@@ -9,8 +13,10 @@ export const createAttachmentSchema = z.object({
     body: z.object({
         fileName: z.string().min(1),
         originalName: z.string().optional(),
-        filePath: z.string().optional(),
-        url: z.string().optional(),
+        filePath: sharedUrl.optional(),
+        url: sharedUrl.optional(),
+        fileId: z.string().optional(),
+        bugId: z.string().optional(),
         storageKey: z.string().optional(),
         fileType: z.string().optional(),
         type: z.string().optional(),

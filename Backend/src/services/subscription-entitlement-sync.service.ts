@@ -26,6 +26,25 @@ export interface EntitlementSyncOptions {
 
 export class SubscriptionEntitlementSyncService {
     /**
+     * A status or validity change with no plan change (lifecycle job, a stop without an actor):
+     * every entitlement cache of the company, on every worker (Redis), and a real-time refresh
+     * for the company's open sessions. No plan name or billing detail in the event (PR 10L).
+     */
+    static invalidate(companyId: string, action: string): void {
+        const id = String(companyId);
+        CompanyThemeEntitlementService.invalidateCache(id);
+        CompanyEmailEntitlementService.invalidateCache(id);
+        FeatureAccessService.invalidateCache(id);
+        EntitlementService.invalidateCache(id);
+        try {
+            const io = getSocketServer();
+            if (io) io.to(`company:${id}`).emit('company:entitlements_updated', { companyId: id, action, timestamp: Date.now() });
+        } catch {
+            // Socket broadcasting is best-effort
+        }
+    }
+
+    /**
      * Authoritative atomic multi-tier cache invalidation, audit logging,
      * Socket.IO real-time notification, and feature revocation across workers.
      */

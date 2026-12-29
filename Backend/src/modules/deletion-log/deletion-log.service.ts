@@ -1,3 +1,5 @@
+import { CompanyActorService } from '../access-control/actor.service';
+import { isAdminRoleName } from '../permissions/effective-permissions';
 import { Types } from 'mongoose';
 import { AppError } from '../../utils/AppError';
 import { DeletionLog, DeletedEntityType } from './deletion-log.model';
@@ -45,7 +47,11 @@ export class DeletionLogService {
             role: { $in: adminRoles.map((r) => r._id) },
             isActive: { $ne: false },
         }).distinct('_id');
-        const ids = new Set(admins.map(String));
+        // An admin account of another company may be an ordinary member here (rule: company-role).
+        const roles = await Promise.all(
+            admins.map((id) => CompanyActorService.roleForId(String(id), companyId, 'COMPANY_ADMIN'))
+        );
+        const ids = new Set(admins.filter((_, i) => roles[i].allowed && isAdminRoleName(roles[i].role)).map(String));
         if ((company as any)?.adminId) ids.add(String((company as any).adminId));
         return [...ids];
     }

@@ -15,10 +15,38 @@ import paymentsRoutes from './payments/super-admin-payment.routes';
 import superAdminNotificationRoutes from './notifications/super-admin-notification.routes';
 import announcementRoutes from './announcements/announcement.routes';
 
+import platformSettingsRoutes from './platform-settings/platform-settings.routes';
+import featureOverrideRoutes from './feature-overrides/feature-override.routes';
+import communicationRoutes from './communications/communication.routes';
+import couponRoutes from './coupons/coupon.routes';
+import webhookEventRoutes from './webhooks/webhook-events.routes';
+import jobRoutes from './jobs/jobs.routes';
+import signupRoutes from './signups/signup.routes';
+import { backupRoutes } from './backups/backup.routes';
+import emailRoutes from '../emails/email.routes';
+import { platformSupportRoutes } from '../support-tickets/support-ticket.routes';
+import exportRoutes from './exports/exports.routes';
+import { companyHealthRoutes, weeklyReportRoutes } from './reports/insight.routes';
+import { platformLegalRoutes } from '../legal/legal.routes';
+import platformTeamRoutes from './team/team.routes';
+
 const router = Router();
 
 // Modular superadmin sub-routers
 router.use('/overview', overviewRoutes);
+router.use('/companies/:companyId/feature-overrides', featureOverrideRoutes);
+router.use('/communications', communicationRoutes);
+router.use('/coupons', couponRoutes);
+router.use('/webhook-events', webhookEventRoutes);
+router.use('/jobs', jobRoutes);
+router.use('/signups', signupRoutes);
+router.use('/backups', backupRoutes);
+router.use('/emails', emailRoutes);
+router.use('/support-tickets', platformSupportRoutes);
+router.use('/exports', exportRoutes);
+router.use('/company-health', companyHealthRoutes);
+router.use('/weekly-report', weeklyReportRoutes);
+router.use('/legal', platformLegalRoutes);
 router.use('/companies', companiesRoutes);
 router.use('/users', usersRoutes);
 router.use('/projects', projectsRoutes);
@@ -33,6 +61,8 @@ router.use('/notification-sounds', notificationSoundRoutes);
 router.use('/global-search', globalSearchRoutes);
 router.use('/notifications', superAdminNotificationRoutes);
 router.use('/announcements', announcementRoutes);
+router.use('/platform-settings', platformSettingsRoutes);
+router.use('/team', platformTeamRoutes);
 
 export default router;
 

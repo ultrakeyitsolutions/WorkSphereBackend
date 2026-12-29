@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { TaskReaction } from './task-reaction.model';
 import { TaskActivity } from '../task-activities/task-activity.model';
+import { TaskAccessService } from '../access-control/task-access.service';
 
 export class TaskReactionService {
     static async addReaction(activityId: string, userId: string, companyId: string, reaction: string) {
@@ -8,6 +9,9 @@ export class TaskReactionService {
         if (!activity) {
             throw new Error('ACTIVITY_NOT_FOUND');
         }
+        await TaskAccessService.check(
+            { userId, companyId }, () => TaskAccessService.loadTask(activity.taskId), 'CONTRIBUTE', true, 'You do not have permission to react on this task'
+        );
 
         try {
             const newReaction = new TaskReaction({

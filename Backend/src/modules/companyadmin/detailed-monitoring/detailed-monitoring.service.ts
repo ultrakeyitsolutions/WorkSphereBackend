@@ -155,6 +155,8 @@ const emptyLive = (): ILiveStateDto => ({
     checkOutTime: null,
     workedMinutesToday: 0,
     breakMinutesToday: 0,
+    breakStartedAt: null,
+    breakType: null,
     isLate: false,
     lateMinutes: 0,
     currentTask: null,
@@ -173,6 +175,8 @@ const liveFromPresence = (p?: IEmployeePresenceRecord | null): ILiveStateDto => 
         checkOutTime: iso(p.checkOutTime as any),
         workedMinutesToday: p.workDurationMinutes || 0,
         breakMinutesToday: p.breakMinutesToday || 0,
+        breakStartedAt: p.breakStartedAt ?? null,
+        breakType: p.breakType ?? null,
         isLate: !!p.isLate,
         lateMinutes: p.lateMinutes || 0,
         currentTask: t

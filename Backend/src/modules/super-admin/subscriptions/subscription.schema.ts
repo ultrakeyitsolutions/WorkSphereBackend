@@ -57,6 +57,15 @@ export const complimentarySubscriptionSchema = z.object({
     }),
 });
 
+/** Longer trials are possible by extending (up to a year in total, see trial.service.ts). */
+const trialDays = z.number().int().min(1).max(90);
+export const startTrialSchema = z.object({ body: z.object({ planId: objectIdSchema, days: trialDays }) });
+export const extendTrialSchema = z.object({ body: z.object({ days: trialDays }) });
+export const endTrialSchema = z.object({ body: z.object({ reason: z.string().trim().max(500).optional() }) });
+export const convertTrialSchema = z.object({
+    body: z.object({ planId: objectIdSchema.optional(), note: z.string().trim().min(3, 'Say how this was paid').max(500) }),
+});
+
 export type CreateSubscriptionInput = z.infer<typeof createSubscriptionSchema>['body'];
 export type ChangePlanInput = z.infer<typeof changePlanSchema>['body'];
 export type PauseSubscriptionInput = z.infer<typeof pauseSubscriptionSchema>['body'];

@@ -5,17 +5,23 @@ import argon2 from 'argon2';
 import { UserService } from '../users/user.service';
 import { Role } from '../roles/role.model';
 import { Company } from '../super-admin/companies/company.model';
+import { platformRoleOf } from '../super-admin/team/platform-access';
 import { hashPassword, comparePassword } from '../../utils/password';
 import { TokenRevocationService } from '../../services/token-revocation.service';
-import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../../utils/tokens';
+import { ACCESS_TOKEN_TTL_MS, generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../../utils/tokens';
 import { AuditLogService } from '../audit-logs/audit-log.service';
 import { AuditAction } from '../audit-logs/audit-log.types';
 import { Request } from 'express';
 import { CompanyProfileService } from '../companyadmin/profile/company-profile.service';
 import { MfaService } from './mfa/mfa.service';
+import { CompanySecurityPolicyService } from '../companyadmin/settings/company-security-policy.service';
+import { CompanyActorService } from '../access-control/actor.service';
 import { SessionService } from './session/session.service';
 import { AuthSession } from './session/auth-session.model';
 import { PasswordReset } from './password-reset.model';
+import { PlatformSettingsService } from '../super-admin/platform-settings/platform-settings.service';
+import { SignupService } from '../super-admin/signups/signup.service';
+import { plainIp } from '../../utils/ip-rules';
 import { env } from '../../config/env';
 import { maskEmail } from '../../utils/mask.util';
 import { ImpersonationSession } from '../super-admin/impersonation/impersonation.model';
@@ -31,7 +37,9 @@ import { SuperAdminNotificationService } from '../super-admin/notifications/supe
 import { WhiteLabelService } from '../super-admin/white-label/white-label.service';
 import { TenantMembership } from '../super-admin/white-label/tenant-membership.model';
 import { extractTenantSlugFromRequest } from '../../utils/tenant-url.util';
-import { computeEffectivePermissions } from '../permissions/effective-permissions';
+import { computeEffectivePermissions, isAdminRoleName } from '../permissions/effective-permissions';
+import { OrgPermissionEngine } from '../organization/permissions/org-permission-engine';
+import { SsoService } from './sso/sso.service';
 
 /** Login step timings: silent unless LOG_LOGIN_TIMING=true (they used to print on every login). */
 const logLoginTiming = (line: string) => {
@@ -44,6 +52,7 @@ const getDummyPasswordHash = () => (dummyPasswordHash ??= hashPassword(crypto.ra
 
 export class AuthService {
     static async register(data: any) {
+        SignupService.assertOpen();
         const existingUser = await UserService.findByEmail(data.email);
         if (existingUser) {
             throw new Error('Email is already registered');
@@ -157,6 +166,22 @@ export class AuthService {
         // Reset failed login counter on successful password verification
         await LoginThrottleService.reset(data.email);
 
+        return this.finishLogin(user, data, req, totalStart);
+    }
+
+    /**
+     * Signs in someone the company's own login page has just identified: every check except the password
+     * is the same, and the session is for that company.
+     */
+    static async loginWithSso(userId: string, companyId: string, req?: Request) {
+        const user = await UserService.findById(userId);
+        if (!user) throw new AppError('This account no longer exists.', 403);
+        if ((user.role as any)?.name === 'SUPER_ADMIN') throw new AppError('Superadmins sign in with their password.', 403, { code: 'SSO_NOT_ALLOWED' });
+        return this.finishLogin(user, {}, req, performance.now(), companyId);
+    }
+
+    /** Account, company, membership and two-factor checks, once it is certain who is signing in. */
+    private static async finishLogin(user: any, data: any, req: Request | undefined, totalStart: number, ssoCompanyId?: string) {
         if (user.isDeleted || user.deletedAt || !user.isActive || user.status === 'DEACTIVATED' || user.status === 'SUSPENDED' || (user as any).accountStatus === 'SUSPENDED') {
             const auditStart = performance.now();
             const isSuspended = user.status === 'SUSPENDED' || (user as any).accountStatus === 'SUSPENDED';
@@ -231,7 +256,12 @@ export class AuthService {
         const requestedDomain = data.domain as string | undefined;
 
         let targetCompany: any = null;
-        if (requestedWorkspace) {
+        if (ssoCompanyId) {
+            targetCompany = await Company.findOne({ _id: ssoCompanyId, status: { $ne: 'DELETED' } });
+            if (!targetCompany || (hostWorkspace && targetCompany.slug !== hostWorkspace)) {
+                throw new AppError('You do not belong to this organization workspace.', 403, { code: 'CROSS_TENANT_ACCESS_DENIED' });
+            }
+        } else if (requestedWorkspace) {
             targetCompany = await Company.findOne({
                 slug: requestedWorkspace.toLowerCase().trim(),
                 status: { $ne: 'DELETED' },
@@ -330,6 +360,9 @@ export class AuthService {
                     description: `Failed login — organization inactive for: ${user.email}`,
                     req,
                 });
+                if (companyDoc.signupStatus === 'PENDING') {
+                    throw new AppError("Your workspace is waiting for approval. We'll email you as soon as it is ready.", 403, { code: 'ORGANIZATION_PENDING_APPROVAL' });
+                }
                 throw new AppError('Your organization account is no longer active.', 403, { code: 'ORGANIZATION_INACTIVE' });
             }
 
@@ -352,13 +385,26 @@ export class AuthService {
                     throw new AppError(msg, 403, { code: 'ACCOUNT_SUSPENDED' });
                 }
             }
+            if (!ssoCompanyId) await this.assertPasswordAllowed(user, String(companyDoc._id));
         }
 
+
+        if (roleName === 'SUPER_ADMIN' && !PlatformSettingsService.superAdminIpAllowed(req?.ip)) {
+            await AuditLogService.log({
+                action: AuditAction.USER_LOGIN_FAILED,
+                actorId: String(user._id),
+                actorEmail: user.email,
+                success: false,
+                description: `Superadmin sign-in refused: ${plainIp(req?.ip)} is not on the allowed list`,
+                req,
+            });
+            throw new AppError('Superadmins can only sign in from an approved network.', 403, { code: 'IP_NOT_ALLOWED' });
+        }
 
         // ─── MFA Gate ────────────────────────────────────────────────────────────
         if (user.mfaEnabled) {
             const mfaStart = performance.now();
-            const challengeId = await MfaService.createChallenge(user._id, 'LOGIN');
+            const challengeId = await MfaService.createChallenge(user._id, 'LOGIN', companyDoc?._id);
             logLoginTiming(`[LOGIN] mfaChallenge: ${(performance.now() - mfaStart).toFixed(2)}ms`);
             logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
             return {
@@ -370,6 +416,33 @@ export class AuthService {
         const authResponse = await this.generateAuthSessionResponse(user, req, null, companyDoc);
         logLoginTiming(`[LOGIN] TOTAL: ${(performance.now() - totalStart).toFixed(2)}ms`);
         return authResponse;
+    }
+
+    /** Refuses a password where the company wants its members to use the company login. */
+    private static async assertPasswordAllowed(user: any, companyId: string): Promise<void> {
+        if (!(await SsoService.isRequired(companyId, user.email))) return;
+        // The admins of this company are the way back in when the login provider is down.
+        const actor = await CompanyActorService.resolve(user, companyId);
+        if (!isAdminRoleName(actor.role)) {
+            throw new AppError('Your company uses its own login. Sign in with your company login instead of a password.', 403, { code: 'SSO_REQUIRED' });
+        }
+    }
+
+    /** Role and permissions for a session in `companyDoc`; refuses when the user has no access there. */
+    private static async resolveSessionAccess(user: any, companyDoc: any): Promise<{ userRole: string; finalPermissions: string[] }> {
+        const subject: any = await CompanyActorService.permissionSubject(user, companyDoc ? String(companyDoc._id) : undefined);
+        if (!subject) {
+            throw new AppError('You no longer have access to this organization.', 403, { code: 'CROSS_TENANT_ACCESS_DENIED' });
+        }
+        const companyId = companyDoc ? String(companyDoc._id) : null;
+        // Role + default-on member permissions + admin grants − admin revokes, then (ORG 5,
+        // rule organization-permissions enforced for the company) organization policies, so the
+        // session shows exactly what the endpoints decide.
+        const computed = await OrgPermissionEngine.adjustEffective(companyId, String(user._id), computeEffectivePermissions(subject));
+        return {
+            userRole: subject.role?.name || 'User',
+            finalPermissions: computed.effectivePermissions,
+        };
     }
 
     /**
@@ -388,10 +461,8 @@ export class AuthService {
             logLoginTiming(`[LOGIN] findCompany: ${(performance.now() - compStart).toFixed(2)}ms`);
         }
 
-        const userRole = (user.role as any)?.name || 'User';
-
-        // Role + default-on member permissions + admin grants − admin revokes.
-        const finalPermissions = computeEffectivePermissions(user).effectivePermissions;
+        // The role held in the company of this session, not the account-wide one (rule: company-role).
+        const { userRole, finalPermissions } = await this.resolveSessionAccess(user, companyDoc);
 
         const effectiveCompanyId = companyDoc ? String(companyDoc._id) : (user.companyId ? String(user.companyId) : undefined);
         const effectiveTenantId = companyDoc?.tenantId || (user.companyId ? String(user.companyId) : undefined);
@@ -462,6 +533,11 @@ export class AuthService {
                 tenantId: effectiveTenantId,
                 tenantSlug: effectiveTenantSlug,
                 mfaEnabled: !!user.mfaEnabled,
+                // Two-factor is required for this admin and not set up yet.
+                mustSetupMfa: !user.mfaEnabled && (userRole === 'SUPER_ADMIN'
+                    ? env.SUPER_ADMIN_MFA_REQUIRED
+                    : Boolean(companyDoc) && (await CompanySecurityPolicyService.requiresMfa(String(companyDoc?._id), userRole))),
+                platformRole: userRole === 'SUPER_ADMIN' ? platformRoleOf(user) : undefined,
                 // Set when a Super Admin reset this password: the app must ask for a new one.
                 mustChangePassword: !!(user as any).mustChangePassword,
             },
@@ -566,6 +642,9 @@ export class AuthService {
                 });
                 throw new AppError('Unauthorized: You are not a verified member of the requested workspace.', 403);
             }
+
+            // Not from the workspace they are already in: that session passed this check.
+            if (String((req as any)?.user?.companyId ?? '') !== String(targetCompany._id)) await this.assertPasswordAllowed(user, String(targetCompany._id));
         }
 
         await AuditLogService.log({
@@ -582,9 +661,22 @@ export class AuthService {
         return await this.generateAuthSessionResponse(user, req, null, targetCompany);
     }
 
+    /**
+     * How long this session may stay unused, from its company's session timeout (null: no company,
+     * or an impersonation session, which has its own expiry). The access-token lifetime is added
+     * because an active user only refreshes when that token runs out.
+     */
+    private static async idleLimitMs(token: string): Promise<number | null> {
+        const decoded = verifyRefreshToken(token);
+        if (!decoded.companyId || decoded.role === 'SUPER_ADMIN') return null;
+        if (decoded.isImpersonating || decoded.sessionType === 'IMPERSONATION' || decoded.impersonationSessionId) return null;
+        const policy = await CompanySecurityPolicyService.get(String(decoded.companyId));
+        return policy.sessionTimeoutMinutes * 60 * 1000 + ACCESS_TOKEN_TTL_MS;
+    }
+
     static async refresh(token: string, req?: Request) {
         // Validate against active database session
-        const activeSession = await SessionService.validateSession(token);
+        const activeSession = await SessionService.validateSession(token, () => this.idleLimitMs(token));
         if (!activeSession) {
             throw new Error('Session is invalid or has been revoked. Please log in again.');
         }
@@ -681,10 +773,8 @@ export class AuthService {
             companyDoc = company;
         }
 
-        const userRole = (user.role as any)?.name || 'User';
-
-        // Role + default-on member permissions + admin grants − admin revokes.
-        const finalPermissions = computeEffectivePermissions(user).effectivePermissions;
+        // The role held in the company of this session, not the account-wide one (rule: company-role).
+        const { userRole, finalPermissions } = await this.resolveSessionAccess(user, companyDoc);
 
         const payload: any = {
             userId: String(user._id),
@@ -739,6 +829,7 @@ export class AuthService {
                 permissions: finalPermissions,
                 companyId: user.companyId,
                 mfaEnabled: !!user.mfaEnabled,
+                platformRole: userRole === 'SUPER_ADMIN' ? platformRoleOf(user) : undefined,
             },
             company: companyDoc
                 ? {
@@ -832,6 +923,7 @@ export class AuthService {
             const info = await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account',
+                template: { key: 'password-reset', vars: { name, code: otp } },
                 to: toEmail,
                 subject,
                 html,
@@ -908,6 +1000,7 @@ export class AuthService {
             const info = await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account',
+                template: { key: 'password-changed', vars: { name, email: toEmail } },
                 to: toEmail,
                 subject,
                 html,
@@ -942,6 +1035,7 @@ export class AuthService {
         if (await comparePassword(newPassword, user.password || '')) {
             throw new AppError('New password must be different from the current one', 400);
         }
+        await CompanySecurityPolicyService.assertPasswordLength(newPassword, user);
         user.password = await hashPassword(newPassword);
         (user as any).mustChangePassword = false;
         await user.save();
@@ -1047,6 +1141,9 @@ export class AuthService {
             const remaining = 5 - resetRecord.attempts;
             throw new Error(`Invalid 6-digit reset code. ${remaining > 0 ? remaining : 0} attempts remaining.`);
         }
+
+        // Checked before the code is used up, so a too-short password can be corrected with the same code.
+        await CompanySecurityPolicyService.assertPasswordLength(data.newPassword, user);
 
         // Successfully verified: mark as used immediately so it cannot be reused
         resetRecord.usedAt = new Date();

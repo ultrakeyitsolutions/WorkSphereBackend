@@ -1,4 +1,5 @@
 import mongoose, { Types } from 'mongoose';
+import { env } from '../../../config/env';
 import { Company } from './company.model';
 import { User } from '../../users/user.model';
 import CompanyMember from '../../companyadmin/invitations/company-member.model';
@@ -44,6 +45,11 @@ export function toCsv(rows: Record<string, unknown>[]): string {
     return '﻿' + lines.join('\r\n'); // BOM so Excel reads UTF-8
 }
 
+/** The platform team's own remarks, and connections that hold secrets: not part of a company's export. */
+const INTERNAL_ONLY = new Set(['FeatureOverride', 'ApiKey', 'WebhookEndpoint', 'WebhookDelivery', 'SsoConnection', 'SsoDomain', 'SsoLogin']);
+export const withoutInternalNotes = (modelName: string, rows: any[]): any[] =>
+    modelName === 'SupportTicket' ? rows.map((t) => ({ ...t, messages: (t.messages || []).filter((m: any) => !m.internal) })) : rows;
+
 /** Every registered model that stores a companyId (i.e. holds tenant data). */
 function tenantModels() {
     return mongoose
@@ -64,7 +70,7 @@ export class CompanyDataService {
         const manifest: { collection: string; rows: number; truncated: boolean }[] = [];
 
         for (const model of tenantModels()) {
-            if (model.modelName === 'Company') continue;
+            if (model.modelName === 'Company' || INTERNAL_ONLY.has(model.modelName)) continue;
             // Read deleted rows too: the export should be complete.
             const rows = await model
                 .find({ companyId: cId } as any, null, { withDeleted: true } as any)
@@ -72,7 +78,7 @@ export class CompanyDataService {
                 .lean();
             if (!rows.length) continue;
             const truncated = rows.length > MAX_ROWS;
-            const list = (truncated ? rows.slice(0, MAX_ROWS) : rows) as Record<string, unknown>[];
+            const list = withoutInternalNotes(model.modelName, truncated ? rows.slice(0, MAX_ROWS) : rows) as Record<string, unknown>[];
             files.push({ name: `${model.modelName}.csv`, data: toCsv(list) });
             manifest.push({ collection: model.modelName, rows: list.length, truncated });
         }
@@ -103,7 +109,7 @@ export class CompanyDataService {
 
     /** Days after deletion before data is erased. 0 (default) = never purge automatically. */
     static purgeAfterDays() {
-        return Math.max(0, Number(process.env.COMPANY_PURGE_AFTER_DAYS || 0) || 0);
+        return env.COMPANY_PURGE_AFTER_DAYS;
     }
 
     /** When this deleted company's data will be erased, or null if purge is off / not deleted. */
@@ -159,7 +165,7 @@ export class CompanyDataService {
 
 let timer: NodeJS.Timeout | null = null;
 
-/** Daily: purge companies deleted more than COMPANY_PURGE_AFTER_DAYS ago. Off unless the env var is set. */
+/** Daily: purge companies deleted more than COMPANY_PURGE_AFTER_DAYS ago. Off at 0 days. */
 export const CompanyPurgeJob = {
     async tick(now = new Date()) {
         const days = CompanyDataService.purgeAfterDays();
@@ -178,8 +184,11 @@ export const CompanyPurgeJob = {
         return n;
     },
     start(intervalMs = 24 * 60 * 60 * 1000) {
-        if (timer || !CompanyDataService.purgeAfterDays()) return;
-        const run = () => withHeartbeat('COMPANY_PURGE', this.tick()).catch((e) => console.error('[CompanyPurge] tick failed:', e));
+        if (timer) return;
+        // Always started: the number of days can change at any time.
+        const run = () => {
+            if (CompanyDataService.purgeAfterDays()) withHeartbeat('COMPANY_PURGE', this.tick()).catch((e) => console.error('[CompanyPurge] tick failed:', e));
+        };
         setTimeout(run, 5 * 60 * 1000).unref?.();
         timer = setInterval(run, intervalMs);
         timer.unref?.();

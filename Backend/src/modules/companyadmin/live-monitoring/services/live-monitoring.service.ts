@@ -13,6 +13,7 @@ import { Project } from '../../projects/project.model';
 import { ProjectStatus } from '../../projects/project.types';
 import { Task } from '../../../tasks/task.model';
 import { Attendance } from '../../../attendance/attendance.model';
+import { DEFAULT_BREAK_LIMIT_MINUTES } from '../../../attendance/breaks/break.rules';
 import CompanyMember from '../../invitations/company-member.model';
 import LeaveRequest from '../../../attendance/leave.model';
 import { LeaveStatus } from '../../../attendance/attendance.types';
@@ -25,7 +26,13 @@ import { LiveSignal } from './live-signal.service';
 import { MonitoringAlertService } from './monitoring-alert.service';
 
 /** A break longer than this shows up under "Needs attention". */
-export const LONG_BREAK_MINUTES = 60;
+export const LONG_BREAK_MINUTES = DEFAULT_BREAK_LIMIT_MINUTES;
+
+/** On a break longer than the company allows for that kind of break. */
+const isLongBreak = (e: IEmployeePresenceRecord, nowMs: number) => {
+    const limit = e.breakLimitMinutes === undefined ? LONG_BREAK_MINUTES : e.breakLimitMinutes;
+    return e.workStatus === 'ON_BREAK' && !!e.breakStartedAt && limit !== null && nowMs - new Date(e.breakStartedAt).getTime() >= limit * 60_000;
+};
 
 /** Most useful order for "who is doing what right now". */
 const STATUS_ORDER: Record<string, number> = { WORKING: 0, IN_MEETING: 1, ON_BREAK: 2, IDLE: 3, CHECKED_OUT: 4, ON_LEAVE: 5, OFFLINE: 6, NOT_RECORDED: 7 };
@@ -162,9 +169,7 @@ export class LiveMonitoringService {
         const late = count((r) => !!r.checkInTime && !!r.isLate);
         const halfDay = count((r) => r.attendanceStatus === 'HALF_DAY');
         const expected = Math.max(0, total - onLeave);
-        const longBreaks = count(
-            (r) => r.workStatus === 'ON_BREAK' && !!r.breakStartedAt && nowMs - new Date(r.breakStartedAt).getTime() >= LONG_BREAK_MINUTES * 60_000
-        );
+        const longBreaks = count((r) => isLongBreak(r, nowMs));
         const idle = count((r) => r.workStatus === 'IDLE');
         const checkedOut = count((r) => r.workStatus === 'CHECKED_OUT');
         const notCheckedIn = Math.max(0, total - checkedIn - onLeave);
@@ -394,8 +399,6 @@ export class LiveMonitoringService {
             scoped = scoped.filter((e) => e.currentTask?.taskStatus === params.taskStatus || e.currentTask?.status === params.taskStatus);
         }
 
-        const isLongBreak = (e: IEmployeePresenceRecord) =>
-            e.workStatus === 'ON_BREAK' && !!e.breakStartedAt && nowMs - new Date(e.breakStartedAt).getTime() >= LONG_BREAK_MINUTES * 60_000;
         const counts: Record<string, number> = {
             ALL: scoped.length,
             WORKING: 0,
@@ -414,7 +417,7 @@ export class LiveMonitoringService {
             counts[k] = (counts[k] || 0) + 1;
             if (e.presenceStatus === 'ONLINE') counts.ONLINE++;
             if (e.checkInTime && e.isLate) counts.LATE++;
-            if (isLongBreak(e)) counts.LONG_BREAK++;
+            if (isLongBreak(e, nowMs)) counts.LONG_BREAK++;
         }
 
         let list = scoped;
@@ -422,7 +425,7 @@ export class LiveMonitoringService {
             list = list.filter((e) => (params.workStatus === 'OFFLINE' ? e.workStatus === 'OFFLINE' || e.workStatus === 'NOT_RECORDED' : e.workStatus === params.workStatus));
         }
         if (params.attention === 'LATE') list = list.filter((e) => !!e.checkInTime && !!e.isLate);
-        else if (params.attention === 'LONG_BREAK') list = list.filter(isLongBreak);
+        else if (params.attention === 'LONG_BREAK') list = list.filter((e) => isLongBreak(e, nowMs));
 
         const order = params.sortOrder === 'asc' ? 1 : -1;
         const t = (v?: Date | string | null) => (v ? new Date(v).getTime() : 0);

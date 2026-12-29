@@ -23,7 +23,20 @@ import { AuthContextCache } from './services/auth-context-cache.service';
 import { TokenRevocationService } from './services/token-revocation.service';
 import { dropRetiredIndexes, scheduleBackgroundIndexSync } from './database/ensure-indexes';
 import { startJobsWhenLeader } from './utils/job-leader';
+import { DelegationScheduler } from './modules/organization/delegations/delegation.scheduler';
+import { ApprovalScheduler } from './modules/organization/approvals/approval.scheduler';
 import { ensureWhiteLabelingFeature } from './modules/super-admin/white-label/white-label.entitlement';
+import { startOrganizationPlanAccess } from './modules/organization/organization-plan';
+import { PlatformSettingsService } from './modules/super-admin/platform-settings/platform-settings.service';
+import { JobMonitorService } from './modules/super-admin/jobs/job-monitor.service';
+import { AnnouncementService } from './modules/super-admin/announcements/announcement.service';
+import { WeeklyReportService } from './modules/super-admin/reports/weekly-report.service';
+import { WebhookDeliveryService } from './modules/integrations/webhook-delivery.service';
+import { CustomerEvents } from './modules/integrations/customer-events';
+import { ensureChatFeatures } from './modules/chat/chat-features';
+import { ensureIntegrationFeatures } from './modules/integrations/integration-features';
+import { AuditRetentionJob } from './modules/super-admin/audit/audit-retention.job';
+import { PaymentWebhookRetryJob } from './modules/payments/workers/payment-webhook-retry.job';
 import { installConsoleBridge } from './config/logger';
 import { installObservabilityShutdown } from './utils/observability-shutdown';
 
@@ -42,6 +55,9 @@ const startServer = async () => {
         await connectDatabase();
         const databaseReadyAt = process.uptime();
 
+        // Settings changed on screen replace the .env values before anything uses them
+        await PlatformSettingsService.start();
+
         // White-Labeling plan feature: create it and set it per plan (semi-annual / yearly only) if missing
         try {
             const wl = await ensureWhiteLabelingFeature();
@@ -50,6 +66,23 @@ const startServer = async () => {
             }
         } catch (err: any) {
             console.error('[WhiteLabel] could not prepare the plan feature:', err?.message);
+        }
+
+        // API access and single sign-on as plan features: create them if missing. In development
+        // `npm run db:seed` does it, so a developer's server never changes the plans on its own.
+        if (env.NODE_ENV === 'production') {
+            await ensureIntegrationFeatures().catch((err: any) => console.error('[Integrations] could not prepare the plan features:', err?.message));
+        }
+
+        if (env.NODE_ENV === 'production') {
+            await ensureChatFeatures().catch((err: any) => console.error('[Chat] could not prepare the plan features:', err?.message));
+        }
+
+        // Organization features by plan (only with ORGANIZATION_FOUNDATION_MODE=plan)
+        try {
+            await startOrganizationPlanAccess();
+        } catch (err: any) {
+            console.error('[OrganizationFoundation] could not prepare plan access:', err?.message);
         }
 
         // Initialize notification and live monitoring event handlers
@@ -74,6 +107,12 @@ const startServer = async () => {
         // The invitation email queue is in memory per process, so its worker runs everywhere.
         InvitationEmailWorker.start();
 
+        // Every run of a background job is recorded for Super Admin → Background jobs
+        JobMonitorService.listen();
+
+        // Changes that companies' webhooks are told about happen on every server
+        CustomerEvents.listen();
+
         // Background jobs run on ONE process across all servers (Redis lock),
         // and their first tick waits JOB_STARTUP_DELAY_MS.
         void startJobsWhenLeader(() => {
@@ -95,6 +134,19 @@ const startServer = async () => {
 
             // Erase deleted companies' data after COMPANY_PURGE_AFTER_DAYS (off unless set)
             CompanyPurgeJob.start();
+
+            // ORG 8 / ORG 9: delegation activation and expiry, approval reminders, deadlines and
+            // escalation (both idempotent; they do nothing for companies whose rule is off)
+            DelegationScheduler.start();
+            ApprovalScheduler.start();
+
+            // Payment events that could not be processed, old audit log entries, and "Run now"
+            PaymentWebhookRetryJob.start();
+            AuditRetentionJob.start();
+            AnnouncementService.start();
+            WeeklyReportService.start();
+            WebhookDeliveryService.start();
+            JobMonitorService.start();
         });
 
         // Create HTTP server wrapping Express

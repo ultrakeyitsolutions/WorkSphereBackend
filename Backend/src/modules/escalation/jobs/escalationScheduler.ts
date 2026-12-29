@@ -1,3 +1,4 @@
+import { DEFAULT_BREAK_LIMIT_MINUTES } from '../../attendance/breaks/break.rules';
 import { Types } from 'mongoose';
 import { getRedisClient } from '../../../config/redis';
 import { EscalationCase } from '../models/EscalationCase';
@@ -18,7 +19,7 @@ import { AttendanceEventType } from '../../attendance/attendance.types';
 import CompanySettings from '../../companyadmin/settings/company-settings.model';
 import Company from '../../super-admin/companies/company.model';
 import { jobStartupDelayMs } from '../../../utils/background';
-import { withHeartbeat } from '../../../utils/heartbeat';
+import { noteJobProblem, withHeartbeat } from '../../../utils/heartbeat';
 
 let schedulerInterval: NodeJS.Timeout | null = null;
 let isJobRunning = false;
@@ -201,6 +202,7 @@ export class EscalationSchedulerJob {
             // 3. Scan for pending case reminders & approaching resolution deadlines
             await this.processCaseReminders();
         } catch (error) {
+            noteJobProblem('ESCALATIONS', error);
             console.error('[EscalationSchedulerJob] Error in scheduler execution:', error);
         } finally {
             await this.releaseLock(lockKey);
@@ -269,6 +271,7 @@ export class EscalationSchedulerJob {
                 ...stats,
             }));
         } catch (error) {
+            noteJobProblem('ESCALATIONS', error);
             console.error('[EscalationSchedulerJob] detectMissingCheckouts error:', error);
         }
         return stats;
@@ -301,8 +304,10 @@ export class EscalationSchedulerJob {
 
                 if (!bEnd) {
                     const elapsedMinutes = Math.floor((now.getTime() - new Date(bStart.timestamp).getTime()) / 60000);
-                    // If break duration has been open for more than 60 minutes, evaluate escalation
-                    if (elapsedMinutes >= 60) {
+                    // The limit that applied when the break started (null: no limit)
+                    const recorded = (bStart.metadata as any)?.limitMinutes;
+                    const limit: number | null = recorded === undefined ? DEFAULT_BREAK_LIMIT_MINUTES : recorded;
+                    if (limit !== null && elapsedMinutes >= limit) {
                         const eventDate = bStart.timestamp
                             ? new Date(bStart.timestamp).toISOString().split('T')[0]
                             : now.toISOString().split('T')[0];
@@ -315,9 +320,9 @@ export class EscalationSchedulerJob {
                             sourceRecordId: bStart._id.toString(),
                             eventTimestamp: now,
                             eventDate,
-                            expectedValue: 'Max 60m break',
+                            expectedValue: `Max ${limit}m break`,
                             actualValue: `${elapsedMinutes}m active break`,
-                            violationDuration: elapsedMinutes - 60,
+                            violationDuration: elapsedMinutes - limit,
                             metadata: {
                                 breakStartEventId: bStart._id.toString(),
                                 attendanceId: bStart.attendanceId?.toString(),
@@ -343,6 +348,7 @@ export class EscalationSchedulerJob {
                 ...stats,
             }));
         } catch (error) {
+            noteJobProblem('ESCALATIONS', error);
             console.error('[EscalationSchedulerJob] detectExceededBreaks error:', error);
         }
         return stats;
@@ -410,6 +416,7 @@ export class EscalationSchedulerJob {
                 }
             }
         } catch (error) {
+            noteJobProblem('ESCALATIONS', error);
             console.error('[EscalationSchedulerJob] processCaseReminders error:', error);
         }
     }

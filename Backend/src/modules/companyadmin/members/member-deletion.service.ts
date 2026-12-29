@@ -14,6 +14,7 @@ import { getSocketServer } from '../../../sockets/socket-server';
 import { getRedisClient } from '../../../config/redis';
 import { AppError } from '../../../utils/AppError';
 import { v2 as cloudinary } from 'cloudinary';
+import { MembershipPermissionService } from '../../access-control/membership-permissions.service';
 
 /**
  * Member deletion.
@@ -305,6 +306,9 @@ export class MemberDeletionService {
                 // Still belongs elsewhere: never touch the global account,
                 // just move their default company off this one.
                 if (String(user.companyId) === String(companyId)) {
+                    // PR 9: account-level grants belong to the company being left; pin the new
+                    // home membership to what applied there so they are not carried over.
+                    await MembershipPermissionService.beforeHomeChange(String(otherMemberships[0].companyId), String(userId), session);
                     await User.updateOne(
                         { _id: userId },
                         { $set: { companyId: otherMemberships[0].companyId } },

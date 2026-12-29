@@ -1,3 +1,4 @@
+import { User } from '../src/modules/users/user.model';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
 import express from 'express';
@@ -42,7 +43,7 @@ const {
 // Mock Mongoose Models
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/payments/models/payment-attempt.model', () => ({
@@ -245,6 +246,23 @@ describe('WorkSphere Production Multi-Tenant Payment, Subscription & Billing Sui
 
     beforeEach(() => {
         vi.clearAllMocks();
+        // Each admin token belongs to an admin account whose home is the token's company.
+        vi.mocked(User.findById).mockImplementation(((id: any) => ({
+            populate: vi.fn().mockResolvedValue({
+                _id: String(id),
+                isActive: true,
+                status: 'ACTIVE',
+                role: { name: 'COMPANY_ADMIN' },
+                companyId: String(id) === userIdB ? companyIdB : companyIdA,
+            }),
+        })) as any);
+        // Both companies exist and are active; tests that need a specific answer override this.
+        vi.mocked(Company.findById).mockImplementation((async (id: any) => ({
+            _id: new Types.ObjectId(String(id)),
+            name: String(id) === companyIdB ? 'Company Beta' : 'Company Alpha',
+            status: 'ACTIVE',
+            isActive: true,
+        })) as any);
 
         mockCreateOrder.mockReset().mockResolvedValue({
             providerOrderId: 'order_rzp_mock_123',

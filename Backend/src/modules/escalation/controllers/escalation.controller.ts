@@ -10,51 +10,13 @@ import {
     EscalationAuditAction,
 } from '../constants/escalation.constants';
 import { sendSuccess, sendError } from '../../../utils/response';
-import { ProjectTeamMember, ProjectInCharge, Project } from '../../companyadmin/projects/project.model';
-import CompanyMember from '../../companyadmin/invitations/company-member.model';
+import { EscalationAccess } from '../services/EscalationAccess';
+import { can } from '../../access-control/can';
 import { FileService } from '../../files/file.service';
 
+const OUT_OF_SCOPE = 'Access denied: Case is outside your authorized scope';
+
 export class EscalationController {
-    /**
-     * Helper to resolve team employee IDs for a Manager user
-     */
-    private static async getManagerSubordinateIds(companyId: string, managerUserId: string): Promise<string[]> {
-        const managerObjId = new Types.ObjectId(managerUserId);
-        const companyObjId = new Types.ObjectId(companyId);
-
-        const subordinateIdsSet = new Set<string>();
-
-        // 1. Projects where this user is the projectManagerId
-        const managedProjects = await Project.find({
-            companyId: companyObjId,
-            projectManagerId: managerObjId,
-        }).select('_id').lean();
-
-        // 2. Projects where this user is an In-Charge
-        const inChargeEntries = await ProjectInCharge.find({
-            userId: managerObjId,
-        }).select('projectId').lean();
-
-        const allProjectIds = [
-            ...managedProjects.map((p) => p._id),
-            ...inChargeEntries.map((ic) => ic.projectId),
-        ];
-
-        if (allProjectIds.length > 0) {
-            const teamMembers = await ProjectTeamMember.find({
-                projectId: { $in: allProjectIds },
-            }).select('userId').lean();
-
-            for (const tm of teamMembers) {
-                if (tm.userId && tm.userId.toString() !== managerUserId) {
-                    subordinateIdsSet.add(tm.userId.toString());
-                }
-            }
-        }
-
-        return Array.from(subordinateIdsSet);
-    }
-
     /**
      * GET /api/escalations/cases
      * List escalation cases (scoped to company, with manager team isolation).
@@ -82,19 +44,9 @@ export class EscalationController {
 
             const query: any = { companyId: new Types.ObjectId(companyId) };
 
-            // Manager Role Scope Enforcement: if user is not SUPER_ADMIN or COMPANY_ADMIN, restrict to their subordinates or assigned cases
-            const role = req.currentUser?.role;
-            const isFullAdmin = role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN' || role === 'Admin';
-
-            if (!isFullAdmin && req.currentUser) {
-                const subordinateIds = await EscalationController.getManagerSubordinateIds(
-                    companyId,
-                    req.currentUser.userId
-                );
-                query.$or = [
-                    { assignedManager: new Types.ObjectId(req.currentUser.userId) },
-                    { employeeId: { $in: subordinateIds.map((id) => new Types.ObjectId(id)) } },
-                ];
+            // Company Admins see everything; managers their people and the cases assigned to them.
+            if (req.currentUser) {
+                Object.assign(query, await EscalationAccess.caseFilter({ userId: req.currentUser.userId, companyId, role: req.currentUser.role }));
             }
 
             if (category) query.category = category;
@@ -167,21 +119,8 @@ export class EscalationController {
                 return sendError(res, 'Escalation case not found', 404);
             }
 
-            // Manager access check
-            const role = req.currentUser?.role;
-            const isFullAdmin = role === 'SUPER_ADMIN' || role === 'COMPANY_ADMIN' || role === 'Admin';
-            if (!isFullAdmin && req.currentUser) {
-                const subordinateIds = await EscalationController.getManagerSubordinateIds(
-                    companyId!,
-                    req.currentUser.userId
-                );
-                const isAssigned = escalationCase.assignedManager?._id?.toString() === req.currentUser.userId;
-                const isSubordinate = subordinateIds.includes(escalationCase.employeeId?._id?.toString());
-                const isSelf = escalationCase.employeeId?._id?.toString() === req.currentUser.userId;
-
-                if (!isAssigned && !isSubordinate && !isSelf) {
-                    return sendError(res, 'Access denied: Case is outside your authorized scope', 403);
-                }
+            if (!(await can(req.currentUser, 'VIEW', { type: 'ESCALATION', record: escalationCase }))) {
+                return sendError(res, OUT_OF_SCOPE, 403);
             }
 
             const auditHistory = await EscalationAuditService.getHistoryForCase(companyId!, id);
@@ -210,6 +149,9 @@ export class EscalationController {
             });
 
             if (!escalationCase) return sendError(res, 'Case not found', 404);
+            if (!(await can(req.currentUser, 'REVIEW', { type: 'ESCALATION', record: escalationCase }))) {
+                return sendError(res, OUT_OF_SCOPE, 403);
+            }
 
             const previousStatus = escalationCase.status;
             escalationCase.status = EscalationCaseStatus.ACKNOWLEDGED;
@@ -300,6 +242,9 @@ export class EscalationController {
             });
 
             if (!escalationCase) return sendError(res, 'Case not found', 404);
+            if (!(await can(req.currentUser, 'REVIEW', { type: 'ESCALATION', record: escalationCase }))) {
+                return sendError(res, OUT_OF_SCOPE, 403);
+            }
 
             const previousStatus = escalationCase.status;
             escalationCase.status = EscalationCaseStatus.RESOLVED;
@@ -348,6 +293,9 @@ export class EscalationController {
             });
 
             if (!escalationCase) return sendError(res, 'Case not found', 404);
+            if (!(await can(req.currentUser, 'REVIEW', { type: 'ESCALATION', record: escalationCase }))) {
+                return sendError(res, OUT_OF_SCOPE, 403);
+            }
 
             const previousStatus = escalationCase.status;
             escalationCase.status = EscalationCaseStatus.DISMISSED;

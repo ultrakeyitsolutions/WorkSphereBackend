@@ -26,6 +26,19 @@ import {
     RequestLeaveRevisionDto,
 } from '../companyadmin/leave/leave-policy.types';
 
+/**
+ * ORG 8E: temporary delegations linked to a leave request follow it (rejected / cancelled:
+ * cancelled or ended; dates changed: flagged for review). Never grants anything; runs after the
+ * response, and only does work for companies with temporary delegation on.
+ */
+function syncLinkedDelegations(companyId: string, leaveId: string, change: 'REJECTED' | 'CANCELLED' | 'RESUBMITTED') {
+    setImmediate(() => {
+        import('../organization/delegations/delegation.service.js')
+            .then(({ DelegationService }) => DelegationService.onLeaveChanged(companyId, leaveId, change))
+            .catch((err) => console.error('[Leave] delegation sync failed:', err?.message || err));
+    });
+}
+
 export class LeaveService {
     /**
      * Preview leave request breakdown before submission.
@@ -607,6 +620,7 @@ export class LeaveService {
             },
         });
 
+        syncLinkedDelegations(companyId, leave._id.toString(), 'REJECTED');
         return leave;
     }
 
@@ -728,6 +742,7 @@ export class LeaveService {
             includeApproved: wasApproved,
         });
 
+        syncLinkedDelegations(companyId, leave._id.toString(), 'CANCELLED');
         return leave;
     }
 
@@ -872,6 +887,7 @@ export class LeaveService {
             },
         });
 
+        syncLinkedDelegations(companyId, leave._id.toString(), 'RESUBMITTED');
         return leave;
     }
 

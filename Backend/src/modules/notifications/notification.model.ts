@@ -89,10 +89,17 @@ notificationSchema.index({ entityType: 1, entityId: 1 });
 // Not sparse: must match the index already in the database. TTL skips null expiresAt anyway.
 notificationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
-// Idempotency index — sparse so null eventId rows are excluded (§27)
+// Idempotency index (§27): one notification per (eventId, recipient). Only documents whose eventId is
+// a string are indexed, so notifications without an eventId (null or missing) are never constrained.
+// ORG 12.1: the previous definition combined `sparse` with `partialFilterExpression` (MongoDB refuses
+// the combination) and used `$ne: null` (not an allowed partial-filter operator), so the index was
+// never created. It carries an explicit name so an index created by hand under the default name
+// cannot conflict. Before installing it on an existing database run `npm run notifications:index-preflight`
+// (read-only): existing duplicates make the build fail and are never removed automatically.
+export const NOTIFICATION_IDEMPOTENCY_INDEX = 'eventId_recipient_unique_when_set';
 notificationSchema.index(
     { eventId: 1, recipientId: 1 },
-    { unique: true, sparse: true, partialFilterExpression: { eventId: { $ne: null } } }
+    { name: NOTIFICATION_IDEMPOTENCY_INDEX, unique: true, partialFilterExpression: { eventId: { $type: 'string' } } }
 );
 
 export const Notification = model<INotification>('Notification', notificationSchema);

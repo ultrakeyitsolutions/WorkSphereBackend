@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { Company } from './company.model';
+import { CompanyDataService } from './company-data.service';
 import { User } from '../../users/user.model';
 import { Project } from '../../companyadmin/projects/project.model';
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
@@ -102,6 +103,12 @@ export class DashboardCompaniesService {
                     : null,
                 createdAt: comp.createdAt,
                 updatedAt: comp.updatedAt,
+                ...(comp.status === 'DELETED' && {
+                    deletedAt: comp.deletedAt,
+                    purgedAt: comp.purgedAt || null,
+                    /** When the data is erased; null: never automatically. */
+                    purgeAt: CompanyDataService.purgeDate(comp),
+                }),
             };
         });
 

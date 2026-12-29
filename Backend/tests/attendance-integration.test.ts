@@ -11,9 +11,12 @@ import { EmployeeShiftAssignment } from '../src/modules/shifts/employee-shift-as
 import { User } from '../src/modules/users/user.model';
 import { Company } from '../src/modules/super-admin/companies/company.model';
 import { generateAccessToken } from '../src/utils/tokens';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 import { Types } from 'mongoose';
 import { CompanyLeavePolicy } from '../src/modules/companyadmin/leave/leave-policy.model';
 import { EmployeeMonthlyLeaveBalance } from '../src/modules/companyadmin/leave/leave-balance.model';
+import { AttendanceGeofenceSettings } from '../src/modules/attendance/geofence/attendance-location.model';
 import { CompanyLopPolicy } from '../src/modules/companyadmin/leave/lop-policy.model';
 
 vi.mock('../src/modules/audit-logs/audit-log.model', () => ({
@@ -27,6 +30,7 @@ vi.mock('../src/modules/companyadmin/module-access/module-access.service', () =>
         getEffectiveMemberModuleAccess: vi.fn().mockResolvedValue({
             effectiveModules: {
                 attendance: true,
+                leave: true,
             },
         }),
     },
@@ -42,6 +46,9 @@ describe('Attendance Management System - Integration Tests', () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
+
+        // No location rule for punches
+        vi.spyOn(AttendanceGeofenceSettings, 'findOne').mockReturnValue({ lean: vi.fn().mockResolvedValue(null) } as any);
 
         // Mock leave policies & balances
         vi.spyOn(CompanyLeavePolicy, 'findOne').mockReturnValue({
@@ -92,16 +99,18 @@ describe('Attendance Management System - Integration Tests', () => {
         });
 
         // Mock auth lookups
-        vi.spyOn(User, 'findById').mockReturnValue({
+        // Each token's own account: the admin token belongs to an admin account.
+        vi.spyOn(User, 'findById').mockImplementation(((id: any) => ({
             populate: vi.fn().mockResolvedValue({
-                _id: new Types.ObjectId(mockEmployeeId),
-                email: 'employee@test.com',
+                _id: new Types.ObjectId(String(id) === mockAdminId ? mockAdminId : mockEmployeeId),
+                email: String(id) === mockAdminId ? 'admin@test.com' : 'employee@test.com',
                 isActive: true,
                 status: 'ACTIVE',
                 companyId: new Types.ObjectId(mockCompanyId),
-                role: { name: 'EMPLOYEE' },
+                role: { name: String(id) === mockAdminId ? 'COMPANY_ADMIN' : 'EMPLOYEE' },
             }),
-        } as any);
+        })) as any);
+        mockCompanyMembers(CompanyMember);
 
         vi.spyOn(Company, 'findById').mockResolvedValue({
             _id: new Types.ObjectId(mockCompanyId),

@@ -3,6 +3,8 @@ import { sendError, sendSuccess } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
 import { AnnouncementService, createAnnouncementSchema } from './announcement.service';
 
+const SAVED: Record<string, string> = { DRAFT: 'Draft saved', SCHEDULED: 'Announcement planned' };
+
 export class AnnouncementController {
     /** GET /api/superadmin/announcements?page=&limit= */
     static async list(req: Request, res: Response) {
@@ -25,7 +27,7 @@ export class AnnouncementController {
         try {
             const actorUserId = (req as any).user?.userId || '';
             const doc = await AnnouncementService.create(parsed.data, actorUserId);
-            return sendSuccess(res, 'Announcement is being sent', { id: String(doc._id), status: doc.status }, 201);
+            return sendSuccess(res, SAVED[doc.status] ?? 'Announcement is being sent', { id: String(doc._id), status: doc.status }, 201);
         } catch (error: any) {
             const status = error instanceof AppError ? error.statusCode : 500;
             return sendError(res, error.message || 'Failed to send announcement', status);

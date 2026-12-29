@@ -8,6 +8,8 @@ import {
     RefundParams,
     GatewayRefundResult,
     CreateSubscriptionParams,
+    CreateCustomerParams,
+    ChargeTokenParams,
     GatewaySubscriptionResult,
 } from './payment-gateway.interface';
 import { env } from '../../../config/env';
@@ -51,7 +53,7 @@ export class RazorpayAdapter implements IPaymentGatewayAdapter {
     private async request<T = any>(
         path: string,
         options: {
-            method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+            method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
             body?: any;
             headers?: Record<string, string>;
         }
@@ -122,6 +124,18 @@ export class RazorpayAdapter implements IPaymentGatewayAdapter {
             currency: params.currency.toUpperCase(),
             receipt: params.receipt,
             notes: params.notes,
+            ...(params.autoCapture ? { payment_capture: true } : {}),
+            ...(params.mandate
+                ? {
+                      customer_id: params.mandate.customerId,
+                      method: params.mandate.method,
+                      token: {
+                          max_amount: params.mandate.maxAmount,
+                          expire_at: Math.floor(params.mandate.expireAt.getTime() / 1000),
+                          frequency: 'as_presented',
+                      },
+                  }
+                : {}),
         };
 
         const res = await this.request('/orders', {
@@ -229,6 +243,9 @@ export class RazorpayAdapter implements IPaymentGatewayAdapter {
             currency: res.currency,
             status: res.status,
             method: res.method,
+            tokenId: res.token_id || null,
+            email: res.email || null,
+            contact: res.contact || null,
             errorCode: res.error_code || null,
             errorDescription: res.error_description || null,
             errorSource: res.error_source || null,
@@ -316,6 +333,40 @@ export class RazorpayAdapter implements IPaymentGatewayAdapter {
                 amount: res.amount,
             },
         };
+    }
+
+    /** Returns the id of the customer, reusing an identical one that already exists. */
+    async createCustomer(params: CreateCustomerParams): Promise<string> {
+        const res = await this.request('/customers', { method: 'POST', body: { ...params, fail_existing: '0' } });
+        return res.id;
+    }
+
+    /** Charges an authorised mandate. Razorpay announces the debit first, so the money arrives 1-2 days later. */
+    async chargeToken(params: ChargeTokenParams): Promise<{ providerPaymentId: string }> {
+        const res = await this.request('/payments/create/recurring', {
+            method: 'POST',
+            body: {
+                email: params.email,
+                contact: params.contact,
+                amount: params.amount,
+                currency: params.currency,
+                order_id: params.orderId,
+                customer_id: params.customerId,
+                token: params.tokenId,
+                recurring: true,
+                description: params.description,
+                notes: params.notes,
+                ...(params.method === 'upi' ? { method: 'upi' } : {}),
+            },
+        });
+        return { providerPaymentId: res.razorpay_payment_id };
+    }
+
+    /** Withdraws a UPI mandate. */
+    async cancelToken(customerId: string, tokenId: string): Promise<void> {
+        await this.request(`/customers/${encodeURIComponent(customerId)}/tokens/${encodeURIComponent(tokenId)}/cancel`, {
+            method: 'PUT',
+        });
     }
 
     /**

@@ -134,6 +134,7 @@ Designation: ${designationName}
 
 Accept your invitation: ${acceptUrl}`,
       category: 'invitation',
+      template: { key: 'invitation', brand: companyName, vars: { companyName, role: roleName, designation: designationName, days: env.INVITATION_EXPIRES_DAYS, link: acceptUrl } },
     });
     const effectiveSenderEmail = result.senderEmail;
     const effectiveSenderMode: 'PLATFORM' | 'COMPANY' = result.senderMode === 'COMPANY' ? 'COMPANY' : 'PLATFORM';

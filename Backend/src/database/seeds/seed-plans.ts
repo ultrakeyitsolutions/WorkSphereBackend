@@ -2,6 +2,7 @@ import { Plan } from '../../modules/super-admin/plans/plans.model';
 import { Feature } from '../../modules/super-admin/features/features.model';
 import { PlanFeature } from '../../modules/super-admin/plan-features/plan-features.model';
 import { EntitlementService } from '../../services/entitlement.service';
+import { ensureIntegrationFeatures, INTEGRATION_FEATURES } from '../../modules/integrations/integration-features';
 import { WHITE_LABELING_FEATURE_KEY, isWhiteLabelBillingCycle } from '../../modules/super-admin/white-label/white-label.entitlement';
 
 export interface PlanSeedResult {
@@ -60,6 +61,9 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             ROLES_PERMISSIONS: { enabled: false, limitType: 'NONE', value: null },
             TASK_WORKFLOWS: { enabled: false, limitType: 'NONE', value: null },
             CHAT: { enabled: true, limitType: 'NONE', value: null },
+            DIRECT_MESSAGES: { enabled: true, limitType: 'NONE', value: null },
+            ORGANIZATION_CHAT: { enabled: false, limitType: 'NONE', value: null },
+            CHAT_GROUPS: { enabled: true, limitType: 'LIMITED', value: 3 },
             GOOGLE_MEET: { enabled: false, limitType: 'NONE', value: null },
             MS_TEAMS: { enabled: false, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: false, limitType: 'NONE', value: null },
@@ -67,6 +71,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             WHITE_LABELING: { enabled: false, limitType: 'NONE', value: null },
             LIVE_MONITORING: { enabled: false, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: false, limitType: 'NONE', value: null },
+            ORGANIZATION_MANAGEMENT: { enabled: false, limitType: 'NONE', value: null },
         },
     },
 
@@ -98,6 +103,9 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             ROLES_PERMISSIONS: { enabled: true, limitType: 'NONE', value: null },
             TASK_WORKFLOWS: { enabled: true, limitType: 'NONE', value: null },
             CHAT: { enabled: true, limitType: 'NONE', value: null },
+            DIRECT_MESSAGES: { enabled: true, limitType: 'NONE', value: null },
+            ORGANIZATION_CHAT: { enabled: true, limitType: 'NONE', value: null },
+            CHAT_GROUPS: { enabled: true, limitType: 'UNLIMITED', value: null },
             GOOGLE_MEET: { enabled: true, limitType: 'NONE', value: null },
             MS_TEAMS: { enabled: true, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: false, limitType: 'NONE', value: null },
@@ -105,6 +113,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             WHITE_LABELING: { enabled: false, limitType: 'NONE', value: null }, // monthly plan
             LIVE_MONITORING: { enabled: true, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: false, limitType: 'NONE', value: null },
+            ORGANIZATION_MANAGEMENT: { enabled: true, limitType: 'NONE', value: null },
         },
     },
 
@@ -136,6 +145,9 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             ROLES_PERMISSIONS: { enabled: true, limitType: 'NONE', value: null },
             TASK_WORKFLOWS: { enabled: true, limitType: 'NONE', value: null },
             CHAT: { enabled: true, limitType: 'NONE', value: null },
+            DIRECT_MESSAGES: { enabled: true, limitType: 'NONE', value: null },
+            ORGANIZATION_CHAT: { enabled: true, limitType: 'NONE', value: null },
+            CHAT_GROUPS: { enabled: true, limitType: 'UNLIMITED', value: null },
             GOOGLE_MEET: { enabled: true, limitType: 'NONE', value: null },
             MS_TEAMS: { enabled: true, limitType: 'NONE', value: null },
             CUSTOM_COMPANY_EMAIL: { enabled: true, limitType: 'NONE', value: null },
@@ -143,6 +155,7 @@ export const SEED_PLANS: PlanConfigDefinition[] = [
             WHITE_LABELING: { enabled: true, limitType: 'NONE', value: null }, // yearly plan
             LIVE_MONITORING: { enabled: true, limitType: 'NONE', value: null },
             DETAILED_MONITORING: { enabled: true, limitType: 'NONE', value: null },
+            ORGANIZATION_MANAGEMENT: { enabled: true, limitType: 'NONE', value: null },
         },
     },
 ];
@@ -228,6 +241,9 @@ export async function seedPlans(dryRun = false): Promise<PlanSeedResult> {
             entitlementsConfigured++;
         }
     }
+
+    // API access and single sign-on: a setting for plans that have none; existing ones stay as they are.
+    if (!dryRun && INTEGRATION_FEATURES.every((f) => featureMap.has(f.key))) entitlementsConfigured += await ensureIntegrationFeatures();
 
     if (!dryRun) {
         EntitlementService.clearAllCache();

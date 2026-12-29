@@ -6,6 +6,8 @@ export interface SystemHealthData {
     services: {
         api: {
             status: HealthStatus;
+            /** What was measured, in plain words. */
+            detail: string;
             uptimeSeconds: number;
             version?: string;
         };
@@ -16,6 +18,7 @@ export interface SystemHealthData {
         };
         authentication: {
             status: HealthStatus;
+            detail: string;
         };
     };
 }

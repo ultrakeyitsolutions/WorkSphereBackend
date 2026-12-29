@@ -1,5 +1,6 @@
 import { buildSearchRegex } from '../../../utils/regex';
 import { Types } from 'mongoose';
+import { MANAGER_PERMISSIONS } from '../constants/manager.constants';
 import { AppError } from '../../../utils/AppError';
 import { ManagerAccessScope, TeamAccessService } from './team-access.service';
 import { Project, ProjectTeamMember, ProjectInCharge, ProjectSettings } from '../../companyadmin/projects/project.model';
@@ -57,6 +58,8 @@ export class ManagerProjectService {
                 actualEndDate: p.actualEndDate,
                 createdBy: p.createdById ? { id: p.createdById._id, name: p.createdById.name } : null,
                 createdAt: p.createdAt,
+                canCreateTask: TeamAccessService.mayChange(scope, MANAGER_PERMISSIONS.TASKS_CREATE, { projectIds: [p._id] }),
+                canAssignTask: TeamAccessService.mayChange(scope, MANAGER_PERMISSIONS.TASKS_ASSIGN, { projectIds: [p._id] }),
             })),
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
         };

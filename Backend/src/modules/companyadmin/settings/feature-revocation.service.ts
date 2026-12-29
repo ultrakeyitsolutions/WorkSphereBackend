@@ -54,7 +54,7 @@ export interface EmployeePermissionRevocationEvent extends BaseRevocationEvent {
 export interface ManagerAccessRevocationEvent extends BaseRevocationEvent {
     type: 'MANAGER_ACCESS';
     managerId: string;
-    revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED';
+    revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED' | 'SCOPE_CHANGED';
     targetId?: string;
     revokedPermissions?: string[];
     reason?: string;
@@ -496,7 +496,7 @@ export class FeatureRevocationService {
     public static async revokeManagerAccess(
         companyId: string,
         managerId: string,
-        revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED',
+        revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED' | 'SCOPE_CHANGED',
         targetId?: string,
         revokedPermissions?: string[],
         reason?: string
@@ -511,7 +511,7 @@ export class FeatureRevocationService {
         // 1. Invalidate manager scope cache immediately
         try {
             const { TeamAccessService } = await import('../../manager/services/team-access.service.js');
-            await TeamAccessService.invalidateScopeCache(normalizedCompanyId, normalizedManagerId);
+            await TeamAccessService.invalidateScopeCache(normalizedCompanyId, normalizedManagerId, { broadcast: false });
         } catch (err: any) {
             console.warn('[FeatureRevocationService] Error invalidating manager scope cache:', err?.message);
         }
@@ -794,7 +794,7 @@ export class FeatureRevocationService {
     public static evictLocalManagerSockets(
         companyId: string,
         managerId: string,
-        revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED',
+        revocationAction: 'REVOKE_TEAM' | 'REVOKE_EMPLOYEE' | 'REVOKE_PROJECT' | 'DEMOTE' | 'SUSPEND' | 'PERMISSIONS_UPDATED' | 'SCOPE_CHANGED',
         targetId?: string,
         revokedPermissions?: string[],
         reason?: string
@@ -933,7 +933,7 @@ export class FeatureRevocationService {
                             const managerEvent = validated as ManagerAccessRevocationEvent;
                             try {
                                 const { TeamAccessService } = await import('../../manager/services/team-access.service.js');
-                                await TeamAccessService.invalidateScopeCache(managerEvent.companyId, managerEvent.managerId);
+                                await TeamAccessService.invalidateScopeCache(managerEvent.companyId, managerEvent.managerId, { broadcast: false });
                             } catch {}
 
                             FeatureRevocationService.evictLocalManagerSockets(

@@ -24,6 +24,8 @@ import { mailDefaults } from '../src/config/mail';
 import { env } from '../src/config/env';
 import { SubscriptionQuotaService } from '../src/services/subscription-quota.service';
 import { invitationEmailQueue } from '../src/modules/companyadmin/invitations/invitation-queue.service';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 
 // Mock Transporter for mail
 const mockSendMail = vi.fn().mockResolvedValue({
@@ -303,6 +305,9 @@ describe('Company Admin Custom Invitation Email Suite', () => {
                 }),
             } as any;
         }) as any);
+
+        // The employee who signs in is an active member of company A.
+        mockCompanyMembers(CompanyMember, { [empUserId]: { status: 'ACTIVE', memberType: 'EMPLOYEE' } }, 'original');
 
         // Default: Company.findById
         vi.mocked(Company.findById).mockImplementation(((id: any) => {

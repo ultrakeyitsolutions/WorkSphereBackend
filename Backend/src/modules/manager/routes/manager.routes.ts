@@ -13,6 +13,11 @@ import * as ManagerEmployeeController from '../controllers/manager-employee.cont
 import * as ManagerProjectController from '../controllers/manager-project.controller';
 import * as ManagerTaskController from '../controllers/manager-task.controller';
 import * as ManagerReportController from '../controllers/manager-report.controller';
+import * as ManagerReviewController from '../controllers/manager-review.controller';
+import { ReportAccessService } from '../services/report-access.service';
+import { validateRequest } from '../../../middleware/validateRequest';
+import { createTaskSchema, updateTaskSchema } from '../../tasks/task.validator';
+import { requireModuleAccess } from '../../../middleware/module-access.middleware';
 
 const router = Router();
 
@@ -138,6 +143,12 @@ router.get(
     ManagerProjectController.getProjectActivity
 );
 
+router.get(
+    '/projects/:projectId/assignees',
+    requireManagerPermission(MANAGER_PERMISSIONS.TASKS_ASSIGN),
+    ManagerTaskController.getAssignees
+);
+
 // ── Phase 10: Task Management ─────────────────────────────────────────────────
 router.get(
     '/tasks',
@@ -146,7 +157,7 @@ router.get(
 );
 router.get(
     '/tasks/reports',
-    requireManagerPermission(MANAGER_PERMISSIONS.TASKS_VIEW),
+    ReportAccessService.guard('VIEW', 'TASK_MANAGEMENT'),
     ManagerReportController.getTaskManagementReport
 );
 router.get(
@@ -157,11 +168,13 @@ router.get(
 router.post(
     '/tasks',
     requireManagerPermission(MANAGER_PERMISSIONS.TASKS_CREATE),
+    validateRequest(createTaskSchema),
     ManagerTaskController.createTask
 );
 router.put(
     '/tasks/:taskId',
     requireManagerPermission(MANAGER_PERMISSIONS.TASKS_UPDATE),
+    validateRequest(updateTaskSchema),
     ManagerTaskController.updateTask
 );
 router.patch(
@@ -181,60 +194,74 @@ router.patch(
 );
 
 // ── Phase 11 & Phase 13: Professional Reporting & Export ──────────────────────
+// The manager permission decides unless Grant Access turned the report on or off (ReportAccessService).
+router.get('/reports', ManagerReportController.listReports);
 router.get(
     '/reports/team-performance',
-    requireManagerPermission(MANAGER_PERMISSIONS.REPORTS_TEAM_VIEW),
+    ReportAccessService.guard('VIEW', 'TEAM_PERFORMANCE'),
     ManagerReportController.getTeamPerformanceReport
 );
 router.get(
     '/reports/employee-performance',
-    requireManagerPermission(MANAGER_PERMISSIONS.REPORTS_EMPLOYEE_VIEW),
+    ReportAccessService.guard('VIEW', 'EMPLOYEE_PERFORMANCE'),
     ManagerReportController.getEmployeePerformanceReport
 );
 router.get(
     '/reports/project-performance',
-    requireManagerPermission(MANAGER_PERMISSIONS.PROJECTS_VIEW),
+    ReportAccessService.guard('VIEW', 'PROJECT_PERFORMANCE'),
     ManagerReportController.getProjectPerformanceReport
 );
 router.get(
     '/reports/tasks',
-    requireManagerPermission(MANAGER_PERMISSIONS.TASKS_VIEW),
+    ReportAccessService.guard('VIEW', 'TASK_MANAGEMENT'),
     ManagerReportController.getTaskManagementReport
 );
 router.get(
     '/reports/attendance-timesheet',
-    requireManagerPermission(MANAGER_PERMISSIONS.REPORTS_ATTENDANCE_VIEW),
+    ReportAccessService.guard('VIEW', 'ATTENDANCE_TIMESHEET'),
     ManagerReportController.getAttendanceTimesheetReport
 );
 router.get(
     '/reports/workload',
-    requireManagerPermission(MANAGER_PERMISSIONS.REPORTS_TEAM_VIEW),
+    ReportAccessService.guard('VIEW', 'WORKLOAD_DISTRIBUTION'),
     ManagerReportController.getWorkloadDistributionReport
 );
 router.get(
     '/reports/escalations',
-    requireManagerPermission(MANAGER_PERMISSIONS.ESCALATIONS_VIEW),
+    ReportAccessService.guard('VIEW', 'ESCALATION_COMPLIANCE'),
     ManagerReportController.getEscalationReport
 );
 router.get(
     '/reports/activity',
-    requireManagerPermission(MANAGER_PERMISSIONS.TEAMS_VIEW),
+    ReportAccessService.guard('VIEW', 'TEAM_ACTIVITY'),
     ManagerReportController.getTeamActivityReport
 );
 router.get(
     '/reports/deadlines',
-    requireManagerPermission(MANAGER_PERMISSIONS.TASKS_VIEW),
+    ReportAccessService.guard('VIEW', 'DEADLINE_DELIVERY'),
     ManagerReportController.getDeadlineDeliveryReport
 );
 router.get(
     '/reports/summary',
-    requireManagerPermission(MANAGER_PERMISSIONS.DASHBOARD_VIEW),
+    ReportAccessService.guard('VIEW', 'MANAGEMENT_SUMMARY'),
     ManagerReportController.getManagementSummaryReport
 );
 router.get(
     '/reports/export',
-    requireManagerPermission(MANAGER_PERMISSIONS.REPORTS_EXPORT),
+    ReportAccessService.guard('EXPORT'),
     ManagerReportController.exportReport
 );
+
+// ── PR 7: leave and attendance-correction reviews (rule: manager-permissions) ──
+// Each also needs its own module or company feature, and the employee inside the manager's scope.
+const LEAVES = requireManagerPermission(MANAGER_PERMISSIONS.LEAVES_REVIEW);
+const CORRECTIONS = requireManagerPermission(MANAGER_PERMISSIONS.ATTENDANCE_CORRECTIONS_REVIEW);
+const correctionsFeature = requireCompanyFeature('enableAttendanceAdjustments');
+router.get('/leave-requests', requireModuleAccess('leave'), LEAVES, ManagerReviewController.getLeaveRequests);
+router.patch('/leave-requests/:id/approve', requireModuleAccess('leave'), LEAVES, ManagerReviewController.approveLeave);
+router.patch('/leave-requests/:id/reject', requireModuleAccess('leave'), LEAVES, ManagerReviewController.rejectLeave);
+router.get('/attendance-corrections', correctionsFeature, requireModuleAccess('attendance'), CORRECTIONS, ManagerReviewController.getAttendanceCorrections);
+router.patch('/attendance-corrections/:id/approve', correctionsFeature, requireModuleAccess('attendance'), CORRECTIONS, ManagerReviewController.approveAttendanceCorrection);
+router.patch('/attendance-corrections/:id/reject', correctionsFeature, requireModuleAccess('attendance'), CORRECTIONS, ManagerReviewController.rejectAttendanceCorrection);
 
 export default router;

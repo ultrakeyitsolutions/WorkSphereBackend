@@ -10,6 +10,7 @@ import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import { SessionService } from '../../auth/session/session.service';
 import { ImpersonationSession } from './impersonation.model';
+import { applyRule } from '../../access-control/access-rules';
 import {
     ImpersonationStatus,
     ImpersonationStartResponse,
@@ -68,6 +69,27 @@ export class ImpersonationService {
             }
             if (actorCompany.status === 'SUSPENDED') {
                 throw new AppError('Administrator organization is currently suspended', 403);
+            }
+            // Admin authority comes from the company of THIS session: an admin of one company
+            // who is signed in to another one as a member cannot start it from there (rule: company-role).
+            const sessionCompanyId = requester.companyId ? String(requester.companyId) : '';
+            const inOwnCompany = sessionCompanyId === String(actualAdminUser.companyId);
+            if (!applyRule('company-role', inOwnCompany, {
+                reason: 'IMPERSONATION_OUTSIDE_SESSION_COMPANY', userId: actualActorId, companyId: sessionCompanyId || undefined,
+            })) {
+                await AuditLogService.log({
+                    action: AuditAction.IMPERSONATION_STARTED,
+                    actorId: actualActorId,
+                    actorEmail: actualAdminUser.email,
+                    actorRole: actualAdminRole,
+                    targetUserId: Types.ObjectId.isValid(targetUserId) ? targetUserId : undefined,
+                    companyId: sessionCompanyId || null,
+                    metadata: { reason: 'SESSION_IN_OTHER_COMPANY' },
+                    success: false,
+                    description: 'Impersonation refused: the session belongs to another organization',
+                    req,
+                });
+                throw new AppError('Sign in to your own organization to sign in as its members.', 403);
             }
         }
 

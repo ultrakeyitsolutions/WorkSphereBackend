@@ -18,6 +18,8 @@ const flushBackground = () => new Promise<void>((resolve) => setTimeout(resolve,
 
 
 // Mock Email Service
+// Who may approve for a platform account is covered in platform-admin-features.api.test.ts.
+vi.mock('../src/modules/super-admin/team/platform-access', async (original) => ({ ...(await original<any>()), assertMayManageAccount: vi.fn() }));
 vi.mock('../src/modules/auth/recovery/account-recovery-email.service', () => ({
     AccountRecoveryEmailService: {
         sendRequestReceivedEmail: vi.fn().mockResolvedValue(true),

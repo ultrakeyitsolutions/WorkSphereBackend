@@ -6,6 +6,10 @@ import { CompanySettingsController } from '../src/modules/companyadmin/settings/
 import { updateCompanySettingsSchema } from '../src/modules/companyadmin/settings/company-settings.validator';
 import { requireCompanyFeature } from '../src/middleware/feature-toggle.middleware';
 import { AppError } from '../src/utils/AppError';
+import { getRuleMode } from '../src/modules/access-control/access-rules';
+
+/** PR 10: rule entitlement-resolution enforced closes toggles when settings cannot be read. */
+const settingsFailClosed = () => getRuleMode('entitlement-resolution') === 'enforce';
 
 const MOCK_COMPANY_ID = '64e0a1b2c3d4e5f6a7b8c9d0';
 const MOCK_USER_ID = '64e0a1b2c3d4e5f6a7b8c9d1';
@@ -351,10 +355,10 @@ describe('WorkSphere Company Settings & Feature Access Engine', () => {
                 'enableManagerDashboard'
             );
             expect(result.allowed).toBe(false);
-            expect(result.reason).toBe('FEATURE_DISABLED_BY_COMPANY');
+            expect(result.reason).toBe(settingsFailClosed() ? 'FEATURE_CONFIGURATION_UNAVAILABLE' : 'FEATURE_DISABLED_BY_COMPANY');
         });
 
-        it('should keep default-enabled behavior for other features when settings cannot be loaded', async () => {
+        it('should keep default-enabled behavior for other features when settings cannot be loaded (closed once entitlement-resolution is enforced)', async () => {
             mocks.companySettingsFindOne.mockImplementation(() => {
                 throw new Error('database unavailable');
             });
@@ -362,7 +366,11 @@ describe('WorkSphere Company Settings & Feature Access Engine', () => {
             mocks.entitlementGetDetails.mockResolvedValue({ enabled: true });
 
             const result = await FeatureAccessService.checkAccess(MOCK_COMPANY_ID, 'enableChat');
-            expect(result.allowed).toBe(true);
+            if (settingsFailClosed()) {
+                expect(result).toMatchObject({ allowed: false, reason: 'FEATURE_CONFIGURATION_UNAVAILABLE' });
+            } else {
+                expect(result.allowed).toBe(true);
+            }
         });
 
         it('should deny access when feature is not included in subscription plan', async () => {

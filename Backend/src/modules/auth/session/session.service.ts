@@ -63,9 +63,13 @@ export class SessionService {
     }
 
     /**
-     * Validate an incoming refresh token against the active sessions
+     * Validate an incoming refresh token against the active sessions.
+     * `idleLimitMs` returns how long the session may stay unused; past that it is revoked.
      */
-    static async validateSession(refreshToken: string): Promise<IAuthSessionDocument | null> {
+    static async validateSession(
+        refreshToken: string,
+        idleLimitMs?: () => Promise<number | null>
+    ): Promise<IAuthSessionDocument | null> {
         try {
             const refreshTokenHash = this.hashToken(refreshToken);
             const session = await AuthSession.findOne({
@@ -75,6 +79,13 @@ export class SessionService {
             });
 
             if (!session) {
+                return null;
+            }
+
+            const limit = idleLimitMs ? await idleLimitMs() : null;
+            if (limit !== null && session.lastUsedAt && Date.now() - new Date(session.lastUsedAt).getTime() > limit) {
+                session.revokedAt = new Date();
+                await session.save();
                 return null;
             }
 

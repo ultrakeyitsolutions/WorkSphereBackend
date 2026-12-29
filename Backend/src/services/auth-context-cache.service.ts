@@ -62,6 +62,12 @@ class TtlMap<T> {
         }
     }
 
+    deleteBySuffix(suffix: string): void {
+        for (const key of this.map.keys()) {
+            if (key.endsWith(suffix)) this.map.delete(key);
+        }
+    }
+
     clear(): void {
         this.map.clear();
     }
@@ -74,6 +80,8 @@ export interface CachedAuthUser {
     status?: string;
     accountStatus?: string;
     mustChangePassword?: boolean;
+    mfaEnabled?: boolean;
+    platformRole?: string | null;
     companyId?: unknown;
     role?: { name?: string } | null;
 }
@@ -84,27 +92,50 @@ export interface CachedAuthCompany {
     isActive?: boolean;
 }
 
+/** What the database says about one user in one company (see access-control/actor.service.ts). */
+export interface CompanyMembershipFacts {
+    /** CompanyMember.status, or null without a record. */
+    memberStatus: string | null;
+    memberType: string | null;
+    /** Role on an ACTIVE TenantMembership, or null without one. Undefined: not read yet. */
+    tenantRole?: string | null;
+    /** Company.adminId is this user. Undefined: not read yet. */
+    isOwner?: boolean;
+    /**
+     * PR 9: the membership's own permission overrides (catalogue keys). `version` null: not
+     * migrated. Undefined: not read yet (facts cached before PR 9 code ran).
+     */
+    permissions?: { granted: string[]; revoked: string[]; version: number | null };
+}
+
 const users = new TtlMap<CachedAuthUser>();
 const companies = new TtlMap<CachedAuthCompany>();
 const memberships = new TtlMap<boolean>(); // key `${userId}:${companyId}`
+const membershipFacts = new TtlMap<CompanyMembershipFacts>(); // key `${userId}:${companyId}`
+/** Grows with every eviction, so a lookup that started before a change is not stored after it. */
+let evictionEpoch = 0;
 
 type InvalidationMessage = { kind: 'user' | 'company' | 'all'; id?: string; origin: string };
 const ORIGIN = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 let subscriberStarted = false;
 
 function evictLocal(msg: Pick<InvalidationMessage, 'kind' | 'id'>): void {
+    evictionEpoch++;
     if (msg.kind === 'all' || !msg.id) {
         users.clear();
         companies.clear();
         memberships.clear();
+        membershipFacts.clear();
         return;
     }
     if (msg.kind === 'user') {
         users.delete(msg.id);
         memberships.deleteByPrefix(`${msg.id}:`);
+        membershipFacts.deleteByPrefix(`${msg.id}:`);
         return;
     }
     companies.delete(msg.id);
+    membershipFacts.deleteBySuffix(`:${msg.id}`); // ownership (Company.adminId) may have changed
 }
 
 function broadcast(msg: Pick<InvalidationMessage, 'kind' | 'id'>): void {
@@ -137,6 +168,14 @@ export const AuthContextCache = {
         AuthContextCache.enabled() ? memberships.get(`${userId}:${companyId}`) : undefined,
     setMembership: (userId: string, companyId: string, active: boolean) => {
         if (AuthContextCache.enabled()) memberships.set(`${userId}:${companyId}`, active);
+    },
+
+    epoch: (): number => evictionEpoch,
+    getMembershipFacts: (userId: string, companyId: string) =>
+        AuthContextCache.enabled() ? membershipFacts.get(`${userId}:${companyId}`) : undefined,
+    /** @param epoch value of `epoch()` from before the facts were read */
+    setMembershipFacts: (userId: string, companyId: string, facts: CompanyMembershipFacts, epoch: number) => {
+        if (AuthContextCache.enabled() && epoch === evictionEpoch) membershipFacts.set(`${userId}:${companyId}`, facts);
     },
 
     invalidateUser(userId: string): void {

@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { catchAsync } from '../../../utils/catchAsync';
 import { SubscriptionService } from './subscription.service';
+import { TrialService } from './trial.service';
 import { PlanChangeRequestService } from './plan-change-request.service';
 import { sendSuccess } from '../../../utils/response';
 import {
@@ -145,6 +146,23 @@ export class SubscriptionController {
         const adminId = (req as any).user.userId;
         const sub = await SubscriptionService.removeScheduledStop(companyId, adminId);
         sendSuccess(res, 'Scheduled stop removed', sub, 200);
+    });
+
+    static startTrial = catchAsync(async (req: Request<any, any, any>, res: Response) => {
+        const { planId, days } = req.body;
+        sendSuccess(res, 'Trial started', await TrialService.start(req.params.companyId, planId, days, (req as any).user.userId));
+    });
+
+    static extendTrial = catchAsync(async (req: Request<any, any, any>, res: Response) => {
+        sendSuccess(res, 'Trial extended', await TrialService.extend(req.params.companyId, req.body.days, (req as any).user.userId));
+    });
+
+    static endTrial = catchAsync(async (req: Request<any, any, any>, res: Response) => {
+        sendSuccess(res, 'Trial ended', await TrialService.end(req.params.companyId, (req as any).user.userId, req.body.reason));
+    });
+
+    static convertTrial = catchAsync(async (req: Request<any, any, any>, res: Response) => {
+        sendSuccess(res, 'Trial converted to a paid plan', await TrialService.convert(req.params.companyId, (req as any).user.userId, req.body));
     });
 
     static grantComplimentaryPlan = catchAsync(async (req: Request<any, any, ComplimentarySubscriptionInput>, res: Response) => {

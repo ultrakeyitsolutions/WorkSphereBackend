@@ -88,6 +88,11 @@ export class EmployeeShiftAssignmentService {
         return list.map((a) => ({ ...a, status: this.effectiveStatus(a, today) }));
     }
 
+    /** Limits a query to the people the caller may see (null: no limit). `$and` keeps other employee filters. */
+    private static limitedTo(employeeIds: string[] | null): Record<string, any> {
+        return employeeIds ? { $and: [{ employeeId: { $in: employeeIds.map((id) => new Types.ObjectId(id)) } }] } : {};
+    }
+
     // ─── Validation helpers ────────────────────────────────────────────────────
 
     private static async getAssignableShift(companyObjId: Types.ObjectId, shiftId: string) {
@@ -401,12 +406,12 @@ export class EmployeeShiftAssignmentService {
     // ─── Read ──────────────────────────────────────────────────────────────────
 
     /** Paginated assignments. `status` filters by the date-derived status; `date` = assignments covering that day. */
-    static async getShiftAssignments(companyId: string, query: ShiftAssignmentListQuery) {
+    static async getShiftAssignments(companyId: string, query: ShiftAssignmentListQuery, onlyEmployeeIds: string[] | null = null) {
         const page = Math.max(1, Number(query.page) || 1);
         const limit = Math.min(500, Math.max(1, Number(query.limit) || 20));
         const skip = (page - 1) * limit;
 
-        const filter: Record<string, any> = { companyId: new Types.ObjectId(companyId) };
+        const filter: Record<string, any> = { companyId: new Types.ObjectId(companyId), ...this.limitedTo(onlyEmployeeIds) };
         if (query.shiftId) filter.shiftId = new Types.ObjectId(query.shiftId);
         if (query.employeeId) filter.employeeId = new Types.ObjectId(query.employeeId);
 
@@ -600,6 +605,43 @@ export class EmployeeShiftAssignmentService {
     }
 
     /**
+     * The shifts of many people over [startKey, endKey] (same rules as resolveEmployeeShiftForDate)
+     * with one assignment query. `fallback` is what people without an assignment work.
+     */
+    static async loadSchedule(companyId: string, employeeIds: string[], startKey: string, endKey: string) {
+        const companyObjId = new Types.ObjectId(companyId);
+        const [assignments, defaultShift] = await Promise.all([
+            EmployeeShiftAssignment.find({
+                companyId: companyObjId,
+                employeeId: { $in: employeeIds.map((id) => new Types.ObjectId(id)) },
+                status: { $in: LIVE_STATUSES },
+                effectiveFrom: { $lte: new Date(`${endKey}T23:59:59.999Z`) },
+                $or: [{ effectiveTo: null }, { effectiveTo: { $gte: new Date(`${startKey}T00:00:00.000Z`) } }],
+            })
+                .populate('shiftId')
+                .sort({ effectiveFrom: -1, createdAt: -1 })
+                .lean(),
+            Shift.findOne({ companyId: companyObjId, isDefault: true, isActive: true }).lean(),
+        ]);
+        const usual = defaultShift ?? (await Shift.findOne({ companyId: companyObjId, isActive: true }).sort({ createdAt: 1 }).lean());
+        const fallback = usual ? this.toResolved(usual, { isAssigned: false, source: defaultShift ? 'DEFAULT' : 'FALLBACK' }) : null;
+
+        const byEmployee = new Map<string, Array<{ from: string; to: string | null; shift: ResolvedEmployeeShift }>>();
+        for (const a of assignments as any[]) {
+            if (!a.shiftId?.isActive) continue;
+            const key = String(a.employeeId);
+            const list = byEmployee.get(key) || [];
+            list.push({ from: dateKey(a.effectiveFrom)!, to: dateKey(a.effectiveTo), shift: this.toResolved(a.shiftId, { isAssigned: true, source: 'ASSIGNMENT' }) });
+            byEmployee.set(key, list);
+        }
+        return {
+            fallback,
+            shiftOn: (employeeId: string, key: string): ResolvedEmployeeShift | null =>
+                byEmployee.get(employeeId)?.find((a) => a.from <= key && (!a.to || a.to >= key))?.shift ?? fallback,
+        };
+    }
+
+    /**
      * End an assignment.
      *  - Not started yet → CANCELLED.
      *  - Running → its last day becomes today (kept as history, so past attendance still uses it).
@@ -642,7 +684,7 @@ export class EmployeeShiftAssignmentService {
     }
 
     /** Assignments overlapping a date window, for the calendar (daily / weekly / monthly). */
-    static async getScheduleCalendar(companyId: string, query: ShiftCalendarQuery) {
+    static async getScheduleCalendar(companyId: string, query: ShiftCalendarQuery, onlyEmployeeIds: string[] | null = null) {
         const companyObjId = new Types.ObjectId(companyId);
         const [y, m] = this.todayKey().split('-').map(Number);
 
@@ -653,6 +695,7 @@ export class EmployeeShiftAssignmentService {
 
         const filter: Record<string, any> = {
             companyId: companyObjId,
+            ...this.limitedTo(onlyEmployeeIds),
             status: { $in: LIVE_STATUSES },
             effectiveFrom: { $lte: end },
             $or: [{ effectiveTo: null }, { effectiveTo: { $gte: start } }],

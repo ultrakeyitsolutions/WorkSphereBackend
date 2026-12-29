@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { catchAsync } from '../../../utils/catchAsync';
 import { RazorpayAdapter } from '../providers/razorpay.adapter';
 import { PaymentWebhookEvent } from '../models/payment-webhook-event.model';
+import { PaymentWebhookRejection } from '../models/payment-webhook-rejection.model';
 import { PaymentWebhookWorker } from '../workers/payment-webhook.worker';
 
 const adapter = new RazorpayAdapter();
@@ -27,6 +28,7 @@ export class PaymentWebhookController {
 
         const isValid = adapter.verifyWebhookSignature(rawBody, signature);
         if (!isValid) {
+            void PaymentWebhookRejection.count().catch(() => {});
             return res.status(400).json({
                 success: false,
                 message: 'Invalid webhook signature',
@@ -35,6 +37,8 @@ export class PaymentWebhookController {
 
         const payload = req.body;
         const providerEventId =
+            // Razorpay's own id of the event: the same for every delivery of it.
+            (req.headers['x-razorpay-event-id'] as string) ||
             payload?.event_id ||
             payload?.id ||
             `wh_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;

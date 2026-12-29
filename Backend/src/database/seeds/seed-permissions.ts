@@ -1,3 +1,5 @@
+import { REPORT_SWITCHES } from '../../modules/manager/constants/report.constants';
+import { UNIT_SWITCHES } from '../../modules/organization/units/unit.permissions';
 import { Permission } from '../../modules/permissions/permission.model';
 import { IPermission } from '../../modules/permissions/permission.types';
 
@@ -286,6 +288,24 @@ export const MEMBER_PERMISSIONS: IPermission[] = [
         scope: 'COMPANY_MEMBER',
         assignableBy: ['COMPANY_ADMIN', 'SUPER_ADMIN'],
     },
+
+    // One switch to view and one to download each report (manager/constants/report.constants.ts).
+    ...REPORT_SWITCHES.map((r): IPermission => ({
+        name: r.key,
+        description: `${r.label} report`,
+        category: 'REPORTS',
+        scope: 'COMPANY_MEMBER',
+        assignableBy: ['COMPANY_ADMIN', 'SUPER_ADMIN'],
+    })),
+
+    // What a department or team leader may see and decide (organization/units/unit.permissions.ts).
+    ...UNIT_SWITCHES.map((u): IPermission => ({
+        name: u.key,
+        description: u.help,
+        category: u.category,
+        scope: 'COMPANY_MEMBER',
+        assignableBy: ['COMPANY_ADMIN', 'SUPER_ADMIN'],
+    })),
 
     // ── Live Monitoring ───────────────────────────────────────────────────────
     {

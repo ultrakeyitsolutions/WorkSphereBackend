@@ -44,6 +44,7 @@ vi.mock('../src/modules/users/user.model', () => ({
     User: { findOne: () => ({ sort: () => ({ select: () => ({ lean: () => Promise.resolve({ _id: 'sa1' }) }) }) }) },
 }));
 
+import { env } from '../src/config/env';
 import { SubscriptionLifecycleJob } from '../src/modules/super-admin/subscriptions/subscription-lifecycle.job';
 import { escapeHtml, renderPlatformEmail } from '../src/modules/super-admin/shared/platform-messaging';
 import { createAnnouncementSchema } from '../src/modules/super-admin/announcements/announcement.service';
@@ -67,7 +68,7 @@ function subsByWindow(map: { d7?: any[]; d1?: any[]; ended?: any[]; expired?: an
 describe('SubscriptionLifecycleJob', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        delete process.env.SUBSCRIPTION_AUTO_SUSPEND_DAYS;
+        env.SUBSCRIPTION_AUTO_SUSPEND_DAYS = 0;
     });
 
     it('sends the 7-day reminder once per period, in-app and by email', async () => {
@@ -126,7 +127,7 @@ describe('SubscriptionLifecycleJob', () => {
         expect(off.suspended).toBe(0);
         expect(suspendCompany).not.toHaveBeenCalled();
 
-        process.env.SUBSCRIPTION_AUTO_SUSPEND_DAYS = '14';
+        env.SUBSCRIPTION_AUTO_SUSPEND_DAYS = 14;
         const on = await SubscriptionLifecycleJob.tick(NOW);
         expect(on.suspended).toBe(1);
         expect(suspendCompany).toHaveBeenCalledWith('c1', expect.stringContaining('unpaid'), 'sa1');

@@ -3,6 +3,19 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { ShiftService } from './shift.service';
 import { EmployeeShiftAssignmentService } from './employee-shift-assignment.service';
 import { sendSuccess } from '../../utils/response';
+import { AppError } from '../../utils/AppError';
+import { WorkforceScopeService } from '../access-control/workforce-scope.service';
+
+/** 'me' or a person the caller may see; anyone else is refused. */
+async function readableEmployeeId(req: AuthenticatedRequest): Promise<string> {
+    const self = req.user?.userId as string;
+    const employeeId = req.params.employeeId as string;
+    if (employeeId === 'me' || employeeId === self || req.user?.role === 'EMPLOYEE' || req.user?.role === 'MEMBER') return self;
+    if (!WorkforceScopeService.includes(await WorkforceScopeService.resolve(req.user as any), employeeId)) {
+        throw AppError.forbidden('You can only see your own shifts.');
+    }
+    return employeeId;
+}
 
 export class ShiftController {
     // ─── Shift CRUD ───────────────────────────────────────────────────────────
@@ -114,7 +127,7 @@ export class ShiftController {
     static async getShiftAssignments(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
             const companyId = req.user?.companyId as string;
-            const result = await EmployeeShiftAssignmentService.getShiftAssignments(companyId, req.query as any);
+            const result = await EmployeeShiftAssignmentService.getShiftAssignments(companyId, req.query as any, (await WorkforceScopeService.resolve(req.user as any)).employeeIds);
             return sendSuccess(res, 'Shift assignments retrieved successfully', result, 200);
         } catch (error) {
             next(error);
@@ -124,7 +137,7 @@ export class ShiftController {
     static async getScheduleCalendar(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
             const companyId = req.user?.companyId as string;
-            const calendar = await EmployeeShiftAssignmentService.getScheduleCalendar(companyId, req.query as any);
+            const calendar = await EmployeeShiftAssignmentService.getScheduleCalendar(companyId, req.query as any, (await WorkforceScopeService.resolve(req.user as any)).employeeIds);
             return sendSuccess(res, 'Shift calendar schedule retrieved successfully', calendar, 200);
         } catch (error) {
             next(error);
@@ -134,10 +147,7 @@ export class ShiftController {
     static async getEmployeeShift(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
             const companyId = req.user?.companyId as string;
-            let employeeId = req.params.employeeId as string;
-            if (employeeId === 'me' || req.user?.role === 'EMPLOYEE' || req.user?.role === 'MEMBER') {
-                employeeId = req.user?.userId as string;
-            }
+            const employeeId = await readableEmployeeId(req);
             const targetDate = req.query.date ? new Date(req.query.date as string) : new Date();
 
             const shift = await EmployeeShiftAssignmentService.resolveEmployeeShift(
@@ -154,10 +164,7 @@ export class ShiftController {
     static async getEmployeeShiftHistory(req: AuthenticatedRequest, res: Response, next: NextFunction) {
         try {
             const companyId = req.user?.companyId as string;
-            let employeeId = req.params.employeeId as string;
-            if (employeeId === 'me' || req.user?.role === 'EMPLOYEE' || req.user?.role === 'MEMBER') {
-                employeeId = req.user?.userId as string;
-            }
+            const employeeId = await readableEmployeeId(req);
 
             const history = await EmployeeShiftAssignmentService.getEmployeeShiftHistory(
                 companyId,

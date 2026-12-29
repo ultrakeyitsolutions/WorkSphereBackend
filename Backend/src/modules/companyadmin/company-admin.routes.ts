@@ -138,10 +138,7 @@ import calendarRoutes from '../calendar/calendar.routes';
 router.use('/calendar', requireModuleAccess('calendar'), calendarRoutes);
 
 // ── /api/v1/company/attendance ───────────────────────────────────────────────
-// Employee self-service punches (check-in/out, break, status, today, history)
-// are scoped to the authenticated user in AttendanceController and must not be
-// blocked by module access. Company-admin analytics routes are separately
-// guarded by authorizeRoles in company-attendance.routes (mounted first).
+// Module Access is checked inside the router (attendance-access.ts), alike for every path.
 router.use('/attendance', attendanceRoutes);
 
 // ── /api/v1/company/task-tracking ────────────────────────────────────────────
@@ -156,7 +153,7 @@ router.use('/task-explanation-ratings', requireModuleAccess('tasks'), taskExplan
 // ── /api/v1/company/timesheets ────────────────────────────────────────────────
 router.use('/timesheets', requireModuleAccess('timesheet'), timesheetRoutes);
 
-import { shiftRoutes, shiftAssignmentRoutes } from '../shifts';
+import { shiftRoutes, shiftAssignmentRoutes, shiftChangeRequestRoutes } from '../shifts';
 
 // ── /api/v1/company/shifts ────────────────────────────────────────────────────
 // Members only read their shifts (/main/shifts); creating and assigning shifts is for admins.
@@ -164,6 +161,10 @@ router.use('/shifts', requireModuleAccess('shifts'), adminOnlyForWrites, shiftRo
 
 // ── /api/v1/company/shift-assignments ─────────────────────────────────────────
 router.use('/shift-assignments', requireModuleAccess('shifts'), adminOnlyForWrites, shiftAssignmentRoutes);
+
+// ── /api/v1/company/shift-requests ────────────────────────────────────────────
+// Members ask for another shift; admins review (guarded per route).
+router.use('/shift-requests', requireModuleAccess('shifts'), shiftChangeRequestRoutes);
 
 import liveMonitoringRoutes from './live-monitoring/live-monitoring.routes';
 import detailedMonitoringRoutes from './detailed-monitoring/detailed-monitoring.routes';

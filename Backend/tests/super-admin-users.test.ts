@@ -13,7 +13,7 @@ import superAdminRouter from '../src/modules/super-admin';
 
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/users/user.model', () => ({
@@ -227,13 +227,21 @@ describe('Super Admin Users API', () => {
             }),
         } as any);
 
+        // PR 10A: the memberships, for what applies in each organization (no database here).
+        const { CompanyMember } = await import('../src/modules/companyadmin/invitations/company-member.model');
+        const memberships = vi.spyOn(CompanyMember, 'find').mockReturnValue({
+            populate: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }),
+        } as any);
+
         const res = await request(app)
             .get(`/api/superadmin/users/${validUserId}/permissions`)
             .set('Authorization', `Bearer ${superAdminToken}`);
+        memberships.mockRestore();
 
         expect(res.status).toBe(200);
         expect(res.body.success).toBe(true);
         expect(res.body.data.roleName).toBe('DEVELOPER');
+        expect(res.body.data.organizations).toEqual([]);
         expect(res.body.data.effectivePermissions).toContain('PROJECT_READ');
         expect(res.body.data.effectivePermissions).toContain('FILE_UPLOAD');
         expect(res.body.data.effectivePermissions).not.toContain('TASK_CREATE');

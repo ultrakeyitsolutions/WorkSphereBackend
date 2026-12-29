@@ -13,6 +13,9 @@ router.use(requireCompanyFeature('enableTimesheets'));
 // Member: own data only. Admin: all company data with optional filters.
 router.get('/', TimesheetController.getTimesheetData);
 
+// GET /api/v1/company/timesheets/people  (Admin only) — choices of the person filter
+router.get('/people', TimesheetController.getPeople);
+
 // GET /api/v1/company/timesheets/trend
 // Daily productivity metrics array for a user across a date range.
 router.get('/trend', TimesheetController.getProductivityTrend);

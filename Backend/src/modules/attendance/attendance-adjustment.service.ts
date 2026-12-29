@@ -12,6 +12,8 @@ import { AuditAction } from '../audit-logs/audit-log.types';
 import { NotificationEventBus } from '../notifications/notification.event-bus';
 import { AttendanceCalculationService } from './attendance-calculation.service';
 import { TimezoneUtils } from './utils/timezone.utils';
+import { BreakService } from './breaks/break.service';
+import { WorkforceCalendarService } from '../calendar/workforce-calendar.service';
 
 export class AttendanceAdjustmentService {
     /**
@@ -20,7 +22,9 @@ export class AttendanceAdjustmentService {
     static async requestAdjustment(
         companyId: string,
         employeeId: string,
-        dto: RequestAdjustmentDto
+        dto: RequestAdjustmentDto,
+        /** Set when an admin makes the correction, instead of the employee asking for one. */
+        adminId?: string
     ) {
         const companyObjId = new Types.ObjectId(companyId);
         const employeeObjId = new Types.ObjectId(employeeId);
@@ -99,7 +103,9 @@ export class AttendanceAdjustmentService {
 
         let workedMinutes = attendance.actual?.workedMinutes || 0;
         if (firstCheckIn && lastCheckOut) {
-            workedMinutes = AttendanceCalculationService.calculateWorkedMinutes(firstCheckIn, lastCheckOut, 0);
+            workedMinutes = AttendanceCalculationService.calculateWorkedMinutes(
+                firstCheckIn, lastCheckOut, await BreakService.minutesBetween(attendanceObjId, firstCheckIn, lastCheckOut)
+            );
         }
 
         const adjustment = await AttendanceAdjustment.create({
@@ -120,14 +126,15 @@ export class AttendanceAdjustmentService {
                 workedMinutes,
             },
             reason: dto.reason.trim(),
-            requestedBy: employeeObjId,
+            requestedBy: new Types.ObjectId(adminId || employeeId),
             status: AdjustmentStatus.PENDING,
         });
 
         // Audit Log
         AuditLogService.log({
             action: AuditAction.ATTENDANCE_ADJUSTMENT_REQUESTED,
-            actorId: employeeId,
+            actorId: adminId || employeeId,
+            targetUserId: employeeId,
             companyId,
             metadata: {
                 adjustmentId: adjustment._id.toString(),
@@ -138,7 +145,8 @@ export class AttendanceAdjustmentService {
             description: `Requested attendance adjustment for ${attendance.date}`,
         });
 
-        // Notification
+        // An admin's own correction needs nobody's review.
+        if (adminId) return adjustment;
         NotificationEventBus.getInstance().publish({
             type: 'ATTENDANCE_ADJUSTMENT_REQUESTED',
             companyId,
@@ -152,6 +160,16 @@ export class AttendanceAdjustmentService {
         });
 
         return adjustment;
+    }
+
+    /** An admin corrects someone's day: recorded like any other adjustment, and applied at once. */
+    static async adjustForEmployee(companyId: string, adminId: string, employeeId: string, dto: RequestAdjustmentDto) {
+        if (!dto.reason?.trim()) throw AppError.badRequest('A reason is required.');
+        const scope = { kind: 'company' as const, userId: adminId, employeeIds: null };
+        const people = await WorkforceCalendarService.listPeople(companyId, scope, { employeeIds: [employeeId] });
+        if (!people.length) throw AppError.notFound('Employee not found in your company.');
+        const adjustment = await this.requestAdjustment(companyId, employeeId, dto, adminId);
+        return this.approveAdjustment(companyId, adjustment._id.toString(), adminId);
     }
 
     /**
@@ -284,10 +302,15 @@ export class AttendanceAdjustmentService {
             checkoutStatus = checkoutEval.checkoutStatus;
         }
 
+        // A forgotten check-out can leave a break running: it ends with the corrected check-out.
+        if (newLastCheckOut && attendance.activeBreak) {
+            await BreakService.closeForCheckOut(attendance, newLastCheckOut, 'ADJUSTMENT');
+            attendance.activeBreak = null;
+        }
         const workedMinutes = AttendanceCalculationService.calculateWorkedMinutes(
             newFirstCheckIn,
             newLastCheckOut,
-            0
+            await BreakService.minutesBetween(attendance._id, newFirstCheckIn, newLastCheckOut)
         );
 
         // Apply new values to Attendance record

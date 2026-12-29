@@ -42,6 +42,31 @@ export class SuperAdminUsersController {
         }
     }
 
+    /** GET /api/superadmin/users/:userId/edit-options */
+    public static async getUserEditOptions(req: Request, res: Response): Promise<Response> {
+        try {
+            const userId = String(req.params.userId);
+            const options = await SuperAdminUsersService.getUserEditOptions(userId);
+            return sendSuccess(res, 'User edit options retrieved successfully', options);
+        } catch (error: any) {
+            const statusCode = error instanceof AppError ? error.statusCode : 500;
+            return sendError(res, error.message || 'Failed to get user edit options', statusCode);
+        }
+    }
+
+    /** PATCH / PUT /api/superadmin/users/:userId */
+    public static async updateUser(req: Request, res: Response): Promise<Response> {
+        try {
+            const userId = String(req.params.userId);
+            const actorUserId = (req as any).user?.userId || '';
+            const updated = await SuperAdminUsersService.updateUser(userId, req.body || {}, actorUserId);
+            return sendSuccess(res, 'User profile updated successfully', updated);
+        } catch (error: any) {
+            const statusCode = error instanceof AppError ? error.statusCode : 500;
+            return sendError(res, error.message || 'Failed to update user profile', statusCode);
+        }
+    }
+
     public static async getUserStatistics(req: Request, res: Response): Promise<Response> {
         try {
             const userId = String(req.params.userId);

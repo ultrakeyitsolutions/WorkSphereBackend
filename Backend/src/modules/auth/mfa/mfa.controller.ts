@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { MfaService } from './mfa.service';
+import { CompanySecurityPolicyService } from '../../companyadmin/settings/company-security-policy.service';
 import {
     mfaSetupVerifySchema,
     mfaVerifySchema,
@@ -7,7 +8,9 @@ import {
     mfaDisableSchema,
     mfaKeyOtpVerifySchema,
 } from './mfa.schema';
+import { env } from '../../../config/env';
 import { AuthService } from '../auth.service';
+import { Company } from '../../super-admin/companies/company.model';
 import { UserService } from '../../users/user.service';
 import { sendSuccess, sendError } from '../../../utils/response';
 import { AuthenticatedRequest } from '../auth.types';
@@ -115,7 +118,7 @@ export class MfaController {
                 return sendError(res, 'Validation Error', 400, parsed.error.format());
             }
 
-            const { user } = await MfaService.verifyChallenge(
+            const { user, companyId } = await MfaService.verifyChallenge(
                 parsed.data.challengeId,
                 parsed.data.code,
                 req
@@ -130,7 +133,9 @@ export class MfaController {
             const authResult = await AuthService.generateAuthSessionResponse(
                 populatedUser,
                 req,
-                new Date()
+                new Date(),
+                // The workspace whose sign-in this code finishes.
+                companyId ? await Company.findById(companyId) : undefined
             );
 
             return sendSuccess(res, 'MFA verification successful', authResult);
@@ -150,7 +155,7 @@ export class MfaController {
                 return sendError(res, 'Validation Error', 400, parsed.error.format());
             }
 
-            const { user, remainingRecoveryCodes } = await MfaService.verifyRecoveryCode(
+            const { user, companyId, remainingRecoveryCodes } = await MfaService.verifyRecoveryCode(
                 parsed.data.challengeId,
                 parsed.data.recoveryCode,
                 req
@@ -164,7 +169,9 @@ export class MfaController {
             const authResult = await AuthService.generateAuthSessionResponse(
                 populatedUser,
                 req,
-                new Date()
+                new Date(),
+                // The workspace whose sign-in this code finishes.
+                companyId ? await Company.findById(companyId) : undefined
             );
 
             return sendSuccess(res, 'Recovery code accepted. Login successful.', {
@@ -225,6 +232,13 @@ export class MfaController {
             const parsed = mfaDisableSchema.safeParse(req.body);
             if (!parsed.success) {
                 return sendError(res, 'Validation Error', 400, parsed.error.format());
+            }
+
+            if (req.currentUser?.role === 'SUPER_ADMIN' && env.SUPER_ADMIN_MFA_REQUIRED) {
+                return sendError(res, 'Two-factor authentication is required for the platform area, so it can\'t be turned off.', 403);
+            }
+            if (await CompanySecurityPolicyService.requiresMfa(req.currentUser?.companyId, req.currentUser?.role)) {
+                return sendError(res, 'Your company requires two-factor authentication for admins, so it can\'t be turned off.', 403);
             }
 
             const result = await MfaService.disableMfa(userId, parsed.data.code, req);

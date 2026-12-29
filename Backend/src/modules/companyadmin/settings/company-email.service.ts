@@ -211,7 +211,7 @@ export class CompanyEmailService {
             // If global SMTP provider restricts From spoofing, use verified platform address with company identity & Reply-To
             return {
                 transporter: getMailTransporter(),
-                from: `"${senderName} via WorkSphere" <${env.MAIL_FROM_ADDRESS}>`,
+                from: `"${senderName} via ${env.APP_NAME || 'WorkSphere'}" <${env.MAIL_FROM_ADDRESS}>`,
                 replyTo,
                 senderEmail,
                 senderName,

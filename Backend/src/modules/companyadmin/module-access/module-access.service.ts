@@ -1,4 +1,5 @@
 import { buildSearchRegex } from '../../../utils/regex';
+import { bumpPolicyRevision, memoizeInRequest } from '../../access-control/access-context';
 import { Types } from 'mongoose';
 import { CompanyModuleAccess } from './module-access.model';
 import {
@@ -29,6 +30,8 @@ import { FeatureRevocationService } from '../settings/feature-revocation.service
 import { AppError } from '../../../utils/AppError';
 import { getRedisClient, deleteKeysByPattern, createSubscriberConnection } from '../../../config/redis';
 import { getSocketServer } from '../../../sockets/socket-server';
+import { isAdminRoleName } from '../../permissions/effective-permissions';
+import { CompanyActorService } from '../../access-control/actor.service';
 
 export interface GetEmployeesModuleAccessQuery {
     companyId: string;
@@ -69,6 +72,20 @@ function inheritedAccess(moduleKey: string, globalSettings: any): boolean {
     if (moduleKey === 'manager') return false;
     const settings = globalSettings instanceof Map ? Object.fromEntries(globalSettings) : globalSettings;
     return Boolean(settings?.[moduleKey]);
+}
+
+/**
+ * The company's module settings are one document: two admins saving overrides at the same
+ * moment made the second save fail (VersionError, HTTP 500). Re-read and apply again (PR 6.1).
+ */
+async function retryOnVersionConflict<T>(run: () => Promise<T>, attempts = 4): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await run();
+        } catch (error: any) {
+            if (error?.name !== 'VersionError' || attempt >= attempts) throw error;
+        }
+    }
 }
 
 export class ModuleAccessService {
@@ -142,6 +159,127 @@ export class ModuleAccessService {
     }
 
     /**
+     * What a person's team or department says about a page (closest setting wins; two teams that
+     * disagree: Off). `allows` is undefined when no group says anything, so the company default
+     * applies. Read only while the company uses the simple switches; without any group switch
+     * nothing is read. Manager Workspace is never a group's to give.
+     * @param userId one person; omitted: everyone of the company (admin lists).
+     */
+    static async groupAccess(companyId: string, record: Pick<ICompanyModuleAccessDocument, 'groupOverrides'>, userId?: string): Promise<{
+        active: boolean;
+        allows: (userId: string, moduleKey: string) => boolean | undefined;
+    }> {
+        const none = { active: false, allows: () => undefined };
+        if (!record.groupOverrides?.length) return none;
+        const [{ OrgPermissionEngine }, { groupModuleSet, groupModuleState }] = await Promise.all([
+            import('../../organization/permissions/org-permission-engine.js'),
+            import('./module-group-access.js'),
+        ]);
+        if (!(await OrgPermissionEngine.switchesOn(String(companyId)))) return none;
+        const set = groupModuleSet(String(companyId), record.groupOverrides);
+        const pathsOf = new Map<string, Awaited<ReturnType<typeof OrgPermissionEngine.paths>>>();
+        if (userId) pathsOf.set(userId, await OrgPermissionEngine.paths(String(companyId), userId));
+        else {
+            const { OrgPermissionPolicyService } = await import('../../organization/permissions/org-permission-policy.service.js');
+            for (const person of (await OrgPermissionPolicyService.companyFacts(String(companyId))).people) pathsOf.set(person.userId, person.paths);
+        }
+        return {
+            active: true,
+            allows: (id, moduleKey) => {
+                const state = groupModuleState(set, pathsOf.get(id) ?? [], moduleKey).state;
+                return state === 'NONE' ? undefined : state === 'ALLOW';
+            },
+        };
+    }
+
+    /** One page switch of a department or team (`INHERIT`: follow the wider level again). */
+    static async updateGroupModuleAccess(companyId: string, targetKey: string, moduleKey: ModuleKey, state: 'ALLOW' | 'DENY' | 'INHERIT', updatedBy: string,
+        /** The same page for groups and people inside the target, saved together with it. */
+        inside: { groups: Array<{ targetKey: string; state: OverrideState }>; people: Array<{ ids: string[]; state: OverrideState }> } = { groups: [], people: [] },
+    ): Promise<void> {
+        const record = await retryOnVersionConflict(async () => {
+            const doc = await this.getOrCreateCompanyModuleAccess(companyId);
+            const asMap = (value: any): Map<string, OverrideState> => new Map(value instanceof Map ? value : Object.entries(value || {}));
+            let entries = (doc.groupOverrides ?? []).map((g) => ({ targetKey: g.targetKey, overrides: asMap(g.overrides), updatedAt: g.updatedAt, updatedBy: g.updatedBy }));
+            for (const change of [{ targetKey, state }, ...inside.groups]) {
+                const own = entries.find((g) => g.targetKey === change.targetKey)?.overrides ?? new Map<string, OverrideState>();
+                if (change.state === 'INHERIT') own.delete(moduleKey);
+                else own.set(moduleKey, change.state);
+                entries = entries.filter((g) => g.targetKey !== change.targetKey);
+                if (own.size) entries.push({ targetKey: change.targetKey, overrides: own, updatedAt: new Date(), updatedBy: new Types.ObjectId(updatedBy) });
+            }
+            doc.groupOverrides = entries;
+            for (const person of inside.people) {
+                const entry = doc.employeeOverrides.find((o) => person.ids.includes(String(o.employeeId)));
+                if (!entry) {
+                    if (person.state !== 'INHERIT') doc.employeeOverrides.push({ employeeId: new Types.ObjectId(person.ids[0]), overrides: new Map([[moduleKey, person.state]]), updatedAt: new Date(), updatedBy: new Types.ObjectId(updatedBy) } as any);
+                    continue;
+                }
+                const own = asMap(entry.overrides);
+                if (person.state === 'INHERIT') own.delete(moduleKey);
+                else own.set(moduleKey, person.state);
+                entry.overrides = own as any;
+            }
+            if (inside.people.length) doc.markModified('employeeOverrides');
+            doc.markModified('groupOverrides');
+            doc.updatedBy = new Types.ObjectId(updatedBy);
+            doc.auditHistory.push({
+                actorId: new Types.ObjectId(updatedBy), action: 'GROUP_OVERRIDE_UPDATE', affectedModuleKeys: [moduleKey],
+                details: `${targetKey}: ${moduleKey} ${state}`, timestamp: new Date(),
+            });
+            await doc.save();
+            return doc;
+        });
+        await this.invalidateMemberAccessCache(companyId);
+        await this.revokeLostModules(companyId, record, [moduleKey]);
+    }
+
+    /**
+     * After a saved change: tells only the people who can no longer use a changed module.
+     * Admins keep every module, and a member's own ALLOW wins over the company default.
+     * @param userIds the people the change was about; omitted for a company default.
+     */
+    private static async revokeLostModules(
+        companyId: string,
+        record: ICompanyModuleAccessDocument,
+        changedKeys: ModuleKey[],
+        userIds?: string[]
+    ): Promise<void> {
+        if (changedKeys.length === 0) return;
+        try {
+            const members: any[] = await CompanyMember.find({
+                companyId: new Types.ObjectId(companyId),
+                ...(userIds ? { userId: { $in: userIds.map((id) => new Types.ObjectId(id)) } } : {}),
+            }).select('userId').populate({ path: 'userId', select: 'role', populate: { path: 'role', select: 'name' } }).lean();
+            const people: string[] = [];
+            for (const { userId: account } of members) {
+                if (!account) continue;
+                const id = String(account._id ?? account);
+                // An admin account may be an ordinary member here: ask for the role in this company.
+                const isAdmin = isAdminRoleName(account.role?.name)
+                    && isAdminRoleName((await CompanyActorService.resolveById(id, companyId))?.role);
+                if (!isAdmin) people.push(id);
+            }
+
+            const overrides = new Map(record.employeeOverrides.map((entry) => [
+                String(entry.employeeId),
+                entry.overrides instanceof Map ? entry.overrides : new Map(Object.entries(entry.overrides || {})),
+            ]));
+            const groups = await this.groupAccess(companyId, record);
+            for (const key of changedKeys) {
+                const companyDefault = inheritedAccess(key, record.globalSettings);
+                const lost = people.filter((id) => {
+                    const own = resolveOverrideState(overrides.get(id)?.get(key));
+                    return own === 'DENY' || (own === 'INHERIT' && !(groups.allows(id, key) ?? companyDefault));
+                });
+                if (lost.length > 0) await FeatureRevocationService.revokeEmployeeModules(companyId, lost, [key]);
+            }
+        } catch (err: any) {
+            console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
+        }
+    }
+
+    /**
      * Invalidate cached module access and broadcast real-time sync events.
      * When userIds is provided, invalidates specific members.
      * When userIds is omitted or empty, performs company-wide invalidation (all members).
@@ -151,14 +289,15 @@ export class ModuleAccessService {
         userIds?: string[],
         revokedModules?: ModuleKey[]
     ): Promise<void> {
-        try {
-            await FeatureRevocationService.revokeEmployeeModules(
-                companyId,
-                userIds,
-                revokedModules && revokedModules.length > 0 ? revokedModules : VALID_MODULE_KEYS
-            );
-        } catch (err: any) {
-            console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
+        bumpPolicyRevision();
+        // "Revoked" closes the person's open pages: only for modules really taken away. Everyone else
+        // just re-reads their access (the events below).
+        if (revokedModules && revokedModules.length > 0) {
+            try {
+                await FeatureRevocationService.revokeEmployeeModules(companyId, userIds, revokedModules);
+            } catch (err: any) {
+                console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
+            }
         }
         try {
             const redis = getRedisClient();
@@ -292,6 +431,11 @@ export class ModuleAccessService {
                 employeeOverrides: [],
                 auditHistory: [],
                 schemaVersion: 1,
+            }).catch(async (err: any) => {
+                // Several people may open a new company at the same moment: use the record that won.
+                const existing = err?.code === 11000 ? await CompanyModuleAccess.findOne({ companyId: cId }) : null;
+                if (!existing) throw err;
+                return existing;
             });
         } else {
             if (!record.auditHistory) {
@@ -423,23 +567,7 @@ export class ModuleAccessService {
 
             // Invalidate member access caches and notify all members of updated company defaults
             await this.invalidateMemberAccessCache(companyId);
-            const disabledKeys = changedKeys.filter((k) => record.globalSettings[k] === false);
-            if (disabledKeys.length > 0) {
-                try {
-                    await FeatureRevocationService.revokeEmployeeModules(companyId, undefined, disabledKeys);
-                } catch (err: any) {
-                    console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
-                }
-            }
-
-            // If chat was disabled globally, invoke feature revocation
-            if (changedKeys.includes('chat') && record.globalSettings.chat === false) {
-                try {
-                    await FeatureRevocationService.revokeCompanyFeatures(companyId, ['enableChat']);
-                } catch {
-                    // Feature revocation fallback
-                }
-            }
+            await this.revokeLostModules(companyId, record, changedKeys.filter((k) => record.globalSettings[k] === false));
         }
 
         return this.getGlobalModuleAccess(companyId);
@@ -470,6 +598,7 @@ export class ModuleAccessService {
             FeatureAccessService.getCompanyFeatureFlags(companyId),
             this.resolvePlanEntitlements(companyId, false),
         ]);
+        const groups = await this.groupAccess(companyId, moduleAccessDoc);
 
         // Build match filter for CompanyMember
         const memberMatch: any = {
@@ -601,7 +730,7 @@ export class ModuleAccessService {
                 } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                     effectiveAccess[mod.key] = true;
                 } else {
-                    effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
+                    effectiveAccess[mod.key] = groups.allows(userIdStr, mod.key) ?? inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
                 }
             });
 
@@ -673,6 +802,7 @@ export class ModuleAccessService {
             FeatureAccessService.getCompanyFeatureFlags(companyId),
             this.resolvePlanEntitlements(companyId, true),
         ]);
+        const groups = await this.groupAccess(companyId, moduleAccessDoc, canonicalUserId);
 
         const empOverrideDoc = moduleAccessDoc.employeeOverrides.find(
             (o) => String(o.employeeId) === canonicalUserId
@@ -720,7 +850,7 @@ export class ModuleAccessService {
             } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                 effectiveAccess[mod.key] = true;
             } else {
-                effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
+                effectiveAccess[mod.key] = groups.allows(canonicalUserId, mod.key) ?? inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
             }
         }
 
@@ -806,6 +936,7 @@ export class ModuleAccessService {
             FeatureAccessService.getCompanyFeatureFlags(companyId),
             this.resolvePlanEntitlements(companyId, false),
         ]);
+        const groups = await this.groupAccess(companyId, moduleAccessDoc);
 
         // 3. Compute effective access for each selected member
         const members: EffectiveEmployeeModuleAccess[] = memberDocs.map((member) => {
@@ -856,7 +987,7 @@ export class ModuleAccessService {
                 } else if (overrideState === 'ALLOW' || overrideState === 'ENABLED') {
                     effectiveAccess[mod.key] = true;
                 } else {
-                    effectiveAccess[mod.key] = inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
+                    effectiveAccess[mod.key] = groups.allows(userIdStr, mod.key) ?? inheritedAccess(mod.key, moduleAccessDoc.globalSettings);
                 }
             });
 
@@ -953,6 +1084,15 @@ export class ModuleAccessService {
         dto: UpdateEmployeeOverrideDto,
         updatedBy?: string
     ) {
+        return retryOnVersionConflict(() => this.updateEmployeeModuleAccessOnce(companyId, employeeId, dto, updatedBy));
+    }
+
+    private static async updateEmployeeModuleAccessOnce(
+        companyId: string,
+        employeeId: string,
+        dto: UpdateEmployeeOverrideDto,
+        updatedBy?: string
+    ) {
         // 1. Verify tenant membership (supports either userId or CompanyMember _id)
         const empObjectId = new Types.ObjectId(employeeId);
         let member = await CompanyMember.findOne({
@@ -987,6 +1127,8 @@ export class ModuleAccessService {
                 updatedBy: updatedBy ? new Types.ObjectId(updatedBy) : null,
             };
             record.employeeOverrides.push(overrideEntry);
+            // push() stores a copy (a subdocument): edit that copy, or a first override is lost.
+            overrideEntry = record.employeeOverrides[record.employeeOverrides.length - 1];
         }
 
         const overridesMap = overrideEntry.overrides instanceof Map
@@ -1036,14 +1178,7 @@ export class ModuleAccessService {
 
         // Invalidate cache and emit real-time sync event
         await this.invalidateMemberAccessCache(companyId, [canonicalUserId]);
-        const revokedKeys = changedKeys.filter((k) => overridesMap.get(k) === 'DENY' || overridesMap.get(k) === 'DISABLED');
-        if (revokedKeys.length > 0) {
-            try {
-                await FeatureRevocationService.revokeEmployeeModules(companyId, [canonicalUserId], revokedKeys);
-            } catch (err: any) {
-                console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
-            }
-        }
+        await this.revokeLostModules(companyId, record, changedKeys, [canonicalUserId]);
 
         return this.getSingleEmployeeModuleAccess(companyId, canonicalUserId);
     }
@@ -1100,6 +1235,8 @@ export class ModuleAccessService {
         const userObjectId = new Types.ObjectId(canonicalUserId);
 
         const beforeCount = record.employeeOverrides.length;
+        const removed: any = record.employeeOverrides.find((o) => String(o.employeeId) === canonicalUserId)?.overrides;
+        const removedKeys = (removed instanceof Map ? Array.from(removed.keys()) : Object.keys(removed || {})) as ModuleKey[];
         record.employeeOverrides = record.employeeOverrides.filter(
             (o) => String(o.employeeId) !== canonicalUserId
         );
@@ -1118,6 +1255,7 @@ export class ModuleAccessService {
 
             await record.save();
             await this.invalidateMemberAccessCache(companyId, [canonicalUserId]);
+            await this.revokeLostModules(companyId, record, removedKeys, [canonicalUserId]);
         }
 
         return this.getSingleEmployeeModuleAccess(companyId, canonicalUserId);
@@ -1127,6 +1265,14 @@ export class ModuleAccessService {
      * Bulk update module overrides for multiple employees atomically
      */
     static async bulkUpdateEmployeeModuleAccess(
+        companyId: string,
+        dto: BulkUpdateEmployeeOverridesDto,
+        updatedBy?: string
+    ): Promise<BulkUpdateResult> {
+        return retryOnVersionConflict(() => this.bulkUpdateEmployeeModuleAccessOnce(companyId, dto, updatedBy));
+    }
+
+    private static async bulkUpdateEmployeeModuleAccessOnce(
         companyId: string,
         dto: BulkUpdateEmployeeOverridesDto,
         updatedBy?: string
@@ -1238,6 +1384,8 @@ export class ModuleAccessService {
                     updatedBy: updatedBy ? new Types.ObjectId(updatedBy) : null,
                 };
                 record.employeeOverrides.push(overrideEntry);
+                // As above: edit the stored copy, or a first bulk override is lost.
+                overrideEntry = record.employeeOverrides[record.employeeOverrides.length - 1];
             }
 
             const overridesMap = overrideEntry.overrides instanceof Map
@@ -1279,14 +1427,7 @@ export class ModuleAccessService {
 
         // Invalidate caches and broadcast real-time sync
         await this.invalidateMemberAccessCache(companyId, targetUserIds);
-        const revokedOverrides = Object.entries(overridesToApply).filter(([_, s]) => s === 'DENY' || s === 'DISABLED').map(([k]) => k as ModuleKey);
-        if (revokedOverrides.length > 0) {
-            try {
-                await FeatureRevocationService.revokeEmployeeModules(companyId, targetUserIds, revokedOverrides);
-            } catch (err: any) {
-                console.warn('[ModuleAccessService] FeatureRevocationService delegation error:', err?.message);
-            }
-        }
+        await this.revokeLostModules(companyId, record, Array.from(affectedModuleKeys), targetUserIds);
 
         // Fetch updated selected members access with aggregate stats
         const selectedResults = await this.getSelectedMembersModuleAccess(companyId, targetUserIds);
@@ -1306,6 +1447,15 @@ export class ModuleAccessService {
      * Evaluates all 5 precedence tiers in order with Redis caching and real-time synchronization.
      */
     static async getEffectiveMemberModuleAccess(
+        companyId: string,
+        userId: string
+    ): Promise<MemberEffectiveModuleAccessResponse> {
+        // Read once per request while rule access-engine is on (access-context.ts); as before otherwise.
+        return memoizeInRequest(`module-access-effective:${companyId}:${userId}`, () =>
+            this.computeEffectiveMemberModuleAccess(companyId, userId));
+    }
+
+    private static async computeEffectiveMemberModuleAccess(
         companyId: string,
         userId: string
     ): Promise<MemberEffectiveModuleAccessResponse> {
@@ -1332,7 +1482,10 @@ export class ModuleAccessService {
         const entitlementModules = SUPPORTED_MODULES.filter((m) => Boolean(m.entitlement));
         const entitlementResults = await Promise.all(
             entitlementModules.map((m) =>
-                EntitlementService.getEntitlementDetails(companyId, m.entitlement!).then((details) => ({
+                // PR 11A: cached like hasFeature (evicted on every plan, status and toggle change) and
+                // shared within a request with the engine's module layer (same memo key).
+                memoizeInRequest(`module-entitlement:${companyId}:${m.entitlement!}`, () =>
+                    EntitlementService.getEntitlementDetails(companyId, m.entitlement!, { cached: true })).then((details) => ({
                     key: m.entitlement!,
                     enabled: Boolean(details?.enabled),
                 }))
@@ -1376,6 +1529,7 @@ export class ModuleAccessService {
             }
         }
 
+        const groups = await this.groupAccess(companyId, record, String(userId));
         const effectiveModules: Record<ModuleKey, boolean> = {} as any;
         const denialReasons: Partial<Record<ModuleKey, string>> = {};
         const restrictions: Partial<Record<ModuleKey, { code: string; message: string }>> = {};
@@ -1432,7 +1586,14 @@ export class ModuleAccessService {
                 };
             } else if (employeeOverride === 'ALLOW' || employeeOverride === 'ENABLED') {
                 effectiveModules[mod.key] = true;
-            } else if (inheritedAccess(mod.key, record.globalSettings)) {
+            } else if (groups.allows(String(userId), mod.key) === false) {
+                effectiveModules[mod.key] = false;
+                denialReasons[mod.key] = 'USER_OVERRIDE_DISABLED';
+                restrictions[mod.key] = {
+                    code: 'USER_OVERRIDE_DISABLED',
+                    message: 'Turned off for your department or team by your organization administrator',
+                };
+            } else if (groups.allows(String(userId), mod.key) || inheritedAccess(mod.key, record.globalSettings)) {
                 effectiveModules[mod.key] = true;
             } else {
                 effectiveModules[mod.key] = false;
@@ -1451,7 +1612,9 @@ export class ModuleAccessService {
             restrictions,
         };
 
-        if (redis) {
+        // With department or team switches the answer follows the person's teams, which change without
+        // touching this cache: it is worked out per request, so a move applies at once.
+        if (redis && !groups.active) {
             try {
                 await redis.setex(cacheKey, 60, JSON.stringify(result));
             } catch {

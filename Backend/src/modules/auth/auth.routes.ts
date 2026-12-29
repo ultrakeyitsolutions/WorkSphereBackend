@@ -6,6 +6,7 @@ import { MfaController } from './mfa/mfa.controller';
 import { SessionController } from './session/session.controller';
 import { ImpersonationController } from '../auth/impersonation.controller';
 import { authenticate } from '../../middleware/auth.middleware';
+import { ssoRoutes } from './sso/sso.routes';
 
 const router = Router();
 
@@ -116,6 +117,7 @@ const passwordResetLimiter = rateLimit({
 // ── Core Auth Routes ─────────────────────────────────────────────────────────
 router.post('/register', registerLimiter, AuthController.register);
 router.post('/login', loginLimiter, AuthController.login);
+router.use('/sso', ssoRoutes);
 router.post('/refresh', refreshLimiter, AuthController.refresh);
 router.post('/switch-tenant', authenticate, AuthController.switchTenant);
 router.post('/switch-workspace', authenticate, AuthController.switchTenant);

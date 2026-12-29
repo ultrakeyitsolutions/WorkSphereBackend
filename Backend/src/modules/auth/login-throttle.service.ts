@@ -1,3 +1,4 @@
+import { env } from '../../config/env';
 import { getRedisClient } from '../../config/redis';
 
 /**
@@ -16,8 +17,8 @@ import { getRedisClient } from '../../config/redis';
 const KEY_PREFIX = 'worksphere:login:fail:';
 const MAX_MEMORY_KEYS = 50_000;
 
-const maxAttempts = () => Math.max(1, Number(process.env.LOGIN_MAX_FAILED_ATTEMPTS) || 5);
-const windowSeconds = () => Math.max(60, (Number(process.env.LOGIN_LOCKOUT_MINUTES) || 15) * 60);
+const maxAttempts = () => env.LOGIN_MAX_FAILED_ATTEMPTS;
+const windowSeconds = () => env.LOGIN_LOCKOUT_MINUTES * 60;
 
 const memory = new Map<string, { count: number; expiresAt: number }>();
 

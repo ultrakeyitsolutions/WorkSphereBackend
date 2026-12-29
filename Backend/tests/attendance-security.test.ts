@@ -10,6 +10,8 @@ import { EmployeeShiftAssignment } from '../src/modules/shifts/employee-shift-as
 import { User } from '../src/modules/users/user.model';
 import { Company } from '../src/modules/super-admin/companies/company.model';
 import { generateAccessToken } from '../src/utils/tokens';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 import { Types } from 'mongoose';
 
 vi.mock('../src/modules/audit-logs/audit-log.model', () => ({
@@ -57,6 +59,7 @@ describe('Attendance System - Security & Access Control Tests', () => {
                 role: { name: 'EMPLOYEE' },
             }),
         } as any);
+        mockCompanyMembers(CompanyMember);
 
         vi.spyOn(Company, 'findById').mockResolvedValue({
             _id: new Types.ObjectId(companyAId),

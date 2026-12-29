@@ -7,7 +7,8 @@ import { TaskActivity } from '../../task-activities/task-activity.model';
 import { Attendance, AttendanceStatus } from '../../attendance/attendance.model';
 import { EscalationCase } from '../../escalation/models/EscalationCase';
 import { EscalationCaseStatus } from '../../escalation/constants/escalation.constants';
-import { MANAGER_PERMISSIONS } from '../constants/manager.constants';
+import { csvCell, reportDocument, reportFile, type ReportFile, type ReportFormat } from './report-file';
+import { normalizeReportType, REPORT_TYPES, type ReportTypeKey } from '../constants/report.constants';
 import {
     ManagerAnalyticsContext,
     ManagerAnalyticsQuery,
@@ -26,51 +27,12 @@ import {
     addDaysYmd,
 } from './manager-analytics.context';
 import { ManagerDashboardService, OPEN_ESCALATION_STATUSES, buildProjectHealth } from './manager-dashboard.service';
+import { attendanceTrend, countTrend, taskTrend } from './report-trends';
 
 export type DashboardFilterDto = ManagerAnalyticsQuery;
 
-// ── Report catalogue ──────────────────────────────────────────────────────────
-
-export const REPORT_TYPES = {
-    TEAM_PERFORMANCE: { aliases: ['team_performance', 'team-performance'], permission: MANAGER_PERMISSIONS.REPORTS_TEAM_VIEW },
-    EMPLOYEE_PERFORMANCE: { aliases: ['employee_performance', 'employee-performance'], permission: MANAGER_PERMISSIONS.REPORTS_EMPLOYEE_VIEW },
-    PROJECT_PERFORMANCE: { aliases: ['project_performance', 'project-performance'], permission: MANAGER_PERMISSIONS.PROJECTS_VIEW },
-    TASK_MANAGEMENT: { aliases: ['tasks', 'task_management'], permission: MANAGER_PERMISSIONS.TASKS_VIEW },
-    ATTENDANCE_TIMESHEET: { aliases: ['attendance_timesheet', 'attendance-timesheet', 'attendance'], permission: MANAGER_PERMISSIONS.REPORTS_ATTENDANCE_VIEW },
-    WORKLOAD_DISTRIBUTION: { aliases: ['workload', 'workload_distribution'], permission: MANAGER_PERMISSIONS.REPORTS_TEAM_VIEW },
-    ESCALATION_COMPLIANCE: { aliases: ['escalations', 'escalation_compliance'], permission: MANAGER_PERMISSIONS.ESCALATIONS_VIEW },
-    TEAM_ACTIVITY: { aliases: ['activity', 'team_activity'], permission: MANAGER_PERMISSIONS.TEAMS_VIEW },
-    DEADLINE_DELIVERY: { aliases: ['deadlines', 'deadline_delivery'], permission: MANAGER_PERMISSIONS.TASKS_VIEW },
-    MANAGEMENT_SUMMARY: { aliases: ['summary', 'management_summary', 'executive_summary'], permission: MANAGER_PERMISSIONS.DASHBOARD_VIEW },
-} as const;
-
-export type ReportTypeKey = keyof typeof REPORT_TYPES;
-
-/** Accepts canonical (TEAM_PERFORMANCE) and UI (team_performance / tasks / summary) names. */
-export const normalizeReportType = (raw: string | undefined | null): ReportTypeKey | null => {
-    const value = String(raw || '').trim();
-    if (!value) return null;
-    const upper = value.toUpperCase().replace(/-/g, '_');
-    if (upper in REPORT_TYPES) return upper as ReportTypeKey;
-    const lower = value.toLowerCase();
-    for (const [key, def] of Object.entries(REPORT_TYPES)) {
-        if ((def.aliases as readonly string[]).includes(lower)) return key as ReportTypeKey;
-    }
-    return null;
-};
-
-// ── CSV helpers ───────────────────────────────────────────────────────────────
-
-/** Escapes a CSV cell and neutralises spreadsheet formula injection. */
-export const csvCell = (value: unknown): string => {
-    if (value === null || value === undefined) return '';
-    let s = value instanceof Date ? value.toISOString() : String(value);
-    if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?%?$/.test(s)) s = `'${s}`;
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-};
-
-const csvRow = (cells: unknown[]) => cells.map(csvCell).join(',');
-const pctText = (v: number | null | undefined) => (v === null || v === undefined ? 'N/A' : `${v}%`);
+export { csvCell, normalizeReportType, REPORT_TYPES };
+export type { ReportTypeKey };
 
 const ESCALATION_OPEN = new Set<string>(OPEN_ESCALATION_STATUSES);
 
@@ -187,7 +149,7 @@ export class ManagerReportService {
             projectCompletionPercentage: pct0(completedProjects, projects.length),
         };
 
-        return this.formatReportResponse('TEAM_PERFORMANCE', { summary, breakdown }, ctx, {
+        return this.formatReportResponse('TEAM_PERFORMANCE', { summary, previousPeriod: aggregatePreviousPeriod(tasks, ctx), trend: taskTrend(tasks, ctx), breakdown }, ctx, {
             teamsCount: teams.length,
             membersCount: ctx.employeeIds.length,
         });
@@ -372,6 +334,7 @@ export class ManagerReportService {
             {
                 metrics,
                 previousPeriod: previous,
+                trend: taskTrend(tasks, ctx),
                 byStatus,
                 byPriority,
                 byProject: distribution(
@@ -463,7 +426,7 @@ export class ManagerReportService {
             totalWorkingHours: round1(records.reduce((s, r) => s + r.totalWorkingHours, 0)),
         };
 
-        return this.formatReportResponse('ATTENDANCE_TIMESHEET', { summary, records }, ctx, { employeesEvaluated: employees.length });
+        return this.formatReportResponse('ATTENDANCE_TIMESHEET', { summary, trend: attendanceTrend(attendance as any[], ctx), records }, ctx, { employeesEvaluated: employees.length });
     }
 
     /**
@@ -603,9 +566,10 @@ export class ManagerReportService {
             companyId: ctx.companyId,
             createdAt: { $gte: ctx.range.startDate, $lte: ctx.range.endDate },
             ...scopeClause,
+            ...(scope.hiddenProjectIds?.length ? { $and: [{ projectId: { $nin: scope.hiddenProjectIds } }] } : {}),
         };
 
-        const [activities, total, byType] = await Promise.all([
+        const [activities, total, byType, byDay] = await Promise.all([
             TaskActivity.find(filter)
                 .populate('userId', 'name email avatar')
                 .populate('taskId', 'title taskNumber')
@@ -615,6 +579,10 @@ export class ManagerReportService {
                 .lean(),
             TaskActivity.countDocuments(filter),
             TaskActivity.aggregate([{ $match: filter }, { $group: { _id: '$type', count: { $sum: 1 } } }, { $sort: { count: -1 } }]),
+            TaskActivity.aggregate([
+                { $match: filter },
+                { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ctx.timezone } }, count: { $sum: 1 } } },
+            ]),
         ]);
 
         const records = (activities as any[]).map((a) => ({
@@ -638,6 +606,7 @@ export class ManagerReportService {
                     activeUsers,
                     byType: byType.map((t: any) => ({ type: t._id, count: t.count })),
                 },
+                trend: countTrend(new Map(byDay.map((d: any) => [String(d._id), d.count])), ctx),
                 records,
             },
             ctx,
@@ -712,6 +681,8 @@ export class ManagerReportService {
                     onTimeRate: agg.onTimeRate,
                     missedInPeriod: agg.missedInPeriod,
                 },
+                previousPeriod: aggregatePreviousPeriod(tasks, ctx),
+                trend: taskTrend(tasks, ctx),
                 missedDeadlines,
                 upcomingDeadlines,
                 deliveredInPeriod,
@@ -811,6 +782,15 @@ export class ManagerReportService {
                     unresolvedEscalations: m.unresolvedEscalations,
                     pendingEmployeeExplanations: m.pendingEmployeeExplanations,
                 },
+                trend: d.trend.filter((b) => b.date <= ctx.todayYmd),
+                projectHealth: {
+                    delayed: p.delayedProjects,
+                    atRisk: p.projectsAtRisk,
+                    onTrack: p.onTrackProjects,
+                    onHold: p.onHoldProjects,
+                    completed: p.completedProjects,
+                },
+                workload: perf.workloadSummary,
                 recommendedActions: recommendations.map((r) => r.message),
                 recommendations,
             },
@@ -836,126 +816,27 @@ export class ManagerReportService {
     }
 
     /**
-     * Export any authorized report as CSV (UTF-8 with BOM so Excel opens it correctly).
-     * The caller must hold the report's own view permission in addition to export.
+     * Export any authorized report as an Excel workbook or CSV (report-file.ts).
+     * The caller must hold the report's own view permission in addition to export, unless its
+     * download was already `authorized` (report-access.service.ts).
      */
     public static async exportReport(
         scope: ManagerAccessScope,
         reportType: string,
-        query: DashboardFilterDto
-    ): Promise<{ filename: string; contentType: string; content: string }> {
+        query: DashboardFilterDto,
+        options: { authorized?: boolean; format?: ReportFormat } = {}
+    ): Promise<ReportFile> {
+        const { authorized = false, format = 'csv' } = options;
         const type = normalizeReportType(reportType);
         if (!type) throw AppError.badRequest(`Unsupported export report type: ${reportType}`);
 
         const required = REPORT_TYPES[type].permission;
-        if (!scope.isCompanyAdmin && !scope.isSuperAdmin && !scope.permissions.includes(required)) {
+        if (!authorized && !scope.isCompanyAdmin && !scope.isSuperAdmin && !scope.permissions.includes(required)) {
             throw AppError.forbidden(`Forbidden: Missing required manager permission: ${required}`);
         }
 
         const report: any = await this.runReport(scope, type, query);
-        const data = report.data;
-        const period = report.meta.reportingPeriod;
-        const lines: string[] = [
-            csvRow(['Report', type.replace(/_/g, ' ')]),
-            csvRow(['Period', `${period.startDate} to ${period.endDate} (${period.period}, ${period.timezone})`]),
-            csvRow(['Generated', report.meta.generatedAt]),
-            '',
-        ];
-
-        const table = (headers: string[], rows: unknown[][]) => {
-            lines.push(csvRow(headers));
-            rows.forEach((r) => lines.push(csvRow(r)));
-            lines.push('');
-        };
-        const keyValues = (title: string, obj: Record<string, unknown>) => {
-            lines.push(csvRow([title]));
-            for (const [k, v] of Object.entries(obj || {})) {
-                if (v !== null && typeof v === 'object') continue;
-                lines.push(csvRow([k, v ?? 'N/A']));
-            }
-            lines.push('');
-        };
-
-        switch (type) {
-            case 'TEAM_PERFORMANCE':
-                keyValues('Summary', data.summary);
-                table(
-                    ['Team', 'Code', 'Lead', 'Members', 'Projects', 'Total Tasks', 'Open', 'Completed', 'Overdue', 'Blocked', 'Completed In Period', 'On-Time %', 'Completion %'],
-                    data.breakdown.map((b: any) => [b.teamName, b.teamCode, b.lead?.name, b.membersCount, b.projectsCount, b.totalTasks, b.openTasks, b.completedTasks, b.overdueTasks, b.blockedTasks, b.completedInPeriod, pctText(b.onTimeRate), pctText(b.completionPercentage)])
-                );
-                break;
-            case 'EMPLOYEE_PERFORMANCE':
-                table(
-                    ['Employee', 'Email', 'Total Tasks', 'Open', 'Completed', 'Overdue', 'Blocked', 'Reopened', 'Completed In Period', 'On Time', 'Late', 'On-Time %', 'Completion %', 'Workload', 'Present Days', 'Late Days', 'Working Hours'],
-                    data.records.map((r: any) => [r.name, r.email, r.totalTasksAssigned, r.openTasks, r.completedTasks, r.overdueTasks, r.blockedTasks, r.reopenedTasks, r.completedInPeriod, r.completedOnTime, r.completedLate, pctText(r.onTimeDeliveryPercentage), pctText(r.taskCompletionPercentage), r.workloadStatus, r.attendance.presentDays, r.attendance.lateDays, r.attendance.totalWorkingHours])
-                );
-                break;
-            case 'PROJECT_PERFORMANCE':
-                keyValues('Summary', data.summary);
-                table(
-                    ['Project', 'Status', 'Health', 'Priority', 'Owner', 'Planned End', 'Days To Deadline', 'Total Tasks', 'Completed', 'Open', 'Overdue', 'Blocked', 'Completed In Period', 'On-Time %', 'Progress %'],
-                    data.records.map((r: any) => [r.name, r.status, r.health, r.priority, r.owner?.name, r.plannedEndDate, r.daysToDeadline, r.totalTasks, r.completedTasks, r.pendingTasks, r.overdueTasks, r.blockersCount, r.completedInPeriod, pctText(r.onTimeRate), pctText(r.progressPercentage)])
-                );
-                break;
-            case 'TASK_MANAGEMENT':
-                keyValues('Metrics', data.metrics);
-                table(['Status', 'Tasks'], data.byStatus.map((s: any) => [s.state, s.count]));
-                table(['Priority', 'Open', 'Overdue'], data.byPriority.map((p: any) => [p.priority, p.open, p.overdue]));
-                table(['Project', 'Total', 'Open', 'Completed', 'Overdue', 'Completed In Period'], data.byProject.map((p: any) => [p.name, p.count, p.open, p.completed, p.overdue, p.completedInPeriod]));
-                table(['Employee', 'Total', 'Open', 'Completed', 'Overdue', 'Completed In Period'], data.byEmployee.map((e: any) => [e.name, e.count, e.open, e.completed, e.overdue, e.completedInPeriod]));
-                break;
-            case 'ATTENDANCE_TIMESHEET':
-                keyValues('Summary', data.summary);
-                table(
-                    ['Employee', 'Email', 'Present Days', 'Absent Days', 'Leave Days', 'Half Days', 'Late Check-Ins', 'Late Minutes', 'Early Check-Outs', 'Missing Check-Outs', 'Working Hours', 'Overtime Hours', 'Avg Hours/Day', 'Attendance %'],
-                    data.records.map((r: any) => [r.name, r.email, r.presentDays, r.absentDays, r.leaveDays, r.halfDays, r.lateCheckIns, r.lateMinutes, r.earlyCheckOuts, r.missingCheckOuts, r.totalWorkingHours, r.overtimeHours, r.averageHoursPerDay, pctText(r.attendanceRate)])
-                );
-                break;
-            case 'WORKLOAD_DISTRIBUTION':
-                keyValues('Summary', data.summary);
-                table(
-                    ['Employee', 'Email', 'Open Tasks', 'Overdue', 'Blocked', 'High/Critical', 'Due This Week', 'Estimated Open Hours', 'Workload'],
-                    data.records.map((r: any) => [r.name, r.email, r.activeTasks, r.overdueTasks, r.blockedTasks, r.criticalTasks, r.dueThisWeek, r.estimatedOpenHours, r.workloadStatus])
-                );
-                break;
-            case 'ESCALATION_COMPLIANCE':
-                keyValues('Summary', data.summary);
-                table(
-                    ['Employee', 'Email', 'Category', 'Level', 'Status', 'Occurrences', 'Assigned Manager', 'Due', 'Overdue', 'Has Explanation', 'Raised', 'Resolved'],
-                    data.records.map((r: any) => [r.employee?.name, r.employee?.email, r.category, r.escalationLevel, r.status, r.occurrenceCount, r.assignedManager?.name, r.dueAt, r.isOverdue, r.hasExplanation, r.createdAt, r.resolvedAt])
-                );
-                break;
-            case 'TEAM_ACTIVITY':
-                keyValues('Summary', { totalActivities: data.summary.totalActivities, shown: data.summary.shown, activeUsers: data.summary.activeUsers });
-                table(
-                    ['When', 'User', 'Type', 'Task', 'Project', 'Details'],
-                    data.records.map((r: any) => [r.createdAt, r.user?.name, r.type, r.task ? `${r.task.number || ''} ${r.task.title || ''}`.trim() : '', r.project?.name, r.content])
-                );
-                break;
-            case 'DEADLINE_DELIVERY':
-                keyValues('Summary', data.summary);
-                lines.push(csvRow(['Missed deadlines']));
-                table(['Task #', 'Title', 'Project', 'Assignee', 'Due', 'Days Overdue', 'Priority', 'State'], data.missedDeadlines.map((r: any) => [r.taskNumber, r.title, r.project?.name, r.assignedTo?.name, r.dueDate, r.delayDays, r.priority, r.state]));
-                lines.push(csvRow(['Upcoming deadlines (next 7 days)']));
-                table(['Task #', 'Title', 'Project', 'Assignee', 'Due', 'Days Remaining', 'Priority', 'State'], data.upcomingDeadlines.map((r: any) => [r.taskNumber, r.title, r.project?.name, r.assignedTo?.name, r.dueDate, r.daysRemaining, r.priority, r.state]));
-                lines.push(csvRow(['Delivered in period']));
-                table(['Task #', 'Title', 'Project', 'Assignee', 'Due', 'Completed On', 'Delivery'], data.deliveredInPeriod.map((r: any) => [r.taskNumber, r.title, r.project?.name, r.assignedTo?.name, r.dueDate, r.completedOn, r.deliveryStatus]));
-                break;
-            case 'MANAGEMENT_SUMMARY':
-                keyValues('Executive summary', data.executiveSummary);
-                keyValues('Delivery', data.deliveryOverview);
-                keyValues('Deadlines', data.deadlinesOverview);
-                keyValues('Escalations', data.escalationsOverview);
-                table(['Severity', 'Recommended action'], data.recommendations.map((r: any) => [r.severity, r.message]));
-                break;
-        }
-
-        const dateStr = period.endDate || new Date().toISOString().slice(0, 10);
-        return {
-            filename: `${type.toLowerCase()}_report_${dateStr}.csv`,
-            contentType: 'text/csv; charset=utf-8',
-            content: '﻿' + lines.join('\r\n'),
-        };
+        return reportFile(reportDocument(type, report), format);
     }
 }
 

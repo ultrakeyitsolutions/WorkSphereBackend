@@ -4,6 +4,7 @@ import { IUser } from './user.types';
 import { Role } from '../roles/role.model';
 import { Permission } from '../permissions/permission.model';
 import { computeEffectivePermissions } from '../permissions/effective-permissions';
+import { CompanyActorService } from '../access-control/actor.service';
 
 export class UserService {
     static async findByEmail(email: string) {
@@ -129,8 +130,11 @@ export class UserService {
         return populatedUser;
     }
 
-    static async hasPermission(userId: string, requiredPermission: string): Promise<boolean> {
-        const user = await this.findById(userId);
+    /** @param companyId the company being acted in; without it the account-wide role is used */
+    static async hasPermission(userId: string, requiredPermission: string, companyId?: string): Promise<boolean> {
+        const account = await this.findById(userId);
+        if (!account) return false;
+        const user = await CompanyActorService.permissionSubject(account, companyId);
         if (!user) return false;
 
         const role = user.role as any;
@@ -139,7 +143,10 @@ export class UserService {
             return true;
         }
 
-        const effectivePermissionsSet = new Set(computeEffectivePermissions(user).effectivePermissions);
+        // ORG 5: organization policies (rule organization-permissions; off changes nothing).
+        const { OrgPermissionEngine } = await import('../organization/permissions/org-permission-engine.js');
+        const computed = await OrgPermissionEngine.adjustEffective(companyId ?? null, userId, computeEffectivePermissions(user));
+        const effectivePermissionsSet = new Set(computed.effectivePermissions);
 
         return effectivePermissionsSet.has(requiredPermission);
     }

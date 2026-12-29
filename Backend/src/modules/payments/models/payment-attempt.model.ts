@@ -45,6 +45,23 @@ const paymentAttemptSchema = new Schema<IPaymentAttemptDocument>(
             type: Boolean,
             default: false,
         },
+        kind: {
+            type: String,
+            enum: ['CHECKOUT', 'AUTOPAY_RENEWAL'],
+            default: 'CHECKOUT',
+        },
+        autoPayMandate: {
+            type: Schema.Types.Mixed,
+            default: null,
+        },
+        invoiceNumber: {
+            type: String,
+            default: null,
+        },
+        taxSnapshot: {
+            type: Schema.Types.Mixed,
+            default: null,
+        },
         idempotencyKey: {
             type: String,
             required: true,
@@ -193,6 +210,13 @@ const paymentAttemptSchema = new Schema<IPaymentAttemptDocument>(
             type: Date,
             default: null,
         },
+        coupon: {
+            type: new Schema(
+                { couponId: { type: Schema.Types.ObjectId, ref: 'Coupon' }, code: String, percentOff: Number, amountOff: Number, discount: Number },
+                { _id: false }
+            ),
+            default: null,
+        },
         metadata: {
             type: Schema.Types.Mixed,
             default: {},
@@ -202,6 +226,8 @@ const paymentAttemptSchema = new Schema<IPaymentAttemptDocument>(
         timestamps: true,
     }
 );
+
+paymentAttemptSchema.index({ 'coupon.couponId': 1, state: 1 }, { partialFilterExpression: { 'coupon.couponId': { $exists: true } } });
 
 // ── Unique Constraints & Indexes ──────────────────────────────────────────────
 // 1. Client idempotency key unique per company tenant

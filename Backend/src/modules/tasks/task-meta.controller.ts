@@ -4,9 +4,14 @@ import { ModuleService } from './module.service';
 import { StageService } from './stage.service';
 import { StatusService } from './status.service';
 import { TaskTemplateService } from './task-template.service';
+import { Stage } from './stage.model';
+import { Module } from './module.model';
+import { TaskAccessService, TaskAction } from '../access-control/task-access.service';
+import { assertCan } from '../access-control/can';
 
 // ─── Error map helper ─────────────────────────────────────────────────────────
 const handleError = (res: Response, error: any) => {
+    if (error?.statusCode === 403 || error?.statusCode === 404) return res.status(error.statusCode).json({ success: false, message: error.message });
     const map: Record<string, [number, string]> = {
         PROJECT_NOT_FOUND: [404, 'Project not found'],
         MODULE_NOT_FOUND: [404, 'Module not found'],
@@ -24,6 +29,19 @@ const handleError = (res: Response, error: any) => {
     return res.status(code).json({ success: false, message });
 };
 
+// ─── Rule task-write: who may read and change a project's stages and modules ───
+const sessionOf = (req: AuthenticatedRequest) => ({ userId: String(req.user?.userId), companyId: String(req.user?.companyId) });
+const STRUCTURE_MESSAGE = "Only the project's owner, in-charge or manager, or a company admin, can change its stages and modules";
+const checkProject = (req: AuthenticatedRequest, projectId: string, action: TaskAction) =>
+    TaskAccessService.check(sessionOf(req), () => TaskAccessService.loadProject(projectId), action, true,
+        action === 'VIEW' ? "You're not a member of this project." : STRUCTURE_MESSAGE);
+/** The project the stage or module really belongs to (not the one in the URL). */
+const checkPartOf = (req: AuthenticatedRequest, model: typeof Stage | typeof Module, id: string) =>
+    TaskAccessService.check(sessionOf(req), async () => {
+        const part: any = await (model as any).findById(id).select('projectId').lean().catch(() => null);
+        return part ? TaskAccessService.loadProject(part.projectId) : null;
+    }, 'STRUCTURE', true, STRUCTURE_MESSAGE);
+
 // ══════════════════════════════════════════════
 //  MODULE CONTROLLERS
 // ══════════════════════════════════════════════
@@ -34,6 +52,7 @@ export const listModules = async (req: AuthenticatedRequest, res: Response) => {
         const projectId = req.params.projectId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkProject(req, projectId, 'VIEW');
         const data = await ModuleService.listModules(projectId, companyId);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -46,6 +65,7 @@ export const createModule = async (req: AuthenticatedRequest, res: Response) => 
         const projectId = req.params.projectId as string;
         if (!companyId || !userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkProject(req, projectId, 'STRUCTURE');
         const data = await ModuleService.createModule(projectId, req.body, companyId, userId);
         return res.status(201).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -57,6 +77,7 @@ export const updateModule = async (req: AuthenticatedRequest, res: Response) => 
         const moduleId = req.params.moduleId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkPartOf(req, Module, moduleId);
         const data = await ModuleService.updateModule(moduleId, req.body, companyId);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -68,6 +89,7 @@ export const deleteModule = async (req: AuthenticatedRequest, res: Response) => 
         const moduleId = req.params.moduleId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkPartOf(req, Module, moduleId);
         const data = await ModuleService.deleteModule(moduleId, companyId);
         return res.status(200).json({ success: true, message: 'Module deleted successfully', data });
     } catch (e: any) { return handleError(res, e); }
@@ -83,6 +105,7 @@ export const listStages = async (req: AuthenticatedRequest, res: Response) => {
         const projectId = req.params.projectId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkProject(req, projectId, 'VIEW');
         const data = await StageService.listStages(projectId, companyId);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -95,6 +118,7 @@ export const createStage = async (req: AuthenticatedRequest, res: Response) => {
         const projectId = req.params.projectId as string;
         if (!companyId || !userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkProject(req, projectId, 'STRUCTURE');
         const data = await StageService.createStage(projectId, req.body, companyId, userId);
         return res.status(201).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -106,6 +130,7 @@ export const updateStage = async (req: AuthenticatedRequest, res: Response) => {
         const stageId = req.params.stageId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkPartOf(req, Stage, stageId);
         const data = await StageService.updateStage(stageId, req.body, companyId);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -117,6 +142,7 @@ export const deleteStage = async (req: AuthenticatedRequest, res: Response) => {
         const stageId = req.params.stageId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await checkPartOf(req, Stage, stageId);
         await StageService.deleteStage(stageId, companyId);
         return res.status(200).json({ success: true, message: 'Stage deleted successfully' });
     } catch (e: any) { return handleError(res, e); }
@@ -211,6 +237,7 @@ export const updateTemplate = async (req: AuthenticatedRequest, res: Response) =
         const templateId = req.params.templateId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await assertCan(req.user, 'EDIT', { type: 'TASK_TEMPLATE', id: templateId });
         const data = await TaskTemplateService.updateTemplate(templateId, req.body, companyId);
         return res.status(200).json({ success: true, data });
     } catch (e: any) { return handleError(res, e); }
@@ -222,6 +249,7 @@ export const deleteTemplate = async (req: AuthenticatedRequest, res: Response) =
         const templateId = req.params.templateId as string;
         if (!companyId) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
+        await assertCan(req.user, 'DELETE', { type: 'TASK_TEMPLATE', id: templateId });
         await TaskTemplateService.deleteTemplate(templateId, companyId);
         return res.status(200).json({ success: true, message: 'Template deleted successfully' });
     } catch (e: any) { return handleError(res, e); }

@@ -3,7 +3,7 @@ import { MeetingParticipant } from './models/meeting-participant.model';
 import { MeetingStatus, ParticipantResponseStatus } from './meeting.types';
 import { MeetingNotificationService } from './meeting-notification.service';
 import { jobStartupDelayMs } from '../../utils/background';
-import { withHeartbeat } from '../../utils/heartbeat';
+import { noteJobProblem, withHeartbeat } from '../../utils/heartbeat';
 
 let schedulerInterval: NodeJS.Timeout | null = null;
 
@@ -85,6 +85,7 @@ export class MeetingSchedulerJob {
                 }
             }
         } catch (error) {
+            noteJobProblem('MEETING_REMINDERS', error);
             console.error('[MeetingSchedulerJob] Error processing meeting reminders:', error);
         }
     }

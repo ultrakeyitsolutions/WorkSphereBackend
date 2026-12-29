@@ -2,6 +2,7 @@ import { PaymentWebhookEvent } from '../models/payment-webhook-event.model';
 import { PaymentAttempt } from '../models/payment-attempt.model';
 import { PaymentAttemptState } from '../models/payment-attempt.types';
 import { PaymentService } from '../services/payment.service';
+import { AutoPayService } from '../services/autopay.service';
 import { PaymentOutboxService } from '../services/payment-outbox.service';
 import { SuperAdminNotificationService } from '../../super-admin/notifications/super-admin-notification.service';
 
@@ -21,6 +22,16 @@ export class PaymentWebhookWorker {
 
         try {
             const { eventType, payload } = event;
+
+            if (eventType === 'token.cancelled' || eventType === 'token.rejected') {
+                const tokenId = payload?.payload?.token?.entity?.id;
+                if (tokenId) await AutoPayService.onMandateEnded(tokenId);
+                event.status = 'PROCESSED';
+                event.processedAt = new Date();
+                event.processingError = null;
+                await event.save();
+                return true;
+            }
 
             // Razorpay webhook payload format:
             // payload.payment?.entity or payload.order?.entity
@@ -51,6 +62,7 @@ export class PaymentWebhookWorker {
                 if (event.retryCount < 3) {
                     event.status = 'RECEIVED';
                     event.retryCount += 1;
+                    event.processingError = 'No payment with this reference here yet';
                     await event.save();
                     return false;
                 }

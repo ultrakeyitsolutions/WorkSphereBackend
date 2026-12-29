@@ -100,6 +100,9 @@ export class SubscriptionScheduledStopService {
                 effectiveDate: now,
                 metadata: { scheduled: !!opts.onlyIfDue },
             } as any).catch((err) => console.error('[ScheduledStop] entitlement sync failed:', err?.message));
+        } else {
+            // No actor to record: still invalidate every cache (PR 10L).
+            SubscriptionEntitlementSyncService.invalidate(companyId, 'SUBSCRIPTION_CANCELLED');
         }
 
         await this.notify(companyId, 'stopped', now).catch((err) =>

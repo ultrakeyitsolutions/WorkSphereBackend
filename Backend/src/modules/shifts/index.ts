@@ -7,3 +7,4 @@ export * from './work-schedule';
 export * from './shift.controller';
 export { default as shiftRoutes } from './shift.routes';
 export { default as shiftAssignmentRoutes } from './shift-assignment.routes';
+export { default as shiftChangeRequestRoutes } from './shift-change-request.routes';

@@ -112,6 +112,26 @@ router.use('/v1/members/attendance', authenticate, requireModuleAccess('attendan
 router.use('/member/attendance', authenticate, requireModuleAccess('attendance'), memberAttendanceRoutes);
 
 // ── Company & Member Routes (auth required) ──────────────────────────────────
+import { companySupportRoutes } from '../modules/support-tickets/support-ticket.routes';
+import { backupReportRoutes } from '../modules/super-admin/backups/backup.routes';
+router.use('/company/support-tickets', companySupportRoutes);
+router.use('/v1/company/support-tickets', companySupportRoutes);
+import { legalRoutes, publicLegalRoutes } from '../modules/legal/legal.routes';
+router.use('/legal', legalRoutes);
+import { companyIntegrationRoutes, externalApiRoutes } from '../modules/integrations/integration.routes';
+import { companySsoRoutes } from '../modules/auth/sso/sso.routes';
+router.use('/company/integrations', companyIntegrationRoutes);
+router.use('/v1/company/integrations', companyIntegrationRoutes);
+router.use('/company/sso', companySsoRoutes);
+router.use('/v1/company/sso', companySsoRoutes);
+// For other tools, with an API key instead of a sign-in
+router.use('/ext/v1', externalApiRoutes);
+router.use('/v1/legal', legalRoutes);
+router.use('/public/legal', publicLegalRoutes);
+router.use('/v1/public/legal', publicLegalRoutes);
+router.use('/public/backup-reports', backupReportRoutes);
+router.use('/v1/public/backup-reports', backupReportRoutes);
+
 router.use('/company', companyAdminRoutes);
 router.use('/company-admin', companyAdminRoutes);
 router.use('/companyadmin', companyAdminRoutes);
@@ -160,8 +180,9 @@ router.use('/v1/company/notification-preferences', notificationPreferenceRoutes)
 import attendanceRoutes from '../modules/attendance/attendance.routes';
 
 // ── Attendance Module (auth required) ─────────────────────────────────────────
-router.use('/attendance', authenticate, requireModuleAccess('attendance'), attendanceRoutes);
-router.use('/v1/attendance', authenticate, requireModuleAccess('attendance'), attendanceRoutes);
+// Sign-in and Module Access are checked inside the router (attendance-access.ts), alike for every path.
+router.use('/attendance', attendanceRoutes);
+router.use('/v1/attendance', attendanceRoutes);
 router.use('/admin/attendance', attendanceRoutes);
 router.use('/v1/admin/attendance', attendanceRoutes);
 
@@ -211,11 +232,69 @@ import managerRoutes from '../modules/manager/routes/manager.routes';
 import managerAdminRoutes from '../modules/manager/routes/manager-admin.routes';
 import teamRoutes from '../modules/teams/team.routes';
 
+import managerSelfRoutes from '../modules/manager/routes/manager-self.routes';
+// The screens ask here whether the workspace may open (no module gate in front: see the file).
+router.use('/manager-access', managerSelfRoutes);
+router.use('/v1/manager-access', managerSelfRoutes);
+
+import accessRoutes from '../modules/access-control/access.routes';
+// PR 8: capabilities for buttons without a resource list (public decisions only).
+router.use('/access', accessRoutes);
+router.use('/v1/access', accessRoutes);
+
 router.use('/manager', authenticate, requireModuleAccess('manager'), managerRoutes);
 router.use('/v1/manager', authenticate, requireModuleAccess('manager'), managerRoutes);
 
+import reportsRoutes from '../modules/manager/routes/reports.routes';
+router.use('/reports', reportsRoutes);
+router.use('/v1/reports', reportsRoutes);
+
 router.use('/teams', teamRoutes);
 router.use('/v1/teams', teamRoutes);
+
+// ── Departments (ORG 1, read-only; behind ORGANIZATION_FOUNDATION_MODE) ──────
+import departmentRoutes from '../modules/organization/department.routes';
+router.use('/departments', departmentRoutes);
+router.use('/v1/departments', departmentRoutes);
+
+// ── Organization permission policies (ORG 5; rule organization-permissions decides enforcement) ──
+import orgPermissionRoutes from '../modules/organization/permissions/org-permission.routes';
+router.use('/organization-permissions', orgPermissionRoutes);
+router.use('/v1/organization-permissions', orgPermissionRoutes);
+
+// ── Organization transfers and swaps (ORG 6; Company Admins, delegated capabilities when enforced) ──
+import orgTransferRoutes from '../modules/organization/transfers/org-transfer.routes';
+router.use('/organization-transfers', orgTransferRoutes);
+router.use('/v1/organization-transfers', orgTransferRoutes);
+// ORG 7: multiple department memberships
+import orgMembershipRoutes from '../modules/organization/memberships/membership.routes';
+router.use('/organization-memberships', orgMembershipRoutes);
+router.use('/v1/organization-memberships', orgMembershipRoutes);
+// ── Temporary delegation (ORG 8; rule organization-delegation, default off) ──
+import orgDelegationRoutes from '../modules/organization/delegations/delegation.routes';
+router.use('/organization-delegations', orgDelegationRoutes);
+router.use('/v1/organization-delegations', orgDelegationRoutes);
+// ── Approval workflows and requests (ORG 9; rule organization-approvals, default off) ──
+import orgApprovalRoutes from '../modules/organization/approvals/approval.routes';
+router.use('/organization-approvals', orgApprovalRoutes);
+router.use('/v1/organization-approvals', orgApprovalRoutes);
+// ── Interactive organization chart (ORG 10; read only, foundation-gated) ──
+import orgChartRoutes from '../modules/organization/chart/org-chart.routes';
+router.use('/organization-chart', orgChartRoutes);
+router.use('/v1/organization-chart', orgChartRoutes);
+// ── My Department / My Team (read only; the units a person leads) ──
+import unitRoutes from '../modules/organization/units/unit.routes';
+router.use('/organization-units', unitRoutes);
+router.use('/v1/organization-units', unitRoutes);
+// ── Permission simulator (ORG 11; read only, Company Admins, foundation-gated) ──
+import orgSimulatorRoutes from '../modules/organization/simulator/simulator.routes';
+router.use('/organization-simulator', orgSimulatorRoutes);
+router.use('/v1/organization-simulator', orgSimulatorRoutes);
+
+// ── Organization analytics, health and activity (ORG 12C/12D; read only, Company Admins, foundation-gated) ──
+import orgAnalyticsRoutes from '../modules/organization/analytics/org-analytics.routes';
+router.use('/organization-analytics', orgAnalyticsRoutes);
+router.use('/v1/organization-analytics', orgAnalyticsRoutes);
 
 router.use('/superadmin/managers', managerAdminRoutes);
 router.use('/v1/superadmin/managers', managerAdminRoutes);

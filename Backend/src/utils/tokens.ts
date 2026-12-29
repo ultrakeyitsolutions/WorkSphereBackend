@@ -33,7 +33,7 @@ export interface TokenPayload {
 const ALGORITHMS: jwt.Algorithm[] = ['HS256'];
 
 /** Lifetime of a file stream token (STREAM_TOKEN_TTL_MINUTES, default 30). */
-const streamTokenTtlSeconds = () => Math.max(60, (Number(process.env.STREAM_TOKEN_TTL_MINUTES) || 30) * 60);
+export const streamTokenTtlSeconds = () => Math.max(60, (Number(process.env.STREAM_TOKEN_TTL_MINUTES) || 30) * 60);
 
 /** Remove JWT bookkeeping claims so a payload taken from a decoded token can be re-signed. */
 const stripClaims = (payload: TokenPayload & { iat?: number; exp?: number; nbf?: number }) => {
@@ -41,9 +41,11 @@ const stripClaims = (payload: TokenPayload & { iat?: number; exp?: number; nbf?:
     return rest;
 };
 
+/** Access token lifetime. */
+export const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 export const generateAccessToken = (payload: TokenPayload): string => {
-    return jwt.sign(payload, env.JWT_ACCESS_SECRET, { expiresIn: '15m', algorithm: 'HS256' });
+    return jwt.sign(payload, env.JWT_ACCESS_SECRET, { expiresIn: ACCESS_TOKEN_TTL_MS / 1000, algorithm: 'HS256' });
 };
 
 export const generateRefreshToken = (payload: TokenPayload): string => {

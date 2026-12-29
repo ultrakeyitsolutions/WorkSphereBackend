@@ -19,6 +19,13 @@ interface PublicPlanFeature {
 import { colorStringSchema } from '../white-label/white-label.schema';
 import { validateSubdomain } from '../../../utils/tenant-url.util';
 import { sendSuccess, sendError } from '../../../utils/response';
+import { env } from '../../../config/env';
+import { AppError } from '../../../utils/AppError';
+import { catchAsync } from '../../../utils/catchAsync';
+import { parseBody } from '../shared/parse-body';
+import { LegalService } from '../../legal/legal.service';
+import { User } from '../../users/user.model';
+import { SignupService } from '../signups/signup.service';
 import { RedisRateLimitStore } from '../../../middleware/redis-rate-limit.store';
 
 /**
@@ -79,7 +86,31 @@ const publicCompanyRegisterSchema = z.object({
     adminName: z.string().trim().min(2, { message: 'Admin name must be at least 2 characters' }).max(100),
     adminEmail: z.string().trim().email({ message: 'Admin email must be a valid email address' }).toLowerCase(),
     adminPassword: z.string().min(8, { message: 'Password must be at least 8 characters' }),
+    /** Needed while the platform checks email addresses (GET /signup-status). */
+    emailCode: z.string().trim().max(10).optional(),
+    /** The terms and privacy versions shown on the form. Without them people are asked after signing in. */
+    acceptedDocuments: z.array(z.string().regex(/^[a-f0-9]{24}$/i)).max(5).optional(),
 });
+
+const emailCodeLimiter = rateLimit({
+    store: new RedisRateLimitStore('signup-email-code'),
+    passOnStoreError: true,
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { success: false, message: 'Too many codes were requested. Please try again later.' },
+});
+
+/** GET /signup-status: is signup open, and does the email address have to be confirmed? */
+router.get('/signup-status', availabilityLimiter, (_req: Request, res: Response) => sendSuccess(res, 'Signup status', SignupService.status()));
+
+/** POST /email-code { email }: sends the code that `register` asks for. */
+router.post('/email-code', emailCodeLimiter, catchAsync(async (req: Request, res: Response) => {
+    const { email } = parseBody(z.object({ email: z.string().trim().email('Enter a valid email address').max(254) }), req.body);
+    await SignupService.sendCode(email);
+    return sendSuccess(res, 'We sent you a code', null);
+}));
 
 /**
  * GET /api/v1/public/companies/subdomain-availability?subdomain=acme[&companyName=..]
@@ -159,6 +190,9 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
 
     try {
         const d = parsed.data;
+        SignupService.assertOpen();
+        await SignupService.checkCode(d.adminEmail, d.emailCode);
+        const needsApproval = env.SIGNUP_MODE === 'APPROVAL';
         const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key']) as string | undefined;
 
         const result = await CompanyService.createWithAdmin(
@@ -170,7 +204,8 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
                 companyDomain: d.companyDomain || undefined,
                 companyEmail: d.companyEmail || d.adminEmail,
                 companyPhone: d.companyPhone || undefined,
-                status: 'ACTIVE',
+                status: needsApproval ? 'INACTIVE' : 'ACTIVE',
+                ...(needsApproval ? { signupStatus: 'PENDING' as const } : {}),
                 whiteLabelEnabled: d.whiteLabelEnabled ?? true,
                 displayName: d.displayName || d.companyName,
                 appTitle: d.appTitle || d.companyName,
@@ -184,13 +219,23 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
             idempotencyKey
         );
 
+        await SignupService.finished(d.adminEmail);
+        if (d.acceptedDocuments?.length) {
+            const admin = await User.findOne({ email: d.adminEmail }).select('_id companyId').lean();
+            // A version replaced a moment ago: the new one is asked for after signing in.
+            if (admin) await LegalService.accept(String(admin._id), d.acceptedDocuments, String(admin.companyId), req).catch(() => {});
+        }
+
         return sendSuccess(
             res,
-            'Company workspace registered successfully',
-            result,
+            needsApproval ? 'Your signup was received' : 'Company workspace registered successfully',
+            { ...result, awaitingApproval: needsApproval },
             201
         );
     } catch (error: any) {
+        if (error instanceof AppError) {
+            return sendError(res, error.message, error.statusCode, undefined, error.errors?.code);
+        }
         if (error.statusCode === 400) {
             return sendError(res, error.message, 400);
         }

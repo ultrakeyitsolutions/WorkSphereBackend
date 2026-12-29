@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../../auth/auth.types';
 import { CompanyService } from './company.service';
+import { catchAsync } from '../../../utils/catchAsync';
 import { createCompanySchema, editCompanySchema, suspendCompanySchema, companyAdminPasswordResetSchema, billingDiscountSettingsSchema } from './company.schema';
 import { sendSuccess, sendError } from '../../../utils/response';
 
@@ -196,6 +197,12 @@ export class CompanyController {
             return sendError(res, error.message || 'Failed to delete company', 500);
         }
     }
+
+    /** POST /api/super-admin/companies/:companyId/restore: undoes a delete. */
+    static restore = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const company = await CompanyService.restoreCompany(String(req.params.companyId), req.user?.userId || '');
+        sendSuccess(res, `${company.name} was restored`, { company });
+    });
 
     /**
      * POST /api/super-admin/companies/:companyId/admin/reset-password

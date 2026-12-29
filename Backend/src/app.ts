@@ -8,12 +8,16 @@ import routes from './routes';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware';
 import { friendlyErrorResponses } from './middleware/friendly-error-response.middleware';
 import { captureServerErrors } from './modules/super-admin/system-health/server-error-log';
+import { trustProxySetting } from './utils/client-ip';
 import { env } from './config/env';
 import { logger } from './config/logger';
 import { healthHandler } from './utils/health';
 import { resolveTenantContext } from './middleware/tenant.middleware';
 import { corsOriginCallback } from './utils/cors-origin.util';
 import { sanitizeInput } from './middleware/sanitize-input.middleware';
+import { maintenanceGuard } from './middleware/maintenance.middleware';
+import { PlatformSettingsService } from './modules/super-admin/platform-settings/platform-settings.service';
+import { accessContextMiddleware } from './modules/access-control/access-context';
 
 const app = express();
 
@@ -22,9 +26,6 @@ const redactUrlToken = (url?: string) =>
     typeof url === 'string' ? url.replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]') : url;
 
 // Trust reverse proxy (Nginx / Hostinger / Vercel) for correct client IP detection in rate limiting
-const trustProxySetting = env.TRUST_PROXY !== undefined
-    ? (!isNaN(Number(env.TRUST_PROXY)) ? Number(env.TRUST_PROXY) : env.TRUST_PROXY)
-    : 1;
 app.set('trust proxy', trustProxySetting);
 
 // Security Middlewares
@@ -87,10 +88,20 @@ const corsOptions: cors.CorsOptions = {
         'Content-Length',
         'Content-Type',
         'Content-Disposition',
+        'X-Maintenance',
     ],
     optionsSuccessStatus: 200,
 };
 app.use(cors(corsOptions));
+
+// Blocked addresses (Super Admin → Settings) get nothing but the health check
+app.use((req, res, next) => {
+    if (req.path === '/health' || !PlatformSettingsService.ipBlocked(req.ip)) return next();
+    res.status(403).json({ success: false, code: 'IP_BLOCKED', message: 'Access from your network is blocked.' });
+});
+
+// Maintenance mode: changes are paused, reading goes on
+app.use(maintenanceGuard);
 
 // Every error response gets a user-friendly message; raw system errors and
 // stack traces never reach the client. Registered before the body parsers so
@@ -119,12 +130,20 @@ if (env.NODE_ENV === 'production') {
 // Root health check endpoint
 app.get('/health', healthHandler);
 
+// Maintenance notice, also for the sign-in page
+app.get(['/api/public/platform-status', '/api/v1/public/platform-status'], (_req, res) => {
+    res.json({ success: true, message: 'Platform status', data: { maintenance: PlatformSettingsService.maintenance(), appName: env.APP_NAME || null, supportEmail: env.SUPPORT_EMAIL || null, graceDays: env.SUBSCRIPTION_GRACE_DAYS } });
+});
+
 // Mounted Routes
 // Tenant resolution from the request host ({slug}.<platform>) runs before every
 // route: unknown subdomains → 404, suspended companies → 403 (inert until
 // TENANT_SUBDOMAINS_ENABLED=true).
 // Record 5xx responses for Super Admin → System Health → Recent errors
 app.use(captureServerErrors);
+// One authorization context per request (PR 8J): lookups reused within the request while rule
+// access-engine is on; nothing is kept between requests.
+app.use(accessContextMiddleware);
 app.use('/api', resolveTenantContext, routes);
 // Older clients still call /public/api (same routes). Set PUBLIC_API_ALIAS=false
 // once none do, so only /api has to be covered by proxy/WAF rules.

@@ -1,4 +1,5 @@
 import { ITimeTracking, IntervalType, TrackingState } from '../task-tracking/time-tracking.model';
+import { breakPhrase, isOverLimit, PairedBreak, toMinutes } from '../attendance/breaks/break.rules';
 import { ITaskActivity, ActivityType } from '../task-activities/task-activity.model';
 import {
     ProductivityMetrics,
@@ -37,6 +38,8 @@ export interface DayAttendance {
     scheduledMinutes: number | null;
     /** Times were changed by an admin (attendance adjustment) */
     isEdited?: boolean;
+    /** Breaks taken during the day (Take break → Resume work) */
+    breaks?: PairedBreak[];
 }
 
 /** One calendar day in the company timezone, as UTC instants. */
@@ -44,6 +47,17 @@ export interface DayWindow {
     date: string;       // YYYY-MM-DD (company timezone)
     start: Date;        // local 00:00:00.000
     end: Date;          // local 23:59:59.999
+}
+
+type BreakSpan = Pick<PairedBreak, 'startedAt' | 'endedAt'>;
+
+/** Milliseconds of [from, to] that are not inside a break (breaks of one person never overlap). */
+function msOutsideBreaks(from: number, to: number, breaks: BreakSpan[], now: Date): number {
+    if (to <= from) return 0;
+    const inside = breaks.reduce(
+        (sum, b) => sum + Math.max(0, Math.min((b.endedAt ?? now).getTime(), to) - Math.max(b.startedAt.getTime(), from)), 0
+    );
+    return Math.max(0, to - from - inside);
 }
 
 // ─── TimesheetCalculatorService ──────────────────────────────────────────────
@@ -67,12 +81,14 @@ export class TimesheetCalculatorService {
      * Each interval is clipped to the window, so a session that crosses midnight is split
      * between days and is never counted twice. An open interval runs until "now" only while
      * its session is still active; for a finished session it ends at the session's end.
+     * Time inside `breaks` is left out: it is counted once, as break time.
      */
     static clippedIntervalMs(
         sessions: ITimeTracking[],
         from: Date,
         to: Date,
-        now: Date
+        now: Date,
+        breaks: BreakSpan[] = []
     ): { workMs: number; breakMs: number } {
         const winStart = from.getTime();
         const winEnd = Math.min(to.getTime(), now.getTime());
@@ -89,7 +105,7 @@ export class TimesheetCalculatorService {
                 else if (isActive) end = now.getTime();
                 else end = session.endedAt ? new Date(session.endedAt).getTime() : start;
 
-                const overlap = Math.max(0, Math.min(end, winEnd) - Math.max(start, winStart));
+                const overlap = msOutsideBreaks(Math.max(start, winStart), Math.min(end, winEnd), breaks, now);
                 if (overlap <= 0) continue;
                 if (interval.type === IntervalType.WORK) workMs += overlap;
                 else breakMs += overlap; // BREAK and HOLD
@@ -102,15 +118,15 @@ export class TimesheetCalculatorService {
      * Metrics for one user on one calendar day.
      *
      *   productionHours = WORK intervals inside the day
-     *   breakHours      = BREAK + HOLD intervals inside the day
+     *   breakHours      = breaks taken that day + BREAK / HOLD timer intervals outside those breaks
      *   totalWorkHours  = time present that day:
      *                       checked out           → attendance worked minutes (or check-out − check-in)
-     *                       still checked in today → now − check-in
+     *                       still checked in today → now − check-in − breaks so far
      *                       never checked out (past day) → tracked time only (flagged as an anomaly)
-     *                       no attendance          → tracked time (production + break)
-     *                     and never less than production + break.
-     *                     With a project filter: production + break on that project only.
-     *   idleHours       = totalWorkHours − production − break
+     *                       no attendance          → tracked time (production + timer pauses)
+     *                     and never less than production + timer pauses. Breaks are never part of it.
+     *                     With a project filter: production + timer pauses on that project only.
+     *   idleHours       = totalWorkHours − production − timer pauses
      *   overtimeHours   = totalWorkHours − scheduled shift hours (default 8h); 0 with a project filter
      *   productivityScore = production / totalWorkHours × 100
      */
@@ -119,10 +135,12 @@ export class TimesheetCalculatorService {
         sessions: ITimeTracking[],
         day: DayWindow,
         now: Date = new Date(),
-        isProjectFiltered: boolean = false
+        isProjectFiltered: boolean = false,
+        breaks: BreakSpan[] = attendance?.breaks || []
     ): ProductivityMetrics {
-        const { workMs, breakMs } = TimesheetCalculatorService.clippedIntervalMs(sessions, day.start, day.end, now);
-        const trackedMs = workMs + breakMs;
+        const { workMs, breakMs: pausedMs } = TimesheetCalculatorService.clippedIntervalMs(sessions, day.start, day.end, now, breaks);
+        const trackedMs = workMs + pausedMs;
+        let takenBreakMs = 0;
 
         let presentMs = trackedMs;
         let regularHours = DEFAULT_REGULAR_HOURS;
@@ -132,17 +150,23 @@ export class TimesheetCalculatorService {
                 regularHours = attendance.scheduledMinutes / 60;
             }
             const inMs = attendance.checkIn.getTime();
+            const isOpenDay = !attendance.checkOut && day.end.getTime() >= now.getTime();
+            const until = attendance.checkOut ?? (isOpenDay ? now : null);
+            for (const b of attendance.breaks || []) {
+                const end = Math.min((b.endedAt ?? until ?? b.startedAt).getTime(), (until ?? b.endedAt ?? b.startedAt).getTime());
+                takenBreakMs += Math.max(0, end - Math.max(b.startedAt.getTime(), inMs));
+            }
             if (attendance.checkOut) {
-                const windowMs = Math.max(0, attendance.checkOut.getTime() - inMs);
+                const windowMs = Math.max(0, attendance.checkOut.getTime() - inMs - takenBreakMs);
                 presentMs = attendance.workedMinutes > 0 ? attendance.workedMinutes * 60_000 : windowMs;
-            } else if (day.end.getTime() >= now.getTime()) {
-                presentMs = Math.max(0, now.getTime() - inMs);
+            } else if (isOpenDay) {
+                presentMs = Math.max(0, now.getTime() - inMs - takenBreakMs);
             }
             presentMs = Math.max(presentMs, trackedMs);
         }
 
         const productionHours = TimesheetCalculatorService.msToHours(workMs);
-        const breakHours      = TimesheetCalculatorService.msToHours(breakMs);
+        const breakHours      = TimesheetCalculatorService.msToHours(pausedMs + takenBreakMs);
         const totalWorkHours  = TimesheetCalculatorService.msToHours(presentMs);
         const idleHours       = TimesheetCalculatorService.msToHours(Math.max(0, presentMs - trackedMs));
         const overtimeHours   = isProjectFiltered
@@ -242,7 +266,21 @@ export class TimesheetCalculatorService {
             });
         }
 
-        // ── LONG_BREAK: a single BREAK / HOLD interval inside this day longer than 60 minutes ──
+        // ── LONG_BREAK: a break longer than the company allows, or a single BREAK / HOLD timer
+        //    interval (outside those breaks) longer than 60 minutes ──
+        const taken = attendance?.breaks || [];
+        for (const b of isProjectFiltered ? [] : taken) {
+            const ms = (b.endedAt ?? attendance?.checkOut ?? (now <= day.end ? now : b.startedAt)).getTime() - b.startedAt.getTime();
+            if (!isOverLimit({ ms, limitMinutes: b.limitMinutes })) continue;
+            anomalies.push({
+                type: AnomalyType.LONG_BREAK,
+                severity: AnomalySeverity.MEDIUM,
+                title: 'Long break',
+                description: `Took ${breakPhrase(b.type)} of ${toMinutes(ms)} minutes (the limit is ${b.limitMinutes}).`,
+                timestamp: b.startedAt.toISOString(),
+                duration: TimesheetCalculatorService.msToHours(ms)
+            });
+        }
         const LONG_BREAK_THRESHOLD_MS = 60 * 60 * 1000;
         const dayStart = day.start.getTime();
         const dayEnd = Math.min(day.end.getTime(), now.getTime());
@@ -254,7 +292,7 @@ export class TimesheetCalculatorService {
                 const end = interval.endedAt
                     ? new Date(interval.endedAt).getTime()
                     : isActive ? now.getTime() : (session.endedAt ? new Date(session.endedAt).getTime() : start);
-                const durationMs = Math.min(end, dayEnd) - Math.max(start, dayStart);
+                const durationMs = msOutsideBreaks(Math.max(start, dayStart), Math.min(end, dayEnd), taken, now);
                 if (durationMs > LONG_BREAK_THRESHOLD_MS) {
                     const durationHours = TimesheetCalculatorService.msToHours(durationMs);
                     anomalies.push({
@@ -370,6 +408,15 @@ export class TimesheetCalculatorService {
                     kind: 'CHECK_OUT',
                     title: 'Checked out',
                     description: ''
+                });
+            }
+        }
+        for (const b of attendance?.breaks || []) {
+            entries.push({ timestamp: b.startedAt.toISOString(), kind: 'BREAK_START', title: `Started ${breakPhrase(b.type)}`, description: '' });
+            if (b.endedAt) {
+                entries.push({
+                    timestamp: b.endedAt.toISOString(), kind: 'BREAK_END',
+                    title: b.closedBy === 'CHECK_OUT' ? 'Break ended by check-out' : 'Resumed work', description: `${toMinutes(b.ms)} minutes`
                 });
             }
         }

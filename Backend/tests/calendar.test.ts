@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { queryOf } from './helpers/membership-mocks';
 import request from 'supertest';
 import { Types } from 'mongoose';
 import { app } from '../src/app';
@@ -280,17 +281,15 @@ describe('Calendar & Meeting Invitation API', () => {
         mocks.currentUserRole = 'COMPANY_ADMIN';
         mocks.currentUserId = USER_ID;
 
-        // Default chainable mocks
-        mocks.userFindById.mockReturnValue({
-            select: vi.fn().mockReturnValue({
-                lean: vi.fn().mockResolvedValue({
-                    _id: new Types.ObjectId(USER_ID),
-                    name: 'Manohar',
-                    email: 'manohar@worksphere.com',
-                    role: { name: 'Admin' },
-                }),
-            }),
-        });
+        // Default chainable mocks. The session's account: an admin of the session's company
+        // (also read by the access checks, which ask for `.populate`).
+        mocks.userFindById.mockReturnValue(queryOf({
+            _id: new Types.ObjectId(USER_ID),
+            name: 'Manohar',
+            email: 'manohar@worksphere.com',
+            companyId: new Types.ObjectId(COMPANY_ID),
+            role: { name: 'Admin' },
+        }));
 
         const mockEncryptedToken = encrypt('mock_access_token_123');
         mocks.companyCalendarConfigFindOne.mockReturnValue({

@@ -3,6 +3,15 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { ChatService } from './chat.service';
 import { sendSuccess, sendError } from '../../utils/response';
 import { getSocketServer } from '../../sockets/socket-server';
+import { AppError } from '../../utils/AppError';
+import { asHttpError } from './conversation-access';
+import { deliverMessage, emitToConversation, isOrganizationChat } from './chat-delivery';
+
+/** A refusal that comes with its own status and words; null for anything else. */
+const refusal = (res: Response, error: unknown): Response | null => {
+    const known = asHttpError(error);
+    return known instanceof AppError ? sendError(res, known.message, known.statusCode, known.errors) : null;
+};
 
 export class ChatController {
     /**
@@ -127,7 +136,7 @@ export class ChatController {
             if (error.message === 'FORBIDDEN_CONVERSATION_ACCESS') {
                 return sendError(res, 'You are not a participant in this conversation', 403);
             }
-            return sendError(res, error.message || 'Failed to retrieve messages', 500);
+            return refusal(res, error) ?? sendError(res, error.message || 'Failed to retrieve messages', 500);
         }
     }
 
@@ -161,7 +170,9 @@ export class ChatController {
             });
 
             // If not duplicate, broadcast over Socket.IO to other participants
-            if (!result.isDuplicate) {
+            if (!result.isDuplicate && isOrganizationChat(result.conversation)) {
+                await deliverMessage(getSocketServer(), result, userId);
+            } else if (!result.isDuplicate) {
                 const io = getSocketServer();
                 if (io) {
                     const broadcastTarget = result.otherUserId
@@ -202,7 +213,7 @@ export class ChatController {
             if (error.message === 'INVALID_REPLY_TO') {
                 return sendError(res, 'The message you replied to is not in this conversation', 400);
             }
-            return sendError(res, error.message || 'Failed to send message', 500);
+            return refusal(res, error) ?? sendError(res, error.message || 'Failed to send message', 500);
         }
     }
 
@@ -217,13 +228,15 @@ export class ChatController {
                 return sendError(res, 'Unauthorized context', 401);
             }
 
-            const result = await ChatService.setReaction(req.params.messageId as string, req.body?.emoji ?? null, {
+            const { conversation, ...result } = await ChatService.setReaction(req.params.messageId as string, req.body?.emoji ?? null, {
                 userId,
                 companyId,
             });
 
             const io = getSocketServer();
-            if (io) {
+            if (isOrganizationChat(conversation)) {
+                await emitToConversation(io, conversation, 'message_reaction', result);
+            } else if (io) {
                 io.to(`conversation:${result.conversationId}`).emit('message_reaction', result);
             }
 
@@ -235,7 +248,7 @@ export class ChatController {
             if (error.message === 'FORBIDDEN_CONVERSATION_ACCESS') {
                 return sendError(res, 'You are not part of this conversation', 403);
             }
-            return sendError(res, error.message || 'Failed to update reaction', 500);
+            return refusal(res, error) ?? sendError(res, error.message || 'Failed to update reaction', 500);
         }
     }
 
@@ -251,19 +264,22 @@ export class ChatController {
                 return sendError(res, 'Unauthorized context', 401);
             }
 
-            const deletedMessage = await ChatService.deleteMessage(req.params.messageId as string, {
+            const { message: deletedMessage, conversation } = await ChatService.deleteMessage(req.params.messageId as string, {
                 userId,
                 companyId,
             });
 
             // Emit real-time notification to conversation room
             const io = getSocketServer();
-            if (io) {
-                io.to(`conversation:${deletedMessage.conversationId}`).emit('message_deleted', {
-                    messageId: deletedMessage._id,
-                    conversationId: deletedMessage.conversationId,
-                    deletedAt: deletedMessage.deletedAt,
-                });
+            const deletion = {
+                messageId: deletedMessage._id,
+                conversationId: deletedMessage.conversationId,
+                deletedAt: deletedMessage.deletedAt,
+            };
+            if (isOrganizationChat(conversation)) {
+                await emitToConversation(io, conversation, 'message_deleted', deletion);
+            } else if (io) {
+                io.to(`conversation:${deletedMessage.conversationId}`).emit('message_deleted', deletion);
             }
 
             return sendSuccess(res, 'Message deleted successfully', {
@@ -280,7 +296,7 @@ export class ChatController {
             ) {
                 return sendError(res, 'You are not authorized to delete this message', 403);
             }
-            return sendError(res, error.message || 'Failed to delete message', 500);
+            return refusal(res, error) ?? sendError(res, error.message || 'Failed to delete message', 500);
         }
     }
 }

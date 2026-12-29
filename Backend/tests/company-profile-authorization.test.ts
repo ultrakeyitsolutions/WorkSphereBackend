@@ -6,6 +6,8 @@ import { User } from '../src/modules/users/user.model';
 import { Company } from '../src/modules/super-admin/companies/company.model';
 import { CompanyProfileService } from '../src/modules/companyadmin/profile/company-profile.service';
 import { generateAccessToken } from '../src/utils/tokens';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 
 vi.mock('../src/modules/audit-logs/audit-log.model', () => ({
     AuditLog: { create: vi.fn().mockResolvedValue({}) },
@@ -25,6 +27,7 @@ function asRole(role: string) {
             role: { name: role },
         }),
     } as any);
+    mockCompanyMembers(CompanyMember);
     return generateAccessToken({ userId, email: 'person@acme.test', role, companyId });
 }
 

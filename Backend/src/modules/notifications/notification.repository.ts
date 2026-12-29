@@ -64,7 +64,8 @@ export class NotificationRepository {
         companyId: string,
         pageVal = 1,
         limitVal = 20,
-        isRead?: boolean
+        isRead?: boolean,
+        type?: string
     ): Promise<{ notifications: INotification[]; total: number; page: number; limit: number; pages: number; unreadCount: number }> {
         const page = Math.max(1, pageVal);
         const limit = Math.min(100, Math.max(1, limitVal));
@@ -75,9 +76,9 @@ export class NotificationRepository {
             companyId: new Types.ObjectId(companyId),
             inInbox: { $ne: false },
         };
-        // Optional read/unread filter (drives the "Unread" / "Read" tabs); total and
+        // Optional type filter, and read/unread filter (drives the "Unread" / "Read" tabs); total and
         // pages describe the filtered list, unreadCount is always the overall count.
-        const listQuery = typeof isRead === 'boolean' ? { ...query, isRead } : query;
+        const listQuery = { ...query, ...(typeof isRead === 'boolean' ? { isRead } : {}), ...(type ? { type } : {}) };
 
         const [notifications, total, unreadCount] = await Promise.all([
             Notification.find(listQuery)

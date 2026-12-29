@@ -1,7 +1,10 @@
 import { Types } from 'mongoose';
 import { TaskAttachment, AttachmentType } from './task-attachment.model';
 import { Task } from '../tasks/task.model';
+import { TaskBug } from '../task-bugs/task-bug.model';
 import { StorageConfigurationService } from '../super-admin/storage/storage-config.service';
+import { TaskAccessService } from '../access-control/task-access.service';
+import { fileIdsByStorageKey, isLocalOnlyUrl } from '../files/file-links';
 
 export class TaskAttachmentService {
     private static async findTask(taskId: string, companyId: string) {
@@ -21,7 +24,7 @@ export class TaskAttachmentService {
         });
     }
 
-    public static async formatAttachment(att: any): Promise<any> {
+    public static async formatAttachment(att: any, fileIds?: Map<string, string>): Promise<any> {
         if (!att) return null;
         const doc = att.toObject ? att.toObject({ virtuals: true }) : att;
         const uploadedByDoc = doc.uploadedBy;
@@ -56,14 +59,23 @@ export class TaskAttachmentService {
         const rawTaskId = doc.taskId;
         const taskIdStr = rawTaskId ? (rawTaskId._id ? rawTaskId._id.toString() : rawTaskId.toString()) : null;
 
-        const rawUrl = doc.url || doc.filePath || '';
-        const secureUrl = doc.storageKey
+        let fileId: string | null = doc.fileId ? String(doc.fileId) : null;
+        if (!fileId && doc.storageKey) {
+            fileId = (fileIds ?? await fileIdsByStorageKey(doc.companyId, [doc.storageKey])).get(String(doc.storageKey)) ?? null;
+        }
+
+        // Saved after a failed upload: the link only worked in that person's browser tab.
+        const neverUploaded = !fileId && isLocalOnlyUrl(doc.url || doc.filePath);
+        const rawUrl = neverUploaded ? '' : (doc.url || doc.filePath || '');
+        const secureUrl = neverUploaded ? '' : doc.storageKey
             ? await StorageConfigurationService.signUrl(doc.storageKey)
             : (rawUrl ? await StorageConfigurationService.signUrl(rawUrl) : '');
 
         return {
             id: doc._id ? doc._id.toString() : (doc.id || ''),
             _id: doc._id,
+            fileId,
+            bugId: doc.bugId ? String(doc.bugId) : null,
             taskId: taskIdStr,
             fileName: doc.fileName,
             filePath: secureUrl || rawUrl,
@@ -90,6 +102,11 @@ export class TaskAttachmentService {
         if (!task) {
             throw new Error('TASK_NOT_FOUND');
         }
+        await TaskAccessService.check({ userId, companyId }, TaskAccessService.forTask(task), 'CONTRIBUTE', true, 'You do not have permission to attach files to this task');
+
+        // Evidence for a bug of this task.
+        const bugId = data.bugId && Types.ObjectId.isValid(data.bugId) && await TaskBug.exists({ _id: data.bugId, taskId: task._id, companyId })
+            ? new Types.ObjectId(data.bugId) : null;
 
         const filePath = data.filePath || data.url || '';
         const url = data.url || data.filePath || '';
@@ -126,6 +143,8 @@ export class TaskAttachmentService {
             fileName: data.fileName,
             originalName,
             storageKey,
+            bugId,
+            fileId: data.fileId && Types.ObjectId.isValid(data.fileId) ? new Types.ObjectId(data.fileId) : null,
             url,
             filePath,
             fileType,
@@ -167,11 +186,12 @@ export class TaskAttachmentService {
         return await this.formatAttachment(created);
     }
 
-    static async getAttachments(taskId: string, companyId: string) {
+    static async getAttachments(taskId: string, companyId: string, userId?: string) {
         const task = await this.findTask(taskId, companyId);
         if (!task) {
             throw new Error('TASK_NOT_FOUND');
         }
+        if (userId) await TaskAccessService.check({ userId, companyId }, TaskAccessService.forTask(task), 'VIEW', true, "You're not a member of this task's project.");
 
         const attachments = await TaskAttachment.find({
             $or: [
@@ -184,10 +204,11 @@ export class TaskAttachmentService {
             .populate('uploadedBy', 'id name email avatar role')
             .exec();
 
-        return Promise.all(attachments.map(att => this.formatAttachment(att)));
+        const fileIds = await fileIdsByStorageKey(companyId, attachments.filter((a) => !a.fileId).map((a) => a.storageKey));
+        return Promise.all(attachments.map(att => this.formatAttachment(att, fileIds)));
     }
 
-    static async deleteAttachment(attachmentId: string, companyId: string, _userId?: string, _role?: string) {
+    static async deleteAttachment(attachmentId: string, companyId: string, userId?: string, _role?: string) {
         let attachment = null;
         if (Types.ObjectId.isValid(attachmentId)) {
             attachment = await TaskAttachment.findOne({ _id: attachmentId, companyId });
@@ -202,6 +223,20 @@ export class TaskAttachmentService {
             });
         }
         if (!attachment) throw new Error('ATTACHMENT_NOT_FOUND');
+        // Its uploader, or someone who may edit the task (rule: task-write).
+        const found = attachment;
+        if (userId) {
+            await TaskAccessService.check(
+                { userId, companyId },
+                async () => {
+                    const target = await TaskAccessService.loadTask(found.taskId);
+                    return target ? { ...target, authorId: (found as any).uploadedBy } : null;
+                },
+                'REMOVE_OWN',
+                true,
+                'You do not have permission to remove this attachment'
+            );
+        }
 
         await TaskAttachment.deleteOne({ _id: attachment._id });
 

@@ -1,5 +1,6 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
+import { clientIp } from '../utils/client-ip';
 import { verifyAccessToken } from '../utils/tokens';
 import { TokenRevocationService } from '../services/token-revocation.service';
 import { SuperAdminStatusService } from '../services/super-admin-status.service';
@@ -9,6 +10,10 @@ import { TenantResolverService } from '../services/tenant-resolver.service';
 import { User } from '../modules/users/user.model';
 import { Company } from '../modules/super-admin/companies/company.model';
 import CompanyMember from '../modules/companyadmin/invitations/company-member.model';
+import { CompanyActorService } from '../modules/access-control/actor.service';
+import { env } from '../config/env';
+import { platformRoleOf } from '../modules/super-admin/team/platform-access';
+import { PlatformSettingsService } from '../modules/super-admin/platform-settings/platform-settings.service';
 import { PresenceService } from './presence.service';
 import { registerChatHandlers } from '../modules/chat/chat.socket';
 import { registerCallHandlers } from '../modules/calls/call.socket';
@@ -34,6 +39,31 @@ export const getSocketServer = (): Server | null => {
  * the meantime are disconnected — whichever code path made the change.
  */
 const socketRecheckMs = () => Math.max(1, Number(process.env.SOCKET_RECHECK_MINUTES) || 5) * 60_000;
+
+/**
+ * Applies the role the user holds in the socket's company now (rule: company-role).
+ * When it changed, the monitoring rooms are left; the client may ask to join again.
+ * Returns false when the user no longer has access to the company.
+ */
+async function refreshSocketRole(socket: Socket, user: any): Promise<boolean> {
+    if (!user.companyId || user.role === 'SUPER_ADMIN') return true;
+    let current;
+    try {
+        current = await CompanyActorService.roleForId(String(user.userId), String(user.companyId), user.role);
+    } catch {
+        return true; // a failed lookup must not disconnect everyone; the next re-check tries again
+    }
+    if (current.allowed && current.role !== user.role) {
+        user.role = current.role;
+        socket.data.monitoringAccess = undefined;
+        for (const room of [...socket.rooms]) {
+            if (room === `company:${user.companyId}:monitoring` || room.startsWith(`company:${user.companyId}:employee:`)) {
+                socket.leave(room);
+            }
+        }
+    }
+    return current.allowed;
+}
 
 export async function recheckConnectedSockets(io: Server): Promise<number> {
     const sockets = Array.from(io.of('/').sockets.values());
@@ -72,7 +102,7 @@ export async function recheckConnectedSockets(io: Server): Promise<number> {
         const allowed =
             userOk.get(String(u.userId)) === true &&
             (!u.companyId || u.role === 'SUPER_ADMIN' || companyOk.get(String(u.companyId)) === true);
-        if (!allowed) {
+        if (!allowed || !(await refreshSocketRole(s, u))) {
             s.emit('session:revoked', { reason: 'ACCOUNT_INACTIVE' });
             s.disconnect(true);
             dropped++;
@@ -97,6 +127,9 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
     // ─── Socket Authentication Middleware ───────────────────────────────────────
     io.use(async (socket: Socket, next) => {
         try {
+            const ip = clientIp(socket.request);
+            if (PlatformSettingsService.ipBlocked(ip)) return next(new Error('Authentication error: Access from your network is blocked.'));
+
             // Extract token from handshake auth or authorization header
             let token = socket.handshake.auth?.token;
             if (!token && socket.handshake.headers?.authorization) {
@@ -136,9 +169,17 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
 
             // Super Admin: the account must still exist and be active.
             if (decoded.role === 'SUPER_ADMIN') {
-                if (!(await SuperAdminStatusService.isActive(decoded.userId))) {
+                if (!PlatformSettingsService.superAdminIpAllowed(ip)) {
+                    return next(new Error('Authentication error: Not an approved network.'));
+                }
+                const staff = await SuperAdminStatusService.getActive(decoded.userId);
+                if (!staff) {
                     return next(new Error('Authentication error: User account is suspended or inactive.'));
                 }
+                if (staff.mustChangePassword || (env.SUPER_ADMIN_MFA_REQUIRED && !staff.mfaEnabled)) {
+                    return next(new Error('Authentication error: Finish setting up your account first.'));
+                }
+                socket.data.platformRole = platformRoleOf(staff);
             }
 
             // Verify user in database if not SUPER_ADMIN
@@ -169,8 +210,14 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
                 }
             }
 
+            // The role held in this company, not the account-wide one (rule: company-role).
+            const sessionRole = await CompanyActorService.roleForId(decoded.userId, decoded.companyId, decoded.role);
+            if (!sessionRole.allowed) {
+                return next(new Error('Authentication error: No access to this organization.'));
+            }
+
             // Bind verified user securely to socket data (never trust client-supplied sender/user IDs)
-            socket.data.user = decoded;
+            socket.data.user = sessionRole.role === decoded.role ? decoded : { ...decoded, role: sessionRole.role };
             return next();
         } catch (err: any) {
             return next(new Error(`Authentication error: ${err.message || 'Unauthorized'}`));
@@ -241,10 +288,20 @@ export const initSocketServer = (httpServer: HttpServer): Server => {
             });
         }
 
-        // Register feature handlers
-        registerChatHandlers(io, socket);
-        registerCallHandlers(io, socket);
-        registerLiveMonitoringHandlers(io, socket);
+        // Maintenance mode pauses new messages here as it does in the REST API
+        socket.use(([event, ...args], next) => {
+            const { enabled, message } = PlatformSettingsService.maintenance();
+            if (!enabled || event !== 'send_message' || user.role === 'SUPER_ADMIN') return next();
+            const reply = args[args.length - 1];
+            if (typeof reply === 'function') reply({ success: false, message });
+        });
+
+        // Register feature handlers. Platform staff other than owners only get their notifications.
+        if (user.role !== 'SUPER_ADMIN' || socket.data.platformRole === 'OWNER') {
+            registerChatHandlers(io, socket);
+            registerCallHandlers(io, socket);
+            registerLiveMonitoringHandlers(io, socket);
+        }
 
         // Disconnect handler
         socket.on('disconnect', () => {

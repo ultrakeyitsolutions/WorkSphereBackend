@@ -1,3 +1,4 @@
+import { MemberPermissionService } from '../../access-control/member-permission.service';
 import { Router } from 'express';
 import { validateRequest } from '../../../middleware/validateRequest';
 import {
@@ -89,6 +90,6 @@ router.patch('/alerts/:alertId/resolve', validateRequest(resolveEmployeeAlertSch
 
 // ── 13. Historical Report Export ──────────────────────────────────────────────
 // GET /api/v1/company/detailed-monitoring/employees/:employeeId/export
-router.get('/employees/:employeeId/export', validateRequest(exportEmployeeReportSchema), exportEmployeeReport);
+router.get('/employees/:employeeId/export', MemberPermissionService.requireSwitch('REPORT_EXPORT'), validateRequest(exportEmployeeReportSchema), exportEmployeeReport);
 
 export default router;

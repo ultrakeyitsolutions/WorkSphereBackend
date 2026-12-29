@@ -1,6 +1,7 @@
 import { Types } from 'mongoose';
 import { Task } from '../../tasks/task.model';
-import { Project, ProjectTeamMember, ProjectInCharge } from '../../companyadmin/projects/project.model';
+import { Project } from '../../companyadmin/projects/project.model';
+import { assignedProjectIds } from '../utils/member-projects';
 import { ProjectStatus } from '../../companyadmin/projects/project.types';
 import { MemberMyWorkData, MemberTaskItem, MemberProjectSummary } from '../dashboard.types';
 import {
@@ -24,7 +25,7 @@ import {
  *                     overdue (longest overdue first) → priority (Urgent → Low) → nearest due date → no due date
  *   overdueTasks    = open tasks past due, longest overdue first
  *   upcomingTasks   = open tasks due in the next 7 days, soonest first
- *   myProjects      = live projects they belong to, most recently active first, with
+ *   myProjects      = live projects they belong to (directly or through a team), most recently active first, with
  *                     project progress = completed / (total − cancelled) tasks (100 when Completed)
  *   summary counts are exact totals (lists are capped by `limit`).
  */
@@ -44,7 +45,7 @@ export class MemberWorkAnalytics {
         const S = ctx.statuses;
         const openMine = and({ ...ctx.taskBase, assignedToId: userId }, TaskFilter.open(S));
 
-        const [openDocs, openCount, overdueCount, upcomingCount, asMember, asInCharge] = await Promise.all([
+        const [openDocs, openCount, overdueCount, upcomingCount, candidateIds] = await Promise.all([
             Task.find(openMine)
                 .select('_id title taskNumber projectId priority statusId dueDate deliveryDate progress')
                 .sort({ dueDate: 1 })
@@ -61,8 +62,7 @@ export class MemberWorkAnalytics {
                     ],
                 })
             ),
-            ProjectTeamMember.distinct('projectId', { userId }),
-            ProjectInCharge.distinct('projectId', { userId }),
+            assignedProjectIds(companyId, userId),
         ]);
 
         const mapTask = (t: any): MemberTaskItem & { _due: number; _weight: number } => {
@@ -100,7 +100,6 @@ export class MemberWorkAnalytics {
             .sort((a, b) => a._due - b._due);
 
         // ── Projects (most recently active first) ─────────────────────────────
-        const candidateIds = [...new Set([...asMember, ...asInCharge].map(String))].map((id) => new Types.ObjectId(id));
         const projectDocs = await Project.find({
             ...liveProjectMatch(companyId),
             $or: [{ _id: { $in: candidateIds } }, { createdById: userId }],

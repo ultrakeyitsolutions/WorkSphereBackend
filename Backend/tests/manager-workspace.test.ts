@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { TeamAccessService } from '../src/modules/manager/services/team-access.service';
 import { ManagerAssignmentService } from '../src/modules/manager/services/manager-assignment.service';
 import {
@@ -322,6 +322,19 @@ vi.mock('../src/modules/companyadmin/projects/project.model', () => ({
             lean: vi.fn().mockResolvedValue([]),
         })),
     },
+    // None of these projects is confidential and nobody is a client (read with project-write on).
+    ProjectSettings: {
+        find: vi.fn(() => ({
+            select: vi.fn().mockReturnThis(),
+            lean: vi.fn().mockResolvedValue([]),
+        })),
+    },
+    ProjectClient: {
+        find: vi.fn(() => ({
+            select: vi.fn().mockReturnThis(),
+            lean: vi.fn().mockResolvedValue([]),
+        })),
+    },
 }));
 
 vi.mock('../src/modules/tasks/task.model', () => ({
@@ -349,6 +362,7 @@ vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => ({
                 return {
                     populate: vi.fn().mockReturnThis(),
                     select: vi.fn().mockReturnThis(),
+                    session: vi.fn().mockReturnThis(),
                     lean: vi.fn().mockResolvedValue(null),
                     then: (resolve: any) => Promise.resolve(null).then(resolve),
                 };
@@ -363,6 +377,7 @@ vi.mock('../src/modules/companyadmin/invitations/company-member.model', () => ({
             return {
                 populate: vi.fn().mockReturnThis(),
                 select: vi.fn().mockReturnThis(),
+                session: vi.fn().mockReturnThis(),
                 lean: vi.fn().mockResolvedValue(m),
                 then: (resolve: any) => Promise.resolve(doc).then(resolve),
             };
@@ -399,6 +414,7 @@ vi.mock('../src/modules/companyadmin/members/company-member.model', () => ({
                 return {
                     populate: vi.fn().mockReturnThis(),
                     select: vi.fn().mockReturnThis(),
+                    session: vi.fn().mockReturnThis(),
                     lean: vi.fn().mockResolvedValue(null),
                     then: (resolve: any) => Promise.resolve(null).then(resolve),
                 };
@@ -413,6 +429,7 @@ vi.mock('../src/modules/companyadmin/members/company-member.model', () => ({
             return {
                 populate: vi.fn().mockReturnThis(),
                 select: vi.fn().mockReturnThis(),
+                session: vi.fn().mockReturnThis(),
                 lean: vi.fn().mockResolvedValue(m),
                 then: (resolve: any) => Promise.resolve(doc).then(resolve),
             };
@@ -434,6 +451,14 @@ vi.mock('../src/modules/companyadmin/members/company-member.model', () => ({
         }),
         countDocuments: vi.fn().mockImplementation(async () => membersStore.length),
     },
+}));
+
+// Nobody here holds a tenant membership or is a company's recorded admin.
+vi.mock('../src/modules/super-admin/white-label/tenant-membership.model', () => ({
+    TenantMembership: { findOne: vi.fn(async () => null) },
+}));
+vi.mock('../src/modules/super-admin/companies/company.model', () => ({
+    Company: { findById: vi.fn(async () => ({ adminId: null })) },
 }));
 
 vi.mock('../src/modules/users/user.model', () => {
@@ -794,6 +819,15 @@ describe('Manager Workspace & Team Access Control Engine', () => {
         });
 
         it('should demote manager to regular EMPLOYEE and revoke all assignments cleanly', async () => {
+            // Demotion runs in one transaction (PR 6C); these mocks stand in for the database.
+            vi.spyOn(mongoose, 'startSession').mockResolvedValue({
+                startTransaction: vi.fn(), commitTransaction: vi.fn(), abortTransaction: vi.fn(),
+                inTransaction: () => false, endSession: vi.fn(),
+            } as any);
+            // In shadow/enforce demotion also looks up the workspace grant (covered against a real
+            // database in tests/access-manager-identity.*); not modelled by these mocks.
+            const { ManagerLifecycleService } = await import('../src/modules/manager/services/manager-lifecycle.service');
+            vi.spyOn(ManagerLifecycleService, 'hasWorkspaceGrant').mockResolvedValue(false);
             const adminId = new Types.ObjectId().toString();
             const demoteRes = await ManagerAssignmentService.demoteManager(
                 COMPANY_ID,

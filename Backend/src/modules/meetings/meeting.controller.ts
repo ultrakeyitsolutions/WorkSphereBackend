@@ -1,3 +1,4 @@
+import { MeetingRequest } from './meeting-manager-access';
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { sendSuccess, sendError } from '../../utils/response';
@@ -458,7 +459,7 @@ export class MeetingController {
         try {
             const companyId = req.currentUser?.companyId || req.user?.companyId;
             const userId = req.currentUser?.userId || req.user?.userId;
-            const userRole = req.currentUser?.role || req.user?.role || '';
+            const userRole = (req as MeetingRequest).meetingRole || req.currentUser?.role || req.user?.role || '';
             if (!companyId || !userId) {
                 return sendError(res, 'Authentication context missing', 401);
             }
@@ -478,7 +479,7 @@ export class MeetingController {
         try {
             const companyId = req.currentUser?.companyId || req.user?.companyId;
             const userId = req.currentUser?.userId || req.user?.userId;
-            const userRole = req.currentUser?.role || req.user?.role || '';
+            const userRole = (req as MeetingRequest).meetingRole || req.currentUser?.role || req.user?.role || '';
             if (!companyId || !userId) {
                 return sendError(res, 'Authentication context missing', 401);
             }
@@ -500,7 +501,7 @@ export class MeetingController {
         try {
             const companyId = req.currentUser?.companyId || req.user?.companyId;
             const userId = req.currentUser?.userId || req.user?.userId;
-            const userRole = req.currentUser?.role || req.user?.role || '';
+            const userRole = (req as MeetingRequest).meetingRole || req.currentUser?.role || req.user?.role || '';
             if (!companyId || !userId) {
                 return sendError(res, 'Authentication context missing', 401);
             }

@@ -4,6 +4,7 @@ import { catchAsync } from '../../../utils/catchAsync';
 import { sendSuccess } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
 import { PaymentService } from '../../payments/services/payment.service';
+import { AutoPayService } from '../../payments/services/autopay.service';
 import { getPaginationParams } from '../../super-admin/shared/pagination.util';
 import { PlanUpgradeRequest } from '../../super-admin/subscriptions/plan-upgrade-request.model';
 import { Plan } from '../../super-admin/plans/plans.model';
@@ -94,7 +95,7 @@ export class CompanyBillingController {
             );
         }
 
-        const { planId, billingCycle, billingPolicy, isAutoPay, metadata } = req.body;
+        const { planId, billingCycle, billingPolicy, isAutoPay, autoPayMethod, metadata, couponCode } = req.body;
 
         if (!planId) {
             throw AppError.badRequest('Target planId is required');
@@ -110,8 +111,10 @@ export class CompanyBillingController {
             billingCycle,
             billingPolicy: normalizedPolicy as any,
             isAutoPay: Boolean(isAutoPay),
+            autoPayMethod: autoPayMethod === 'upi' ? 'upi' : 'card',
             idempotencyKey: idempotencyKey.trim(),
             metadata,
+            couponCode: typeof couponCode === 'string' ? couponCode : null,
         });
 
         const { attempt, isReplay, order } = result;
@@ -141,7 +144,10 @@ export class CompanyBillingController {
                 amount: attempt.amount,
                 formattedAmount: (attempt.amount / 100).toFixed(2),
                 currency: attempt.currency,
+                coupon: attempt.coupon ? { code: attempt.coupon.code, discount: attempt.coupon.discount / 100 } : null,
                 isAutoPay: attempt.isAutoPay,
+                /** Passed to Razorpay Checkout so the customer approves the mandate. */
+                autoPayMandate: attempt.isAutoPay ? attempt.autoPayMandate : null,
                 billingPolicy: attempt.billingPolicy,
                 billingObligationId: attempt.billingObligationId,
                 provider: attempt.provider,
@@ -167,6 +173,23 @@ export class CompanyBillingController {
             },
             isReplay ? 200 : 201
         );
+    });
+
+    /** POST /company/billing/quote: what this plan costs now, with a coupon if one is given. Creates nothing. */
+    static quote = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) throw AppError.badRequest('Organization context is required');
+        const { planId, billingPolicy, couponCode } = req.body || {};
+        if (!Types.ObjectId.isValid(String(planId))) throw AppError.badRequest('Choose a plan first.');
+        const q = await paymentService.quote({
+            companyId, actorId, planId: String(planId),
+            billingPolicy: billingPolicy === 'FULL_PRICE' || billingPolicy === 'STANDARD' ? 'FULL_PRICE' : 'PRORATED',
+            couponCode: typeof couponCode === 'string' ? couponCode : null,
+        });
+        return sendSuccess(res, 'Price', {
+            price: q.price / 100, couponDiscount: q.couponDiscount / 100, credit: q.credit / 100, amount: q.amount / 100, currency: q.currency, couponCode: q.couponCode,
+        });
     });
 
     /**
@@ -292,6 +315,22 @@ export class CompanyBillingController {
         }
         await SubscriptionService.cancelScheduledPlanChange(companyId, actorId, 'COMPANY');
         return sendSuccess(res, 'Scheduled plan change cancelled. Your current plan continues.', null);
+    });
+
+    /** DELETE /api/v1/company/billing/autopay — turn automatic renewal off. */
+    static turnOffAutoPay = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        const actorId = req.currentUser?.userId;
+        if (!companyId || !actorId) throw AppError.badRequest('Organization context is required');
+
+        const { chargeInProgress } = await AutoPayService.turnOff(paymentService.provider, companyId, actorId);
+        return sendSuccess(
+            res,
+            chargeInProgress
+                ? 'Automatic renewal is off. The renewal payment already in progress may still go through.'
+                : 'Automatic renewal is off. We\'ll remind you before your plan ends.',
+            { chargeInProgress }
+        );
     });
 
     /**

@@ -7,6 +7,7 @@ export const createPaymentAttemptSchema = z.object({
         billingPolicy: z.enum(['FULL_PRICE', 'STANDARD', 'PRORATED', 'COMPLIMENTARY', 'NEXT_CYCLE']).optional(),
         billingObligationId: z.string().optional(),
         isAutoPay: z.boolean().optional(),
+        autoPayMethod: z.enum(['card', 'upi']).optional(),
         idempotencyKey: z.string().min(1).optional(),
         companyId: z.string().optional(), // Allowed for SuperAdmin override
         metadata: z.record(z.string(), z.any()).optional(),

@@ -39,6 +39,8 @@ export interface ICompany {
     purgedAt?: Date | null;
     deletedBy?: Schema.Types.ObjectId;
 
+    signupStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null;
+
     // Activation audit trail
     activatedAt?: Date;
     activatedBy?: Schema.Types.ObjectId;

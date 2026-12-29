@@ -7,6 +7,7 @@ import { ICompanySettingsDocument, UpdateCompanySettingsDto } from './company-se
 import { Company } from '../../super-admin/companies/company.model';
 import { AppError } from '../../../utils/AppError';
 import { FeatureAccessService, FEATURE_ENTITLEMENT_MAP, FeatureFlagKey } from './feature-access.service';
+import { CompanySecurityPolicyService } from './company-security-policy.service';
 import { FeatureRevocationService } from './feature-revocation.service';
 import { EntitlementService } from '../../../services/entitlement.service';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
@@ -239,6 +240,7 @@ export class CompanySettingsService {
 
         // ── 4. Invalidate In-Memory Feature Flag Cache & Evict Sockets ───────────
         FeatureAccessService.invalidateCache(companyId);
+        CompanySecurityPolicyService.invalidate(companyId);
 
         const disabledFeatures: FeatureFlagKey[] = [];
         if (dto.features) {

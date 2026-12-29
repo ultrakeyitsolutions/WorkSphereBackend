@@ -3,11 +3,13 @@ import request from 'supertest';
 import { app } from '../src/app';
 import { generateAccessToken } from '../src/utils/tokens';
 import { NotificationSoundService } from '../src/modules/notification-sounds/notification-sound.service';
+import { CompanyMember } from '../src/modules/companyadmin/invitations/company-member.model';
+import { mockCompanyMembers } from './helpers/membership-mocks';
 
 // Mock StorageConfigurationService
 // The Super Admin account behind the test token is active (checked by authenticate).
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/super-admin/storage/storage-config.service', () => ({
@@ -251,6 +253,7 @@ describe('Notification Sound Management Backend', () => {
         mockMappings = [];
         mockAuditLogs = [];
         NotificationSoundService.invalidateCache();
+        mockCompanyMembers(CompanyMember);
     });
 
     // ─── 1. Authorization Tests ──────────────────────────────────────────────

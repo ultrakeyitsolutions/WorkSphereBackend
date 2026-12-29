@@ -8,6 +8,34 @@ import { ProjectService } from '../companyadmin/projects/project.service';
 import { User } from '../users/user.model';
 import { PresenceService } from '../../sockets/presence.service';
 import { StorageConfigurationService } from '../super-admin/storage/storage-config.service';
+import { AppError } from '../../utils/AppError';
+import { ConversationAccessService, type Audience } from './conversation-access';
+import { ConversationReadState } from './conversation-state.models';
+import { UNIT_TYPES, isUnitType } from './chat.types';
+
+const MAX_TEXT = 10_000;
+const MAX_PAGE = 100;
+
+/** A deleted message keeps its place in the conversation, not its content. */
+function withoutDeletedContent(msg: any): any {
+    const clean = msg.deletedAt ? { ...msg, text: null, fileId: null, audioMetadata: null, videoMetadata: null, reactions: [] } : msg;
+    return clean.replyTo?.deletedAt ? { ...clean, replyTo: { ...clean.replyTo, text: null, fileId: null } } : clean;
+}
+
+/** Records that a person has read a conversation. */
+export async function markConversationRead(conversation: any, userId: string, at = new Date()): Promise<void> {
+    if (isUnitType(conversation.type)) {
+        await ConversationReadState.updateOne({ conversationId: conversation._id, userId }, { $set: { lastReadAt: at } }, { upsert: true });
+        return;
+    }
+    await ConversationParticipant.updateOne({ conversationId: conversation._id, userId }, { $set: { lastReadAt: at } });
+    // One recipient: the message itself carries "read". In groups and channels it follows from what each person has read.
+    if (conversation.type === 'CUSTOM_GROUP') return;
+    await Message.updateMany(
+        { conversationId: conversation._id, senderId: { $ne: new Types.ObjectId(userId) }, readAt: null },
+        { $set: { readAt: at, deliveredAt: at } }
+    );
+}
 
 /** Populate everything a message bubble needs: sender, file, quoted reply and reactors. */
 function populateMessage<T>(query: T): T {
@@ -27,7 +55,7 @@ function populateMessage<T>(query: T): T {
 
 export class ChatService {
     /**
-     * Check if a user is an active participant in a conversation.
+     * Whether a user may open a conversation now (used for its attachments).
      */
     static async isParticipant(conversationId: string, userId: string): Promise<boolean> {
         if (!Types.ObjectId.isValid(conversationId) || !Types.ObjectId.isValid(userId)) {
@@ -37,7 +65,9 @@ export class ChatService {
             conversationId: new Types.ObjectId(conversationId),
             userId: new Types.ObjectId(userId),
         });
-        return !!exists;
+        const conversation: any = await Conversation.findOne({ _id: conversationId });
+        if (!conversation?.type) return !!exists;
+        return ConversationAccessService.mayOpen(conversation, { userId, companyId: String(conversation.companyId) });
     }
 
     /**
@@ -236,12 +266,14 @@ export class ChatService {
         const query: any = {
             _id: { $in: Array.from(convoMap.keys()).map((id) => new Types.ObjectId(id)) },
             companyId: authUser.companyId,
+            // Project chats only, as always; every kind together: OrgChatService.list
+            type: 'PRIVATE',
         };
         if (projectId && Types.ObjectId.isValid(projectId)) {
             query.projectId = new Types.ObjectId(projectId);
         }
 
-        const conversations = await Conversation.find(query)
+        const found = await Conversation.find(query)
             .populate('projectId', 'name status type')
             .populate({
                 path: 'lastMessage',
@@ -250,6 +282,10 @@ export class ChatService {
             .sort({ lastMessageAt: -1 })
             .lean();
 
+        // The chat of a project this person has left is closed to them, its preview too.
+        const projectIds = [...new Set(found.map((c: any) => String(c.projectId?._id ?? c.projectId)))];
+        const open = new Set((await Promise.all(projectIds.map(async (id) => ((await ProjectService.canAccessProject(authUser.companyId, authUser.userId, id)) ? id : null)))).filter(Boolean));
+        const conversations = found.filter((c: any) => open.has(String(c.projectId?._id ?? c.projectId)));
         if (conversations.length === 0) {
             return [];
         }
@@ -314,7 +350,7 @@ export class ChatService {
                               isActive: otherUser.isActive,
                           }
                         : null,
-                    lastMessage: conv.lastMessage,
+                    lastMessage: conv.lastMessage ? withoutDeletedContent(conv.lastMessage) : conv.lastMessage,
                     lastMessageAt: conv.lastMessageAt,
                     unreadCount,
                     onlineStatus: PresenceService.isUserOnline(otherUserId) ? 'ONLINE' : 'OFFLINE',
@@ -334,40 +370,22 @@ export class ChatService {
         limit = 50,
         cursor?: string
     ) {
-        if (!Types.ObjectId.isValid(conversationId)) {
-            throw new Error('INVALID_CONVERSATION_ID');
-        }
-
-        // Verify conversation belongs to user's company
-        const conversation = await Conversation.findOne({
-            _id: conversationId,
-            companyId: authUser.companyId,
-        });
-        if (!conversation) {
-            throw new Error('CONVERSATION_NOT_FOUND');
-        }
-
-        // Verify user is a participant
-        const isParticipant = await ConversationParticipant.exists({
-            conversationId,
-            userId: authUser.userId,
-        });
-        if (!isParticipant) {
-            throw new Error('FORBIDDEN_CONVERSATION_ACCESS');
-        }
+        const { conversation, access } = await ConversationAccessService.open(conversationId, authUser);
+        limit = Math.min(MAX_PAGE, Math.max(1, limit));
 
         const query: any = {
-            conversationId: new Types.ObjectId(conversationId),
+            conversationId: conversation._id,
         };
+        if (access.visibleFrom) query.createdAt = { $gte: access.visibleFrom };
 
         if (cursor) {
             // Cursor based on ISO date or message ID
             if (cursor.includes('-') || cursor.includes('T')) {
-                query.createdAt = { $lt: new Date(cursor) };
+                query.createdAt = { ...query.createdAt, $lt: new Date(cursor) };
             } else if (Types.ObjectId.isValid(cursor)) {
                 const cursorMsg = await Message.findById(cursor).select('createdAt');
                 if (cursorMsg) {
-                    query.createdAt = { $lt: cursorMsg.createdAt };
+                    query.createdAt = { ...query.createdAt, $lt: cursorMsg.createdAt };
                 }
             }
         }
@@ -377,22 +395,7 @@ export class ChatService {
         ).lean();
 
         // Update read receipt and participant's lastReadAt
-        await Promise.all([
-            ConversationParticipant.updateOne(
-                { conversationId, userId: authUser.userId },
-                { $set: { lastReadAt: new Date() } }
-            ),
-            Message.updateMany(
-                {
-                    conversationId,
-                    senderId: { $ne: new Types.ObjectId(authUser.userId) },
-                    readAt: null,
-                },
-                {
-                    $set: { readAt: new Date(), deliveredAt: new Date() },
-                }
-            ),
-        ]);
+        await markConversationRead(conversation, authUser.userId);
 
         const hasMore = messages.length === limit;
         const lastMsg: any = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -400,7 +403,7 @@ export class ChatService {
 
         // Sign media URLs for attached images, screen recordings, voice notes, and documents
         const formattedMessages = await Promise.all(
-            messages.map(async (msg: any) => {
+            messages.map(withoutDeletedContent).map(async (msg: any) => {
                 if (msg.fileId) {
                     const fileObj = { ...msg.fileId };
                     const fileIdStr = fileObj._id ? fileObj._id.toString() : fileObj.toString();
@@ -415,7 +418,8 @@ export class ChatService {
                     let videoMetadata = msg.videoMetadata;
                     if (msg.messageType === 'VIDEO' && videoMetadata) {
                         const cleanStorageUrl = fileObj.storageUrl || fileObj.streamUrl;
-                        const fallbackThumbnail = cleanStorageUrl ? cleanStorageUrl.replace(/\.[a-zA-Z0-9]+$/, '.jpg') : null;
+                        // Only Cloudinary makes a still of a video at the same address.
+                        const fallbackThumbnail = /\/video\/upload\//.test(cleanStorageUrl || '') ? cleanStorageUrl.replace(/\.[a-zA-Z0-9]+$/, '.jpg') : null;
                         videoMetadata = {
                             ...videoMetadata,
                             thumbnailUrl: videoMetadata.thumbnailUrl || fallbackThumbnail,
@@ -436,7 +440,30 @@ export class ChatService {
         return {
             messages: formattedMessages.reverse(), // return in chronological order
             nextCursor,
+            ...(isUnitType(conversation.type) || conversation.type === 'CUSTOM_GROUP' ? { readers: await this.readers(conversation) } : {}),
         };
+    }
+
+    /** Messages after a moment, oldest first, for a device that was offline. */
+    static async messagesSince(conversation: any, access: { visibleFrom: Date | null }, since: Date, userId: string) {
+        const from = access.visibleFrom && access.visibleFrom > since ? { $gte: access.visibleFrom } : { $gt: since };
+        const missed = await populateMessage(Message.find({ conversationId: conversation._id, createdAt: from }).sort({ createdAt: 1 }).limit(500)).lean();
+        // Mark any unread messages sent to this user as delivered
+        if (!isUnitType(conversation.type) && conversation.type !== 'CUSTOM_GROUP') {
+            await Message.updateMany(
+                { conversationId: conversation._id, senderId: { $ne: new Types.ObjectId(userId) }, deliveredAt: null },
+                { $set: { deliveredAt: new Date() } }
+            );
+        }
+        return missed.map(withoutDeletedContent);
+    }
+
+    /** What each person has read in a group or channel, most recent first. */
+    static async readers(conversation: any): Promise<{ userId: string; name: string; avatar: string | null; lastReadAt: Date }[]> {
+        const rows: any[] = await (isUnitType(conversation.type) ? ConversationReadState : (ConversationParticipant as any))
+            .find({ conversationId: conversation._id, lastReadAt: { $ne: null } })
+            .sort({ lastReadAt: -1 }).limit(200).populate('userId', 'name avatar').lean();
+        return rows.filter((r) => r.userId).map((r) => ({ userId: String(r.userId._id), name: r.userId.name, avatar: r.userId.avatar ?? null, lastReadAt: r.lastReadAt }));
     }
 
     /**
@@ -513,6 +540,8 @@ export class ChatService {
                     otherUserId: null,
                     conversation: null,
                     otherParticipant: null,
+                    audience: null,
+                    previousMessageAt: null,
                 };
             }
         }
@@ -526,23 +555,15 @@ export class ChatService {
             throw new Error('CONVERSATION_NOT_FOUND');
         }
 
-        // 3. Verify participant
-        const isParticipant = await ConversationParticipant.exists({
-            conversationId,
-            userId: senderId,
-        });
-        if (!isParticipant) {
-            throw new Error('FORBIDDEN_CONVERSATION_ACCESS');
+        // 3. Verify the sender belongs here and may write
+        const access = await ConversationAccessService.resolve(conversation, { userId: senderId, companyId });
+        if (!access.canPost) {
+            throw new Error('POSTING_NOT_ALLOWED');
         }
-
-        // 4. Verify project access
-        const canAccess = await ProjectService.canAccessProject(
-            companyId,
-            senderId,
-            conversation.projectId.toString()
-        );
-        if (!canAccess) {
-            throw new Error('FORBIDDEN_PROJECT_ACCESS');
+        const organizationChat = access.type !== 'PRIVATE';
+        if (organizationChat) {
+            if (!fileId && !(typeof text === 'string' && text.trim())) throw AppError.badRequest('Write a message or attach a file');
+            if (typeof text === 'string' && text.length > MAX_TEXT) throw AppError.badRequest(`A message can have at most ${MAX_TEXT} characters`);
         }
 
         // 5. Validate file if attachment message
@@ -570,6 +591,9 @@ export class ChatService {
                 if (!canSee) {
                     throw new Error('ATTACHED_FILE_NOT_FOUND');
                 }
+            } else if (!alreadyInChat && String(fileDoc.uploadedBy) !== String(senderId)) {
+                // Only the person who uploaded a file may bring it into a chat: linking it opens it to everyone there.
+                throw new Error('ATTACHED_FILE_NOT_FOUND');
             } else {
                 // Link file to conversation
                 fileDoc.contextType = 'MESSAGE';
@@ -584,7 +608,10 @@ export class ChatService {
             if (!Types.ObjectId.isValid(replyToId)) {
                 throw new Error('INVALID_REPLY_TO');
             }
-            const quoted = await Message.exists({ _id: replyToId, conversationId: conversation._id });
+            const quoted = await Message.exists({
+                _id: replyToId, conversationId: conversation._id,
+                ...(access.visibleFrom ? { createdAt: { $gte: access.visibleFrom } } : {}),
+            });
             if (!quoted) {
                 throw new Error('INVALID_REPLY_TO');
             }
@@ -592,13 +619,17 @@ export class ChatService {
         }
 
         // 6. Check recipient presence for immediate delivery receipt
-        const otherParticipant = await ConversationParticipant.findOne({
+        const audience: Audience | null = organizationChat ? await ConversationAccessService.audience(conversation) : null;
+        const otherParticipant = organizationChat ? null : await ConversationParticipant.findOne({
             conversationId,
             userId: { $ne: new Types.ObjectId(senderId) },
         }).lean();
 
         const otherUserId = otherParticipant?.userId?.toString();
-        const isRecipientOnline = otherUserId ? PresenceService.isUserOnline(otherUserId) : false;
+        const isRecipientOnline = audience
+            ? audience.members.some((id) => id !== senderId && PresenceService.isUserOnline(id))
+            : otherUserId ? PresenceService.isUserOnline(otherUserId) : false;
+        const previousMessageAt: Date | null = conversation.lastMessage ? conversation.lastMessageAt : null;
         const deliveredAt = isRecipientOnline ? new Date() : null;
 
         // 7. Create message in MongoDB
@@ -631,9 +662,19 @@ export class ChatService {
         });
 
         // 8. Update conversation's last message
-        conversation.lastMessage = message._id as any;
-        conversation.lastMessageAt = message.createdAt || new Date();
-        await conversation.save();
+        if (organizationChat) {
+            // Many people write at once: only the newest message may become the last one.
+            const at = message.createdAt || new Date();
+            await Conversation.updateOne(
+                { _id: conversation._id, $or: [{ lastMessage: null }, { lastMessageAt: { $lte: at } }] },
+                { $set: { lastMessage: message._id, lastMessageAt: at } }
+            );
+            await markConversationRead(conversation, senderId, at);
+        } else {
+            conversation.lastMessage = message._id as any;
+            conversation.lastMessageAt = message.createdAt || new Date();
+            await conversation.save();
+        }
 
         // 9. Populate message for response/broadcast
         const populatedMessage = await populateMessage(Message.findById(message._id)).lean();
@@ -655,7 +696,7 @@ export class ChatService {
 
             if (populatedMessage.messageType === 'VIDEO' && populatedMessage.videoMetadata) {
                 const cleanStorageUrl = fileObj.storageUrl || fileObj.streamUrl;
-                if (!populatedMessage.videoMetadata.thumbnailUrl && cleanStorageUrl) {
+                if (!populatedMessage.videoMetadata.thumbnailUrl && /\/video\/upload\//.test(cleanStorageUrl || '')) {
                     populatedMessage.videoMetadata.thumbnailUrl = cleanStorageUrl.replace(/\.[a-zA-Z0-9]+$/, '.jpg');
                 }
                 if (!populatedMessage.videoMetadata.codec) {
@@ -670,6 +711,8 @@ export class ChatService {
             otherUserId,
             conversation,
             otherParticipant,
+            audience,
+            previousMessageAt,
         };
     }
 
@@ -682,13 +725,24 @@ export class ChatService {
         const conversationIds = await ConversationParticipant.find({ userId: new Types.ObjectId(userId) }).distinct(
             'conversationId'
         );
-        if (conversationIds.length === 0) return false;
-        const hit = await Message.exists({
-            fileId: new Types.ObjectId(fileId),
-            conversationId: { $in: conversationIds },
-            deletedAt: null,
-        });
-        return Boolean(hit);
+        if (conversationIds.length > 0) {
+            const hits = await Message.find({
+                fileId: new Types.ObjectId(fileId),
+                conversationId: { $in: conversationIds },
+                deletedAt: null,
+            }).distinct('conversationId');
+            for (const conversation of hits.length ? await Conversation.find({ _id: { $in: hits } }) : []) {
+                if (await ConversationAccessService.mayOpen(conversation, { userId, companyId: String(conversation.companyId) })) return true;
+            }
+        }
+        // Forwarded into the channel of a project, department or team of theirs.
+        const file: any = await FileModel.findById(fileId);
+        if (!file?.companyId) return false;
+        const channels = await Conversation.find({ companyId: file.companyId, type: { $in: UNIT_TYPES }, _id: { $in: await Message.find({ fileId: file._id, deletedAt: null }).distinct('conversationId') } });
+        for (const conversation of channels) {
+            if (await ConversationAccessService.mayOpen(conversation, { userId, companyId: String(file.companyId) })) return true;
+        }
+        return false;
     }
 
     /**
@@ -702,18 +756,11 @@ export class ChatService {
         if (!Types.ObjectId.isValid(messageId)) {
             throw new Error('INVALID_MESSAGE_ID');
         }
-        const message = await Message.findById(messageId).select('conversationId deletedAt');
+        const message = await Message.findById(messageId).select('conversationId deletedAt createdAt');
         if (!message || message.deletedAt) {
             throw new Error('MESSAGE_NOT_FOUND');
         }
-        const conversation = await Conversation.exists({ _id: message.conversationId, companyId: authUser.companyId });
-        const participant = await ConversationParticipant.exists({
-            conversationId: message.conversationId,
-            userId: authUser.userId,
-        });
-        if (!conversation || !participant) {
-            throw new Error('FORBIDDEN_CONVERSATION_ACCESS');
-        }
+        const { conversation } = await this.openMessage(message, authUser);
 
         const userObjectId = new Types.ObjectId(authUser.userId);
         // Atomic: drop the caller's old reaction, then add the new one.
@@ -734,7 +781,17 @@ export class ChatService {
             messageId,
             conversationId: message.conversationId.toString(),
             reactions: updated?.reactions || [],
+            conversation,
         };
+    }
+
+    /** The conversation of a message this person can see. Another company's message does not exist. */
+    private static async openMessage(message: any, authUser: { userId: string; companyId: string }) {
+        const opened = await ConversationAccessService.open(String(message.conversationId), authUser).catch((error: any) => {
+            throw error?.message === 'CONVERSATION_NOT_FOUND' ? new Error('FORBIDDEN_CONVERSATION_ACCESS') : error;
+        });
+        if (opened.access.visibleFrom && message.createdAt < opened.access.visibleFrom) throw new Error('MESSAGE_NOT_FOUND');
+        return opened;
     }
 
     /**
@@ -753,23 +810,17 @@ export class ChatService {
             throw new Error('MESSAGE_NOT_FOUND');
         }
 
-        if (message.senderId.toString() !== authUser.userId) {
+        const own = message.senderId.toString() === authUser.userId;
+        const { conversation, access } = await this.openMessage(message, authUser);
+        // In groups and channels their managers may also remove what others wrote.
+        if (!own && !access.canManage) {
             throw new Error('FORBIDDEN_MESSAGE_DELETE');
-        }
-
-        // Verify conversation belongs to company
-        const conversation = await Conversation.findOne({
-            _id: message.conversationId,
-            companyId: authUser.companyId,
-        });
-        if (!conversation) {
-            throw new Error('FORBIDDEN_CONVERSATION_ACCESS');
         }
 
         message.deletedAt = new Date();
         await message.save();
 
-        return message;
+        return { message, conversation };
     }
 
     /**

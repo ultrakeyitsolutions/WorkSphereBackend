@@ -4,6 +4,8 @@ export interface IMfaChallengeDocument extends Document {
     userId: Types.ObjectId;
     challengeId: string;
     purpose: 'LOGIN' | 'PASSWORD_RESET';
+    /** The workspace that is being signed in to. */
+    companyId?: Types.ObjectId | null;
     expiresAt: Date;
     attempts: number;
     maxAttempts: number;
@@ -31,6 +33,11 @@ const mfaChallengeSchema = new Schema<IMfaChallengeDocument>(
             enum: ['LOGIN', 'PASSWORD_RESET'],
             default: 'LOGIN',
             required: true,
+        },
+        companyId: {
+            type: Schema.Types.ObjectId,
+            ref: 'Company',
+            default: null,
         },
         expiresAt: {
             type: Date,

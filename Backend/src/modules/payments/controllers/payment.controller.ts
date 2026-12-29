@@ -43,6 +43,7 @@ export class PaymentController {
             billingCycle: req.body.billingCycle,
             billingObligationId: req.body.billingObligationId,
             isAutoPay: req.body.isAutoPay,
+            autoPayMethod: req.body.autoPayMethod,
             idempotencyKey: idempotencyKey.trim(),
             metadata: req.body.metadata,
         });

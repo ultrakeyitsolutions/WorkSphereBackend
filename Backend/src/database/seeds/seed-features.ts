@@ -1,5 +1,7 @@
 import { Feature } from '../../modules/super-admin/features/features.model';
 import { IFeature } from '../../modules/super-admin/features/features.types';
+import { CHAT_ADDON_FEATURES } from '../../modules/chat/chat-features';
+import { INTEGRATION_FEATURES } from '../../modules/integrations/integration-features';
 
 export interface FeatureSeedResult {
     created: number;
@@ -218,6 +220,17 @@ export const SYSTEM_FEATURE_CATALOG: IFeature[] = [
         unit: 'NONE',
         isActive: true,
     },
+    {
+        key: 'ORGANIZATION_MANAGEMENT',
+        name: 'Organization Management',
+        description: 'Departments, organization chart, delegations, requests and approval workflows',
+        category: 'management',
+        type: 'BOOLEAN',
+        unit: 'NONE',
+        isActive: true,
+    },
+    ...CHAT_ADDON_FEATURES.map(({ key, name, description, category, type, unit }): IFeature => ({ key, name, description, category, type, unit, isActive: true })),
+    ...INTEGRATION_FEATURES.map(({ key, name, description, category }): IFeature => ({ key, name, description, category, type: 'BOOLEAN', unit: 'NONE', isActive: true })),
 ];
 
 /**

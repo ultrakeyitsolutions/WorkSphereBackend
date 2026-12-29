@@ -1,4 +1,6 @@
 import { buildSearchRegex } from '../../utils/regex';
+import { ManagerPermissionGate } from '../access-control/manager-permission-gate';
+import { MANAGER_PERMISSIONS } from '../manager/constants/manager.constants';
 import crypto from 'crypto';
 import { Meeting } from '../meetings/models/meeting.model';
 import { MeetingParticipant } from '../meetings/models/meeting-participant.model';
@@ -25,6 +27,21 @@ import {
 } from './calendar.types';
 
 export class CalendarService {
+    /**
+     * MANAGER_CALENDAR_MANAGE (PR 7, rule manager-permissions): a manager may change or cancel an
+     * event organized by an employee inside their scope, at a level that allows it. Never the
+     * company's calendar credentials (those stay with Company Admins, rule admin-endpoints).
+     */
+    private static async managerMayManage(companyId: string, user: TokenPayload, event: { _id: unknown; organizer: { userId: unknown } }) {
+        return ManagerPermissionGate.widens(
+            companyId,
+            String(user.userId),
+            MANAGER_PERMISSIONS.CALENDAR_MANAGE,
+            { employeeIds: [String(event.organizer.userId)] },
+            { type: 'CALENDAR_EVENT', id: event._id }
+        );
+    }
+
     /**
      * Format a calendar event document into the exact contract expected by frontend clients
      */
@@ -164,9 +181,10 @@ export class CalendarService {
     }
 
     /**
-     * Get all calendar events matching query parameters within company
+     * Get all calendar events matching query parameters within company.
+     * `involving` limits them to events organized by or inviting one of these people (null: all).
      */
-    static async getEvents(companyId: string, filters: ICalendarEventFilterQuery) {
+    static async getEvents(companyId: string, filters: ICalendarEventFilterQuery, involving: string[] | null = null) {
         const query: any = {
             companyId: new Types.ObjectId(companyId),
         };
@@ -203,6 +221,11 @@ export class CalendarService {
                 { description: searchRegex },
                 { projectName: searchRegex },
             ];
+        }
+
+        if (involving) {
+            const people = { $in: involving.map((id) => new Types.ObjectId(id)) };
+            query.$and = [{ $or: [{ 'organizer.userId': people }, { 'participants.userId': people }] }];
         }
 
         const events = await CalendarEvent.find(query).sort({ startTime: 1 }).lean();
@@ -450,11 +473,18 @@ export class CalendarService {
         // Permission check: only organizer or company admin
         const isOrganizer = event.organizer.userId.toString() === user.userId;
         const isAdmin = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'].includes((user.role || '').toUpperCase());
-        if (!isOrganizer && !isAdmin) {
+        if (!isOrganizer && !isAdmin && !(await CalendarService.managerMayManage(companyId, user, event))) {
             const err: any = new Error('FORBIDDEN');
             err.statusCode = 403;
             err.details = 'Only the event organizer or a Company Admin can update the event.';
             throw err;
+        }
+
+        if (event.endTime.getTime() < Date.now()) {
+            const error: any = new Error('EVENT_ALREADY_ENDED');
+            error.statusCode = 400;
+            error.details = 'This event has already ended and can no longer be changed.';
+            throw error;
         }
 
         // If times are modified, validate them
@@ -678,11 +708,18 @@ export class CalendarService {
         // Authorization check
         const isOrganizer = event.organizer.userId.toString() === user.userId;
         const isAdmin = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'].includes((user.role || '').toUpperCase());
-        if (!isOrganizer && !isAdmin) {
+        if (!isOrganizer && !isAdmin && !(await CalendarService.managerMayManage(companyId, user, event))) {
             const err: any = new Error('FORBIDDEN');
             err.statusCode = 403;
             err.details = 'Only the event organizer or a Company Admin can reschedule the event.';
             throw err;
+        }
+
+        if (event.endTime.getTime() < Date.now()) {
+            const error: any = new Error('EVENT_ALREADY_ENDED');
+            error.statusCode = 400;
+            error.details = 'This event has already ended and can no longer be changed.';
+            throw error;
         }
 
         const start = new Date(payload.startTime);
@@ -760,7 +797,7 @@ export class CalendarService {
 
         const isOrganizer = event.organizer.userId.toString() === user.userId;
         const isAdmin = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'ADMIN'].includes((user.role || '').toUpperCase());
-        if (!isOrganizer && !isAdmin) {
+        if (!isOrganizer && !isAdmin && !(await CalendarService.managerMayManage(companyId, user, event))) {
             const err: any = new Error('FORBIDDEN');
             err.statusCode = 403;
             err.details = 'Only the event organizer or a Company Admin can cancel the event.';

@@ -88,6 +88,10 @@ vi.mock('../src/middleware/auth.middleware', () => ({
     },
 }));
 
+// Authorization is stubbed and the database mocked: the member-permissions rule answers "held".
+vi.mock('../src/modules/access-control/member-permission.service', async (importOriginal) =>
+    (await import('./helpers/allow-member-permissions')).allowMemberPermissions(importOriginal));
+
 vi.mock('../src/services/entitlement.service', () => ({
     EntitlementService: {
         getEntitlementDetails: vi.fn().mockResolvedValue({ enabled: true, isUnlimited: true }),
@@ -165,6 +169,13 @@ vi.mock('../src/modules/audit-logs/audit-log.service', () => ({
 }));
 
 // Mock Meeting Models
+// No company settings document: the defaults apply (not a lookup failure). Without this mock the
+// lookup waited for a database that is not there and only passed through the timeout fallback.
+vi.mock('../src/modules/companyadmin/settings/company-settings.model', async (importOriginal) => {
+    const actual: any = await importOriginal();
+    return { ...actual, CompanySettings: { findOne: () => ({ lean: () => Promise.resolve(null) }) } };
+});
+
 vi.mock('../src/modules/meetings/models/meeting.model', () => ({
     Meeting: {
         find: mocks.meetingFind,

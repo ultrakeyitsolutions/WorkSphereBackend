@@ -1,5 +1,5 @@
 import { TimeTracking, TrackingState, IntervalType, ITimeTracking } from './time-tracking.model';
-import { Attendance, AttendanceStatus } from '../attendance/attendance.model';
+import { Attendance } from '../attendance/attendance.model';
 import { Task } from '../tasks/task.model';
 import { Stage } from '../tasks/stage.model';
 import { Status } from '../tasks/status.model';
@@ -11,27 +11,84 @@ import { UserService } from '../users/user.service';
 import { AppError } from '../../utils/AppError';
 import { LiveSignal } from '../companyadmin/live-monitoring/services/live-signal.service';
 import { MonitoringEventType } from '../companyadmin/live-monitoring/live-monitoring.types';
+import { TaskAccessService } from '../access-control/task-access.service';
 
 /** Tell Live Monitoring a timer changed (never blocks or fails the request). */
 const signalTimer = (companyId: string, userId: string, taskId: string, projectId: unknown, eventType: MonitoringEventType, verb: string) =>
     LiveSignal.activity({ companyId, employeeId: userId, eventType, taskId, projectId: projectId ? String(projectId) : null, summary: (n) => `${n} ${verb}` });
 
 export class TaskTrackingService {
-    
+    /** The working day the person is checked in to: a check-in in the last 24 hours without a check-out. */
+    private static async openAttendance(companyId: string, userId: string): Promise<any> {
+        return Attendance.findOne({
+            companyId,
+            employeeId: userId,
+            'actual.firstCheckIn': { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+            'actual.lastCheckOut': null,
+        }).sort({ date: -1 }).select('activeBreak').lean();
+    }
+
+    /** Break time is not working time, so no task timer runs during a break. */
+    private static assertNotOnBreak(attendance: any) {
+        if (attendance?.activeBreak?.startEventId) {
+            throw AppError.conflict('You are on a break. Resume work before starting a task timer.', { code: 'BREAK_ACTIVE' });
+        }
+    }
+
+    /** Pauses the running timer when its owner takes a break. Returns the paused task, if any. */
+    static async pauseForBreak(companyId: string, userId: string): Promise<string | null> {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const session = await TimeTracking.findOne({ companyId, userId, state: TrackingState.TRACKING });
+            if (!session) return null;
+            const now = new Date();
+            const interval = session.intervals[session.intervals.length - 1];
+            if (interval && !interval.endedAt) {
+                interval.endedAt = now;
+                session.workedSeconds += Math.max(0, Math.floor((now.getTime() - interval.startedAt.getTime()) / 1000));
+            }
+            session.intervals.push({ type: IntervalType.BREAK, startedAt: now });
+            if (await this.changeForBreak(session, TrackingState.PAUSED)) return String(session.taskId);
+        }
+        return null;
+    }
+
+    /** Runs the timer a break paused again, unless it was held, finished or restarted meanwhile. */
+    static async resumeAfterBreak(companyId: string, userId: string, taskId: string): Promise<boolean> {
+        const session = await TimeTracking.findOne({ companyId, userId, taskId, state: TrackingState.PAUSED });
+        if (!session || !(await Task.exists({ _id: taskId, companyId, isActive: true }))) return false;
+        const now = new Date();
+        const interval = session.intervals[session.intervals.length - 1];
+        if (interval && !interval.endedAt) interval.endedAt = now;
+        session.intervals.push({ type: IntervalType.WORK, startedAt: now });
+        return this.changeForBreak(session, TrackingState.TRACKING);
+    }
+
+    private static async changeForBreak(session: ITimeTracking, state: TrackingState.PAUSED | TrackingState.TRACKING): Promise<boolean> {
+        const updated = await TimeTracking.findOneAndUpdate(
+            { _id: session._id, state: session.state, __v: (session as any).__v },
+            { $set: { state, intervals: session.intervals, workedSeconds: session.workedSeconds }, $inc: { __v: 1 } },
+            { returnDocument: 'after' }
+        );
+        if (!updated) return false;
+        const paused = state === TrackingState.PAUSED;
+        await TaskActivity.create({
+            companyId: session.companyId, projectId: session.projectId, taskId: session.taskId, userId: session.userId,
+            type: paused ? ActivityType.TASK_PAUSED : ActivityType.TASK_RESUMED,
+            content: paused ? 'Task tracking paused for a break.' : 'Task tracking resumed after a break.',
+        });
+        return true;
+    }
+
     /**
      * Start tracking a task. Enforces attendance, authorization, and single active session.
      */
     static async startTracking(companyId: string, userId: string, taskId: string): Promise<ITimeTracking> {
         // 1. Verify Active Check-In
-        const activeAttendance = await Attendance.findOne({
-            companyId,
-            userId,
-            status: AttendanceStatus.CHECKED_IN
-        }).lean();
-        
+        const activeAttendance = await this.openAttendance(companyId, userId);
         if (!activeAttendance) {
             throw AppError.forbidden('ATTENDANCE_REQUIRED');
         }
+        this.assertNotOnBreak(activeAttendance);
 
         // 2. Verify Task & Project Authorization
         const task = await Task.findOne({ _id: taskId, companyId, isActive: true }).lean();
@@ -44,6 +101,8 @@ export class TaskTrackingService {
         if (!canAccess) {
             throw AppError.forbidden('UNAUTHORIZED_PROJECT_ACCESS');
         }
+        // Tracking time is work on the task: its assignee, or someone who may edit it (rule: task-write).
+        await TaskAccessService.check({ userId, companyId }, TaskAccessService.forTask(task), 'WORK', true, 'UNAUTHORIZED_TASK_ACCESS');
 
         // 3. Verify user has rated the task explanation
         const hasRated = await TaskExplanationRatingService.hasUserRatedTask(companyId, userId, taskId);
@@ -263,6 +322,7 @@ export class TaskTrackingService {
      */
     static async resumeTracking(companyId: string, userId: string, taskId: string): Promise<ITimeTracking> {
         await this.validateTaskAccess(companyId, userId, taskId);
+        this.assertNotOnBreak(await this.openAttendance(companyId, userId));
 
         const session = await TimeTracking.findOne({ 
             companyId, userId, taskId, 
@@ -387,7 +447,7 @@ export class TaskTrackingService {
         }
 
         // 1. Verify caller has admin/manager authority
-        const isAdmin = await UserService.hasPermission(adminId, 'TASK_HOLD_OVERRIDE');
+        const isAdmin = await UserService.hasPermission(adminId, 'TASK_HOLD_OVERRIDE', companyId);
         if (!isAdmin) {
             // Fallback: check if caller is ProjectInCharge or project owner
             const task = await Task.findOne({ _id: taskId, companyId, isActive: true }).lean();

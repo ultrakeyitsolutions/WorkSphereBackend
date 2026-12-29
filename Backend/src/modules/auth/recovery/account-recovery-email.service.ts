@@ -60,6 +60,7 @@ export class AccountRecoveryEmailService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account-recovery',
+                template: { key: 'recovery-received', vars: { name, email: toEmail, reference: requestId } },
                 to: toEmail,
                 subject,
                 html,
@@ -142,6 +143,7 @@ export class AccountRecoveryEmailService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account-recovery',
+                template: { key: 'recovery-approved', vars: { name, reference: requestId, link: recoveryUrl, date: expiresFormatted } },
                 to: toEmail,
                 subject,
                 html,
@@ -212,6 +214,7 @@ export class AccountRecoveryEmailService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account-recovery',
+                template: { key: 'recovery-rejected', vars: { name, reference: requestId, reason: adminReason } },
                 to: toEmail,
                 subject,
                 html,
@@ -276,6 +279,7 @@ export class AccountRecoveryEmailService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'account-recovery',
+                template: { key: 'recovery-completed', vars: { name } },
                 to: toEmail,
                 subject,
                 html,

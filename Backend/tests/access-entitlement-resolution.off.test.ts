@@ -1,0 +1,9 @@
+/** PR 10: rule entitlement-resolution in off, the other rules off. */
+import { vi } from 'vitest';
+
+// Never read the developer's .env from this test.
+vi.mock('dotenv', () => ({ default: { config: () => ({}) }, config: () => ({}) }));
+
+import { entitlementResolutionSuite } from './helpers/entitlement-resolution-suite';
+
+entitlementResolutionSuite({ rule: 'off' });

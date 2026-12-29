@@ -6,6 +6,9 @@ import { EmployeePresenceService } from './services/employee-presence.service';
 import { MonitoringActivityModel } from './models/monitoring-activity.model';
 import { FeatureAccessService } from '../settings/feature-access.service';
 import { ModuleAccessService } from '../module-access/module-access.service';
+import { CompanyActorService } from '../../access-control/actor.service';
+import { applyRule, getRuleMode } from '../../access-control/access-rules';
+import { MANAGER_IDENTITY_RULE } from '../../access-control/manager-identity';
 
 const ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'COMPANY_MANAGER', 'HR_ADMIN', 'ADMIN', 'Admin', 'MANAGER'];
 
@@ -13,20 +16,37 @@ const ADMIN_ROLES = ['COMPANY_ADMIN', 'SUPER_ADMIN', 'COMPANY_MANAGER', 'HR_ADMI
  * Same rule as the REST routes: admins always; other members when their module access
  * includes Live or Detailed Monitoring. Cached per socket for a minute.
  */
-async function canWatch(socket: Socket, companyId: string, userId: string, role: string): Promise<boolean> {
-    if (ADMIN_ROLES.includes(role)) return true;
+/**
+ * Roles in ADMIN_ROLES that are not company admins. The REST routes give them no bypass: they
+ * need the monitoring module like anyone else. A manager role alone never opens monitoring
+ * (rule: manager-identity; off keeps the old bypass).
+ */
+const MANAGER_LIKE_ROLES = new Set(['MANAGER', 'COMPANY_MANAGER', 'HR_ADMIN']);
+
+/** Exported for tests (tests/helpers/manager-identity-suite.ts). */
+export async function canWatch(socket: Socket, companyId: string, userId: string, role: string): Promise<boolean> {
+    // The socket may have been open for hours: use the role held in this company now (rule: company-role).
+    const current = await CompanyActorService.roleForId(userId, companyId, role);
+    if (!current.allowed) return false;
+    const managerLike = MANAGER_LIKE_ROLES.has(String(current.role).toUpperCase());
+    if (ADMIN_ROLES.includes(current.role) && !managerLike) return true;
+    if (managerLike && getRuleMode(MANAGER_IDENTITY_RULE) === 'off') return true;
     const cached = socket.data.monitoringAccess as { ok: boolean; at: number } | undefined;
-    if (cached && Date.now() - cached.at < 60_000) return cached.ok;
     let ok = false;
-    try {
-        const access = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
-        const mods = (access?.effectiveModules || {}) as Record<string, boolean>;
-        ok = !!(mods['live-monitoring'] || mods['detailed-monitoring']);
-    } catch {
-        ok = false;
+    if (cached && Date.now() - cached.at < 60_000) {
+        ok = cached.ok;
+    } else {
+        try {
+            const access = await ModuleAccessService.getEffectiveMemberModuleAccess(companyId, userId);
+            const mods = (access?.effectiveModules || {}) as Record<string, boolean>;
+            ok = !!(mods['live-monitoring'] || mods['detailed-monitoring']);
+        } catch {
+            ok = false;
+        }
+        socket.data.monitoringAccess = { ok, at: Date.now() };
     }
-    socket.data.monitoringAccess = { ok, at: Date.now() };
-    return ok;
+    if (!managerLike) return ok;
+    return applyRule(MANAGER_IDENTITY_RULE, ok, { reason: 'MONITORING_BY_MANAGER_ROLE', userId, companyId });
 }
 
 import { AuditLogService } from '../../audit-logs/audit-log.service';

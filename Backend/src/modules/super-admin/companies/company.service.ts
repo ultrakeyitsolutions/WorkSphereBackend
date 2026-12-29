@@ -5,9 +5,12 @@ import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.s
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { Company } from './company.model';
+import { CompanyDataService } from './company-data.service';
+import { AppError } from '../../../utils/AppError';
 import { User } from '../../users/user.model';
 import { Role } from '../../roles/role.model';
 import { hashPassword } from '../../../utils/password';
+import { SignupService } from '../signups/signup.service';
 import { CreateCompanyDto } from './company.schema';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
@@ -30,6 +33,7 @@ import { Plan } from '../plans/plans.model';
 import { SubscriptionStatus } from '../subscriptions/subscription.types';
 import { SubscriptionService } from '../subscriptions/subscription.service';
 import { CompanySettings } from '../../companyadmin/settings/company-settings.model';
+import { CompanySecurityPolicyService } from '../../companyadmin/settings/company-security-policy.service';
 import { EntitlementService } from '../../../services/entitlement.service';
 import { TenantResolverService } from '../../../services/tenant-resolver.service';
 import { assertWithinStorageLimit } from '../../files/upload-limits';
@@ -94,7 +98,7 @@ export class CompanyService {
      *  12. Post-commit: invalidate caches, audit log, notifications, welcome email
      */
     static async createWithAdmin(
-        dto: CreateCompanyDto,
+        dto: CreateCompanyDto & { signupStatus?: 'PENDING' },
         actorUserId?: string,
         idempotencyKey?: string
     ) {
@@ -203,6 +207,7 @@ export class CompanyService {
                             currency: dto.currency?.trim(),
                             status: dto.status || 'ACTIVE',
                             isActive: dto.status ? dto.status === 'ACTIVE' : true,
+                            signupStatus: dto.signupStatus ?? null,
                         },
                     ],
                     { session }
@@ -313,14 +318,16 @@ export class CompanyService {
 
                 if (selectedPlan) {
                     const now = new Date();
-                    const periodEnd = SubscriptionService.calculatePeriodEnd(now, selectedPlan.billingCycle || 'MONTHLY');
+                    // A paid plan with trial days starts as a trial that ends after exactly those days.
+                    const trialDays = selectedPlan.price > 0 ? Math.max(0, Number(selectedPlan.trialPeriodDays) || 0) : 0;
+                    const periodEnd = SubscriptionService.calculatePeriodEnd(now, selectedPlan.billingCycle || 'MONTHLY', trialDays);
 
                     const [subscription] = await Subscription.create(
                         [
                             {
                                 companyId: company._id,
                                 planId: selectedPlan._id,
-                                status: SubscriptionStatus.ACTIVE,
+                                status: trialDays > 0 ? SubscriptionStatus.TRIALING : SubscriptionStatus.ACTIVE,
                                 startedAt: now,
                                 currentPeriodStart: now,
                                 currentPeriodEnd: periodEnd,
@@ -398,7 +405,9 @@ export class CompanyService {
                 }).catch(() => {});
 
                 // ── Send Welcome Email to Company Admin ────────────────────────
-                try {
+                if (dto.signupStatus === 'PENDING') {
+                    await SignupService.received(admin.email, admin.name, company.name);
+                } else try {
                     const workspaceUrl = buildTenantBaseUrl(slug);
                     const loginUrl = tenantSubdomainsEnabled()
                         ? `${workspaceUrl}/auth/login`
@@ -406,6 +415,7 @@ export class CompanyService {
                     await deliverMail({
                         companyId: String(company._id),
                         category: 'company-welcome',
+                        template: { key: 'company-welcome', vars: { name: admin.name, companyName: company.name, email: admin.email, link: loginUrl } },
                         to: admin.email,
                         subject: `Welcome to WorkSphere — Your Workspace "${company.name}" is Ready`,
                         html: `
@@ -831,6 +841,10 @@ export class CompanyService {
         if (company.status === 'ACTIVE') {
             return company; // Idempotent
         }
+        if (company.signupStatus === 'PENDING') {
+            await SignupService.approve(companyId, actorUserId);
+            return (await Company.findById(companyId))!;
+        }
 
         company.status = 'ACTIVE';
         company.isActive = true;
@@ -951,6 +965,37 @@ export class CompanyService {
     }
 
     /**
+     * Undoes a delete, as long as the company's data was not erased. It comes back as it was:
+     * a company that was suspended before the delete is suspended again. Members sign in as before.
+     */
+    static async restoreCompany(companyId: string, actorUserId: string) {
+        const deleted = await Company.findOne({ _id: companyId, status: 'DELETED' });
+        if (!deleted) throw AppError.notFound('Deleted company not found');
+        const purgeAt = CompanyDataService.purgeDate(deleted as any);
+        if (deleted.purgedAt || (purgeAt && purgeAt <= new Date())) {
+            throw AppError.conflict("This company's data was erased, so it can't be restored.");
+        }
+        const status = deleted.suspendedAt ? 'SUSPENDED' : 'ACTIVE';
+        const company = await Company.findOneAndUpdate(
+            { _id: companyId, status: 'DELETED', purgedAt: null },
+            { $set: { status, isActive: status === 'ACTIVE' }, $unset: { deletedAt: 1, deletedBy: 1, signupStatus: 1 } },
+            { returnDocument: 'after' }
+        );
+        if (!company) throw AppError.conflict('This company was changed in the meantime. Refresh and try again.');
+        TenantResolverService.invalidate(company.slug);
+
+        await AuditLogService.log({
+            action: AuditAction.COMPANY_RESTORED,
+            actorId: actorUserId,
+            companyId,
+            companyName: company.name,
+            success: true,
+            description: `Company "${company.name}" restored after a delete (${status.toLowerCase()})`,
+        });
+        return { id: String(company._id), name: company.name, status };
+    }
+
+    /**
      * Resets the password of the Company's COMPANY_ADMIN.
      */
     static async resetCompanyAdminPassword(companyId: string, data: any, actorUserId: string) {
@@ -979,6 +1024,8 @@ export class CompanyService {
             if (!data.password) {
                 throw new Error('Password is required for reset');
             }
+
+            await CompanySecurityPolicyService.assertPasswordLength(data.password, adminUser);
 
             const hashedPassword = await hashPassword(data.password);
             adminUser.password = hashedPassword;

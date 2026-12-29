@@ -16,6 +16,7 @@ import type { Attachment } from 'nodemailer/lib/mailer';
 import { User } from '../../users/user.model';
 import { env } from '../../../config/env';
 import { getMailTransporter, mailDefaults } from '../../../config/mail';
+import { EmailService, EmailTemplateUse } from '../../emails/email.service';
 import { CompanyEmailService, ResolvedSender } from './company-email.service';
 
 export interface DeliverMailOptions {
@@ -35,6 +36,8 @@ export interface DeliverMailOptions {
     attachments?: Attachment[];
     /** Short label used in logs, e.g. "password-reset". */
     category?: string;
+    /** Lets the platform team's saved text for this email replace subject, html and text. */
+    template?: EmailTemplateUse;
 }
 
 export interface DeliverMailResult {
@@ -54,6 +57,9 @@ const maskEmail = (email: string) => {
 /** Sender resolution must never hold up an email (e.g. password reset) for long. */
 const RESOLVE_TIMEOUT_MS = 5000;
 const DISCONNECTED_RESOLVE_TIMEOUT_MS = 1500;
+
+/** The emails are written with the built-in product name. */
+const withAppName = (text: string) => (env.APP_NAME ? text.replace(/\bWorkSphere\b/g, () => env.APP_NAME) : text);
 
 const dbReady = () => mongoose.connection?.readyState === 1;
 
@@ -104,7 +110,31 @@ const resolveCompanyId = async (opts: DeliverMailOptions): Promise<string | null
 
 export class CompanyMailDeliveryService {
     /** Sends an email using the applicable company's delivery settings, with platform fallback. */
-    static async deliver(opts: DeliverMailOptions): Promise<DeliverMailResult> {
+    static async deliver(options: DeliverMailOptions): Promise<DeliverMailResult> {
+        const custom = await EmailService.customised(options.template);
+        const written = custom ? { ...options, ...custom } : options;
+        const opts = { ...written, subject: withAppName(written.subject), html: written.html && withAppName(written.html), text: written.text && withAppName(written.text) };
+        const entry = {
+            to: Array.isArray(opts.to) ? opts.to.join(', ') : opts.to,
+            subject: opts.subject,
+            category: opts.category || 'general',
+            template: opts.template?.key ?? null,
+        };
+        try {
+            const result = await this.send(opts);
+            EmailService.record({
+                ...entry, status: 'SENT', messageId: result.messageId ?? null, sender: result.senderEmail, fallbackUsed: result.fallbackUsed,
+                companyId: result.companyId ? new Types.ObjectId(result.companyId) : null,
+            });
+            return result;
+        } catch (err: any) {
+            const companyId = opts.companyId && Types.ObjectId.isValid(String(opts.companyId)) ? new Types.ObjectId(String(opts.companyId)) : null;
+            EmailService.record({ ...entry, status: 'FAILED', error: err?.message || 'Unknown error', companyId });
+            throw err;
+        }
+    }
+
+    private static async send(opts: DeliverMailOptions): Promise<DeliverMailResult> {
         // Lookups are capped so a slow or disconnected database never holds an email back;
         // when the connection is down the cap is short (queries would only buffer).
         const resolved = await withTimeout(

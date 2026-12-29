@@ -1,4 +1,5 @@
 import { Document, Types } from 'mongoose';
+import type { TaxSnapshot } from '../invoice-tax';
 
 export enum PaymentAttemptState {
     INITIATED = 'INITIATED',
@@ -40,6 +41,21 @@ export interface IPaymentAttempt {
 
     /** Whether AutoPay / recurring mandate is enabled for this attempt */
     isAutoPay: boolean;
+
+    /** CHECKOUT: paid by a person. AUTOPAY_RENEWAL: charged by the billing job. Missing on older records. */
+    kind?: 'CHECKOUT' | 'AUTOPAY_RENEWAL';
+
+    /** Mandate this checkout asks the customer to authorise. maxAmount is in minor units. */
+    autoPayMandate?: { customerId: string; method: 'card' | 'upi'; maxAmount: number } | null;
+
+    /** Coupon used for this payment. `discount` (minor units) is already taken off `amount`. */
+    coupon?: { couponId: Types.ObjectId; code: string; percentOff: number | null; amountOff: number | null; discount: number } | null;
+
+    /** From the invoice series on the platform settings page, given out once when the payment succeeds. */
+    invoiceNumber?: string | null;
+
+    /** Seller and GST details at the moment of payment; null: no GST was configured. */
+    taxSnapshot?: TaxSnapshot | null;
 
     /** Client-supplied idempotency key (header or body) */
     idempotencyKey: string;

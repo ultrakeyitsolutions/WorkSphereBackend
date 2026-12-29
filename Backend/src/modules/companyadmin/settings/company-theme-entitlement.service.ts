@@ -11,6 +11,9 @@
  */
 
 import { Types } from 'mongoose';
+import { overrideIsActive, readCompanyOverrides } from '../../super-admin/feature-overrides/apply-override';
+import { getRuleMode } from '../../access-control/access-rules';
+import { evaluateSubscription } from '../../entitlements/subscription-validity';
 import { Subscription } from '../../super-admin/subscriptions/subscription.model';
 import { SubscriptionStatus } from '../../super-admin/subscriptions/subscription.types';
 import { Feature } from '../../super-admin/features/features.model';
@@ -109,13 +112,17 @@ export class CompanyThemeEntitlementService {
             const status: SubscriptionStatus = sub.status;
 
             // 2. Validate subscription lifecycle status
-            const isActiveOrTrial = status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIALING;
+            // PR 10F: with rule entitlement-resolution enforced, the one validity policy (period end
+            // and grace period included); before, ACTIVE or TRIALING counted whatever the date.
+            const statusOk = status === SubscriptionStatus.ACTIVE || status === SubscriptionStatus.TRIALING;
+            const enforced = getRuleMode('entitlement-resolution', normalizedCompanyId) === 'enforce';
+            const isActiveOrTrial = enforced ? evaluateSubscription(sub).valid : statusOk;
 
             if (!isActiveOrTrial) {
                 let reasonCode: ThemeEntitlementReasonCode = 'SUBSCRIPTION_INACTIVE';
                 let statusMessage = `Subscription is currently ${status}.`;
 
-                if (status === SubscriptionStatus.EXPIRED) {
+                if (status === SubscriptionStatus.EXPIRED || statusOk) {
                     reasonCode = 'SUBSCRIPTION_EXPIRED';
                     statusMessage = 'Subscription has expired.';
                 } else if (status === SubscriptionStatus.PAST_DUE) {
@@ -155,6 +162,11 @@ export class CompanyThemeEntitlementService {
                         if (pf) {
                             featureConfigured = true;
                             featureEnabled = Boolean(pf.enabled);
+                        }
+                        const override = (await readCompanyOverrides(normalizedCompanyId)).get(String(feature._id));
+                        if (overrideIsActive(override)) {
+                            featureConfigured = true;
+                            featureEnabled = override!.mode !== 'EXCLUDE';
                         }
                     }
                 } catch {

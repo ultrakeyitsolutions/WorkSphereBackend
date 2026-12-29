@@ -1,3 +1,4 @@
+import { env } from '../../../config/env';
 import crypto from 'crypto';
 import { deliverMail } from '../../companyadmin/settings/company-mail-delivery.service';
 import QRCode from 'qrcode';
@@ -107,6 +108,7 @@ export class MfaService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'mfa',
+                template: { key: 'mfa-key', vars: { name, code: secretKey } },
                 to: toEmail,
                 subject,
                 html,
@@ -206,6 +208,7 @@ export class MfaService {
             await deliverMail({
                 resolveCompanyFromRecipient: true,
                 category: 'mfa',
+                template: { key: 'mfa-code', vars: { name, code: otpCode } },
                 to: toEmail,
                 subject,
                 html,
@@ -340,8 +343,8 @@ export class MfaService {
 
         // Generate base32 secret and otpauth URL using speakeasy (pure CommonJS)
         const secretObj = speakeasy.generateSecret({
-            name: `WorkSphere (${userEmail})`,
-            issuer: 'WorkSphere',
+            name: `${env.APP_NAME || 'WorkSphere'} (${userEmail})`,
+            issuer: env.APP_NAME || 'WorkSphere',
             length: 20,
         });
 
@@ -466,7 +469,8 @@ export class MfaService {
      */
     static async createChallenge(
         userId: string | Types.ObjectId,
-        purpose: 'LOGIN' | 'PASSWORD_RESET' = 'LOGIN'
+        purpose: 'LOGIN' | 'PASSWORD_RESET' = 'LOGIN',
+        companyId?: string | Types.ObjectId | null
     ): Promise<string> {
         const challengeId = crypto.randomUUID();
         // Challenge valid for 10 minutes
@@ -476,6 +480,7 @@ export class MfaService {
             userId: new Types.ObjectId(userId),
             challengeId,
             purpose,
+            companyId: companyId ? new Types.ObjectId(companyId) : null,
             expiresAt,
             attempts: 0,
             maxAttempts: 5,
@@ -573,7 +578,7 @@ export class MfaService {
             req,
         });
 
-        return { user };
+        return { user, companyId: challenge.companyId ?? null };
     }
 
     /**
@@ -657,7 +662,7 @@ export class MfaService {
             req,
         });
 
-        return { user, remainingRecoveryCodes: mfaRecord.recoveryCodeHashes.length };
+        return { user, companyId: challenge.companyId ?? null, remainingRecoveryCodes: mfaRecord.recoveryCodeHashes.length };
     }
 
     /**

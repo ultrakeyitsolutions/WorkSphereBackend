@@ -21,8 +21,9 @@ import authRoutes from '../src/modules/auth/auth.routes';
 
 // Mock DB Models
 // The Super Admin account behind the test token is active (checked by authenticate).
+vi.mock('../src/modules/auth/sso/sso.models', () => ({ SsoConnection: { exists: vi.fn().mockResolvedValue(null) }, SsoDomain: {}, SsoLogin: {} }));
 vi.mock('../src/services/super-admin-status.service', () => ({
-    SuperAdminStatusService: { isActive: vi.fn().mockResolvedValue(true) },
+    SuperAdminStatusService: { getActive: vi.fn().mockResolvedValue({ mfaEnabled: true }) },
 }));
 
 vi.mock('../src/modules/super-admin/companies/company.model', () => ({
@@ -171,7 +172,8 @@ vi.mock('../src/modules/super-admin/plans/plans.model', () => ({
     },
 }));
 
-vi.mock('../src/modules/companyadmin/settings/company-settings.model', () => ({
+vi.mock('../src/modules/companyadmin/settings/company-settings.model', async (importOriginal) => ({
+    ...(await importOriginal<object>()),
     CompanySettings: {
         findOne: vi.fn(),
         create: vi.fn(),

@@ -13,6 +13,7 @@ import { getSocketServer } from '../../../sockets/socket-server';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
 import { AppError } from '../../../utils/AppError';
+import { MembershipPermissionService } from '../../access-control/membership-permissions.service';
 
 const ADMIN_ROLES = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'Admin'];
 
@@ -81,14 +82,22 @@ export class UserTransferService {
         }
 
         // 1. Join the new company first, so a failure later never leaves them nowhere.
+        const priorMembership: any = await CompanyMember.findOne({ companyId: toId, userId: uId }, 'status', { lean: true });
         await CompanyMember.updateOne(
             { companyId: toId, userId: uId },
             {
                 $set: { roleId: role._id, designationId: designation._id, memberType, status: 'ACTIVE' },
-                $setOnInsert: { joinedAt: new Date() },
+                // PR 9: a new membership starts with company-specific permissions, nothing overridden.
+                $setOnInsert: { joinedAt: new Date(), ...MembershipPermissionService.newMembershipFields() },
             },
             { upsert: true }
         );
+        // PR 9: the target becomes the home company. Account-level grants were set for the old one,
+        // so this membership is pinned to what applied there (coming back: grants dropped).
+        if (priorMembership) {
+            if (String(priorMembership.status ?? 'ACTIVE') !== 'ACTIVE') await MembershipPermissionService.onRejoin(String(toId), userId);
+            else await MembershipPermissionService.beforeHomeChange(String(toId), userId);
+        }
         const tenantId = (toCompany as any).tenantId || String(toId);
         await TenantMembership.updateOne(
             { companyId: toId, userId: uId },

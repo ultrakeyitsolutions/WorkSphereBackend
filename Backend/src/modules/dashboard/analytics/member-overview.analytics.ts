@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
-import { Project, ProjectTeamMember, ProjectInCharge } from '../../companyadmin/projects/project.model';
+import { Project } from '../../companyadmin/projects/project.model';
+import { assignedProjectIds } from '../utils/member-projects';
 import { Task } from '../../tasks/task.model';
 import { Attendance, AttendanceStatus } from '../../attendance/attendance.model';
 import { LeaveRequest } from '../../attendance/leave.model';
@@ -20,7 +21,7 @@ import {
 /**
  * Member (self) overview KPI cards. Only the signed-in user's own data.
  *
- *   projects.assignedTotal = live projects where they are team member, in-charge or creator
+ *   projects.assignedTotal = live projects assigned to them (directly or through a team) or created by them
  *   tasks.total            = their tasks excluding cancelled
  *   tasks.completed / open / overdue / inProgress — utils/dashboard-metrics.ts definitions
  *   tasks.completionRate   = completed / total × 100
@@ -44,8 +45,7 @@ export class MemberOverviewAnalytics {
         const mine = { ...ctx.taskBase, assignedToId: userId };
 
         const [
-            projectIdsAsMember,
-            projectIdsAsInCharge,
+            projectIds,
             total,
             completed,
             open,
@@ -61,8 +61,7 @@ export class MemberOverviewAnalytics {
             pendingLeaves,
             latestTimesheet,
         ] = await Promise.all([
-            ProjectTeamMember.distinct('projectId', { userId }),
-            ProjectInCharge.distinct('projectId', { userId }),
+            assignedProjectIds(companyId, userId),
             Task.countDocuments(and(mine, TaskFilter.notCancelled(S))),
             Task.countDocuments(and(mine, TaskFilter.completed(S))),
             Task.countDocuments(and(mine, TaskFilter.open(S))),
@@ -96,10 +95,9 @@ export class MemberOverviewAnalytics {
             TimesheetApproval.findOne({ companyId, userId }).sort({ periodEnd: -1 }).lean(),
         ]);
 
-        const candidateIds = new Set<string>([...projectIdsAsMember, ...projectIdsAsInCharge].map(String));
         const assignedTotal = await Project.countDocuments({
             ...liveProjectMatch(companyId),
-            $or: [{ _id: { $in: [...candidateIds].map((id) => new Types.ObjectId(id)) } }, { createdById: userId }],
+            $or: [{ _id: { $in: projectIds } }, { createdById: userId }],
         });
 
         const isCheckedIn = todayAttendance
