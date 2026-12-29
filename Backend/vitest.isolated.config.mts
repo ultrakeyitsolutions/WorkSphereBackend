@@ -7,6 +7,7 @@ export default defineConfig({
     test: {
         testTimeout: 15000,
         hookTimeout: 15000,
+        globalSetup: ['tests/setup/database-binary.global.ts'],
         setupFiles: ['tests/setup/isolation.setup.ts'],
         exclude: ['**/node_modules/**', '**/dist/**', 'load-tests/**'],
     },

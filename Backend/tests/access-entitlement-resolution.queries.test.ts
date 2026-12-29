@@ -59,6 +59,9 @@ describe('database queries, entitlement-resolution off vs shadow vs enforce', ()
         const row: Record<string, unknown> = { check: name };
         for (const mode of ['off', 'shadow', 'enforce'] as Mode[]) {
             rules.setRuleModeForTests('entitlement-resolution', mode);
+            // Refreshes the short-lived caches around the check (sign-in, company): on a slow machine
+            // they run out between two modes, and their queries are not what is compared here.
+            await run();
             cold();
             row[`${mode} cold`] = await counted(run);
             row[`${mode} warm`] = await counted(run);
