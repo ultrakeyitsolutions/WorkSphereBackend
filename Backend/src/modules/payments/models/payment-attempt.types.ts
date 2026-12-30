@@ -13,6 +13,18 @@ export enum PaymentAttemptState {
     REFUNDED = 'REFUNDED',
 }
 
+/** No final answer yet. */
+export const OPEN_PAYMENT_STATES = [
+    PaymentAttemptState.INITIATED,
+    PaymentAttemptState.PROCESSING,
+    PaymentAttemptState.PENDING,
+    PaymentAttemptState.UNKNOWN,
+    PaymentAttemptState.RECONCILING,
+];
+
+/** Never changed by a late answer. Failed and cancelled are not here: the money can still arrive after them. */
+export const SETTLED_PAYMENT_STATES = [PaymentAttemptState.SUCCEEDED, PaymentAttemptState.REFUNDED];
+
 export type PaymentProvider = 'RAZORPAY';
 
 export type PaymentEnvironment = 'test' | 'live';
@@ -125,6 +137,9 @@ export interface IPaymentAttempt {
 
     /** Reconciliation attempt count */
     reconciliationCount: number;
+
+    /** Paid, but the plan was not started yet. Cleared once it is; the follow-up job tries again until then. */
+    activationPending?: boolean;
 
     /** Immutable historical plan snapshot preserved at time of purchase */
     planSnapshot?: {

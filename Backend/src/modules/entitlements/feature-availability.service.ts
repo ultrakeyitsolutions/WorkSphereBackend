@@ -89,7 +89,7 @@ const QUOTA_RESOURCES = ['users', 'projects', 'tasks', 'storage'] as const;
 export class FeatureAvailabilityService {
     /** Subscription validity from the effective entitlements (one cached read). */
     static validityOf(effective: EffectiveEntitlementsResponse): SubscriptionValidity {
-        return evaluateSubscription(effective.subscription ? { status: effective.subscription.status, currentPeriodEnd: effective.subscription.currentPeriodEnd } : null);
+        return evaluateSubscription(effective.subscription ? { status: effective.subscription.status, currentPeriodEnd: effective.subscription.currentPeriodEnd, signupBilling: effective.subscription.signupBilling } : null);
     }
 
     /**

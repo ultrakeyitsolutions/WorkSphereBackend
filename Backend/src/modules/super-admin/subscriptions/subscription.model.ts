@@ -1,5 +1,5 @@
 import { Schema, model } from 'mongoose';
-import { ISubscriptionDocument, SubscriptionStatus } from './subscription.types';
+import { ISubscriptionDocument, SIGNUP_BILLINGS, SubscriptionStatus } from './subscription.types';
 
 const subscriptionSchema = new Schema<ISubscriptionDocument>(
     {
@@ -112,6 +112,17 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
             type: Number,
             default: null,
         },
+        signupBilling: {
+            type: String,
+            enum: [...SIGNUP_BILLINGS, null],
+            default: null,
+        },
+        paidPlanPrice: { type: Number, default: null },
+        lastPaidAttemptId: { type: String, default: null },
+        freePlanUsedAt: {
+            type: Date,
+            default: null,
+        },
         autoPay: {
             type: new Schema(
                 {
@@ -146,6 +157,28 @@ const subscriptionSchema = new Schema<ISubscriptionDocument>(
 subscriptionSchema.index({ status: 1 });
 subscriptionSchema.index({ status: 1, currentPeriodEnd: 1 });
 subscriptionSchema.index({ scheduledCancelAt: 1 }, { sparse: true });
+
+/**
+ * The signup terms end with the plan they were for: a payment, or a plan from the platform team, replaces them.
+ * Company.signupAccessEndsAt is a copy that `authenticate` can check without another query.
+ */
+subscriptionSchema.pre('save', function () {
+    const replaced = this.isModified('planId') || (this.isModified('status') && this.status === SubscriptionStatus.ACTIVE);
+    if (!this.isNew && this.signupBilling && !this.isModified('signupBilling') && replaced) this.signupBilling = null;
+    if (!this.isNew && this.isModified('planId') && !this.isModified('lastPaidAttemptId')) this.paidPlanPrice = null;
+    this.$locals.syncSignupAccess = this.isNew
+        ? Boolean(this.signupBilling)
+        : this.isModified('signupBilling') || (Boolean(this.signupBilling) && this.isModified('currentPeriodEnd'));
+});
+subscriptionSchema.post('save', async function (doc) {
+    if (!doc.$locals.syncSignupAccess) return;
+    doc.$locals.syncSignupAccess = false;
+    await model('Company').updateOne(
+        { _id: doc.companyId },
+        { $set: { signupAccessEndsAt: doc.signupBilling ? doc.currentPeriodEnd : null } },
+        { session: doc.$session() ?? undefined }
+    );
+});
 
 export const Subscription = model<ISubscriptionDocument>('Subscription', subscriptionSchema);
 export default Subscription;

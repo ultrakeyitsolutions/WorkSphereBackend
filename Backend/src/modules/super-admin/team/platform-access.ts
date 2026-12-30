@@ -56,6 +56,7 @@ const READ: RegExp[] = [
     area('legal'),
     area('emails/(log|templates)'),
     area(`support-tickets(/${ID})?`),
+    area(`contact-messages(/${ID})?`),
     area('audit-logs(/.*)?'),
     area('impersonation/(current|history)'),
     area('system-health(/.*)?'),
@@ -77,6 +78,7 @@ const EXTRA: Record<Exclude<PlatformRole, 'OWNER'>, [string, RegExp][]> = {
         ['POST', area(`account-recovery-requests/${ID}/(approve|reject)`)],
         ['DELETE', area(`security/sessions/${ID}`)],
         ['*', area('support-tickets(/.*)?')],
+        ['*', area('contact-messages(/.*)?')],
         ['POST', area(`signups/${ID}/(approve|reject)`)],
     ],
     FINANCE: [

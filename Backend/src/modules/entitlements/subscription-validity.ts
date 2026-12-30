@@ -6,6 +6,7 @@
  *   - ACTIVE and TRIALING are valid until the period end, plus a grace period (3 days
  *     unless changed in the platform settings: graceMs) for renewals and timing differences;
  *   - inside the grace period the state is GRACE (still valid);
+ *   - a company that signed up and has not paid yet (signupBilling) gets no grace period;
  *   - after it the state is EXPIRED even before the hourly lifecycle job sets PAST_DUE;
  *   - PAST_DUE, PAUSED, CANCELLED, EXPIRED and PENDING are not valid;
  *   - no subscription at all is not valid.
@@ -47,7 +48,11 @@ export interface SubscriptionValidity {
 interface SubscriptionLike {
     status?: string | null;
     currentPeriodEnd?: Date | string | null;
+    signupBilling?: string | null;
 }
+
+/** Grace that applies to this subscription. */
+export const graceMsOf = (sub: { signupBilling?: string | null } | null | undefined): number => (sub?.signupBilling ? 0 : graceMs());
 
 const asDate = (value: Date | string | null | undefined): Date | null => {
     if (value === null || value === undefined || value === '') return null;
@@ -62,7 +67,7 @@ export function evaluateSubscription(sub: SubscriptionLike | null | undefined, n
     }
     const status = String(sub.status || '').toUpperCase();
     const periodEnd = asDate(sub.currentPeriodEnd);
-    const accessEndsAt = periodEnd ? new Date(periodEnd.getTime() + graceMs()) : null;
+    const accessEndsAt = periodEnd ? new Date(periodEnd.getTime() + graceMsOf(sub)) : null;
     const base = { status: sub.status ?? null, periodEnd, accessEndsAt };
 
     if (status === 'ACTIVE' || status === 'TRIALING') {

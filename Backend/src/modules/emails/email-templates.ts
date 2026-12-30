@@ -136,11 +136,41 @@ const templates = {
         subject: 'Your subscription has expired',
         body: 'The grace period of your {{planName}} plan is over and paid features are now off. Renew any time to switch them back on.\n\n{{link}}',
     },
+    'signup-pay-first': {
+        name: 'Signup: payment open', description: 'Sent when a new company has to pay before it can start.',
+        variables: { ...PLAN }, required: [], button: 'Pay now',
+        subject: 'Finish your payment for {{planName}}',
+        body: 'Your workspace is ready. Pay for {{planName}} to start using it.\n\n{{link}}',
+    },
+    'signup-pay-later': {
+        name: 'Signup: pay later', description: 'Tells a new company which plan it is on and until when.',
+        variables: { ...PLAN }, required: [], button: 'Upgrade now',
+        subject: '{{planName}} is on until {{date}}',
+        body: 'Your team can use every feature of {{planName}} until {{date}}. Pay for a plan before then to keep working.\n\n{{link}}',
+    },
+    'signup-locked': {
+        name: 'Signup: workspace locked', description: 'Sent when a new company did not pay in time.',
+        variables: { ...PLAN }, required: [], button: 'Upgrade now',
+        subject: 'Your workspace is locked',
+        body: 'Your days on {{planName}} ended on {{date}}. Pay for a plan to unlock the workspace. Your data is safe.\n\n{{link}}',
+    },
     'support-reply': {
         name: 'Support reply', description: 'Tells a company that its support ticket was answered.',
         variables: { ...NAME, ticket: '#1042', title: 'Cannot upload files', message: 'Thanks for the report. This is fixed now.', link: LINK }, required: ['link'], button: 'Open ticket',
         subject: 'Reply to your support ticket {{ticket}}',
         body: 'Hello {{name}},\n\nWe replied to "{{title}}":\n\n{{message}}\n\n{{link}}',
+    },
+    'contact-received': {
+        name: 'Contact form: new message', description: 'Tells your support address that someone used the contact page. Answering it writes to that person.',
+        variables: { ...NAME, email: 'priya@example.com', company: 'Acme', phone: '+91 98765 43210', topic: 'Book a demo', message: 'We are a team of 40 and would like to see the product.', link: LINK }, required: ['message'], button: 'Answer in WorkSphere',
+        subject: '{{topic}}: message from {{name}}',
+        body: '{{name}} wrote to you on the contact page.\n\n{{message}}\n\nEmail: {{email}}\nCompany: {{company}}\nPhone: {{phone}}\nTopic: {{topic}}\n\n{{link}}',
+    },
+    'contact-reply': {
+        name: 'Contact form: your answer', description: 'Your answer to someone who used the contact page.',
+        variables: { ...NAME, topic: 'Book a demo', message: 'Thank you for writing. Does Tuesday at 11:00 suit you?', question: 'We are a team of 40 and would like to see the product.' }, required: ['message'],
+        subject: 'Re: your message to WorkSphere',
+        body: 'Hello {{name}},\n\n{{message}}\n\nThe WorkSphere team\n\nYou wrote to us:\n{{question}}',
     },
 } satisfies Record<string, EmailTemplateInfo>;
 

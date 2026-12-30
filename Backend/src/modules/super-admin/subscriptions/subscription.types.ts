@@ -10,6 +10,10 @@ export enum SubscriptionStatus {
     PENDING = 'PENDING',
 }
 
+/** Signed up by itself and not paid yet (signups/signup-terms.ts). Cleared by a payment or a plan given by the platform team. */
+export const SIGNUP_BILLINGS = ['PAY_FIRST', 'PAY_LATER', 'FREE'] as const;
+export type SignupBilling = (typeof SIGNUP_BILLINGS)[number];
+
 export type AutoPayMethod = 'card' | 'upi';
 
 /** Automatic renewal the company authorised at checkout (payments/services/autopay.service.ts). */
@@ -62,6 +66,13 @@ export interface ISubscription {
     complimentaryGrantedBy?: Types.ObjectId | null;
     complimentaryGrantedAt?: Date | null;
     pricingOverride?: number | null;
+    signupBilling?: SignupBilling | null;
+    /** Plan price when the running period was paid; the credit for unused days uses it, not a price edited later. */
+    paidPlanPrice?: number | null;
+    /** The payment that set the running period, so the same payment never adds time twice. */
+    lastPaidAttemptId?: string | null;
+    /** When a free plan with a day limit was started: it can be used once. */
+    freePlanUsedAt?: Date | null;
     autoPay?: ISubscriptionAutoPay | null;
     /**
      * Which period end each billing notice was sent for. Storing the period end

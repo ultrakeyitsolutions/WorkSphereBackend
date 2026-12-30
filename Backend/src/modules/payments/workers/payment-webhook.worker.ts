@@ -1,6 +1,6 @@
 import { PaymentWebhookEvent } from '../models/payment-webhook-event.model';
 import { PaymentAttempt } from '../models/payment-attempt.model';
-import { PaymentAttemptState } from '../models/payment-attempt.types';
+import { OPEN_PAYMENT_STATES, PaymentAttemptState, SETTLED_PAYMENT_STATES } from '../models/payment-attempt.types';
 import { PaymentService } from '../services/payment.service';
 import { AutoPayService } from '../services/autopay.service';
 import { PaymentOutboxService } from '../services/payment-outbox.service';
@@ -83,7 +83,7 @@ export class PaymentWebhookWorker {
                         return true;
                     }
 
-                    if (attempt.state !== PaymentAttemptState.SUCCEEDED) {
+                    if (!SETTLED_PAYMENT_STATES.includes(attempt.state)) {
                         await this.paymentService.confirmPaymentSuccess(attempt, {
                             providerPaymentId: providerPaymentId || attempt.providerPaymentId || `pay_${Date.now()}`,
                             providerStatus: paymentEntity?.status || 'captured',
@@ -94,18 +94,31 @@ export class PaymentWebhookWorker {
                 }
 
                 case 'payment.failed': {
-                    if (
-                        attempt.state !== PaymentAttemptState.SUCCEEDED &&
-                        attempt.state !== PaymentAttemptState.REFUNDED
-                    ) {
-                        attempt.state = PaymentAttemptState.FAILED;
-                        attempt.providerPaymentId = providerPaymentId || attempt.providerPaymentId;
-                        attempt.errorCode = paymentEntity?.error_code || 'PAYMENT_FAILED';
-                        attempt.errorMessage = paymentEntity?.error_description || 'Payment was declined';
-                        attempt.errorSource = paymentEntity?.error_source || null;
-                        attempt.errorStep = paymentEntity?.error_step || null;
-                        attempt.errorReason = paymentEntity?.error_reason || null;
-                        await attempt.save();
+                    const failure = {
+                        state: PaymentAttemptState.FAILED,
+                        providerPaymentId: providerPaymentId || attempt.providerPaymentId,
+                        errorCode: paymentEntity?.error_code || 'PAYMENT_FAILED',
+                        errorMessage: paymentEntity?.error_description || 'Payment was declined',
+                        errorSource: paymentEntity?.error_source || null,
+                        errorStep: paymentEntity?.error_step || null,
+                        errorReason: paymentEntity?.error_reason || null,
+                    };
+                    // The customer pressed "cancel": not a problem to write to them about.
+                    if (failure.errorReason === 'payment_cancelled' && attempt.kind !== 'AUTOPAY_RENEWAL') {
+                        await PaymentAttempt.updateOne(
+                            { _id: attempt._id, state: { $in: OPEN_PAYMENT_STATES } },
+                            { $set: { state: PaymentAttemptState.CANCELLED, errorCode: 'CHECKOUT_CLOSED', errorMessage: 'The payment was cancelled' } }
+                        );
+                        break;
+                    }
+                    // Not when it is paid (this event can arrive after the one of a successful second try), and not when the
+                    // customer cancelled: Razorpay reports the unfinished UPI payment as failed some minutes later.
+                    const marked = await PaymentAttempt.updateOne(
+                        { _id: attempt._id, state: { $nin: [...SETTLED_PAYMENT_STATES, PaymentAttemptState.CANCELLED] } },
+                        { $set: failure }
+                    );
+                    if (marked.matchedCount > 0) {
+                        Object.assign(attempt, failure);
 
                         console.warn(
                             `[PaymentWebhookWorker] Payment failed: attemptId=${attempt.attemptId}, orderId=${providerOrderId || attempt.providerOrderId}, paymentId=${providerPaymentId || attempt.providerPaymentId}, errorCode=${attempt.errorCode}, errorDesc=${attempt.errorMessage}, errorSource=${attempt.errorSource}, errorStep=${attempt.errorStep}, errorReason=${attempt.errorReason}`
@@ -116,12 +129,15 @@ export class PaymentWebhookWorker {
                             companyId: attempt.companyId,
                             attemptId: attempt.attemptId,
                             deduplicationKey: `notif_wh_failed_${attempt.attemptId}`,
+                            // Many customers pay on a second try; the message is dropped if they did.
+                            delayMs: attempt.kind === 'AUTOPAY_RENEWAL' ? 0 : 10 * 60 * 1000,
                             payload: {
                                 notificationType: 'PAYMENT_FAILED',
                                 companyId: attempt.companyId,
                                 actorId: attempt.actorId,
                                 metadata: {
                                     paymentAttemptId: attempt.attemptId,
+                                    planName: attempt.planSnapshot?.name,
                                     amount: (attempt.amount / 100).toFixed(2),
                                     formattedAmount: (attempt.amount / 100).toFixed(2),
                                     currency: attempt.currency,

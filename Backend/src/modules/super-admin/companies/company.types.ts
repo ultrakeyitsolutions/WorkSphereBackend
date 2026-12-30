@@ -40,6 +40,7 @@ export interface ICompany {
     deletedBy?: Schema.Types.ObjectId;
 
     signupStatus?: 'PENDING' | 'APPROVED' | 'REJECTED' | null;
+    signupAccessEndsAt?: Date | null;
 
     // Activation audit trail
     activatedAt?: Date;

@@ -22,7 +22,7 @@ const PUBLIC = [
     'GET /v1/public/companies/subdomain-availability', 'GET /v1/public/companies/plans', 'POST /v1/public/companies/register',
     'GET /v1/public/companies/signup-status', 'POST /v1/public/companies/email-code',
     'POST /auth/sso/start', 'POST /auth/sso/exchange', 'GET /auth/sso/oidc/callback', 'POST /auth/sso/saml/callback',
-    'GET /public/legal', 'GET /public/legal/:kind',
+    'GET /public/legal', 'GET /public/legal/:kind', 'POST /public/contact',
     'POST /public/backup-reports', // checks its own token, for the backup job
     'GET /v1/public/branding', 'GET /v1/public/branding/resolve', 'GET /v1/public/tenant',
 ];

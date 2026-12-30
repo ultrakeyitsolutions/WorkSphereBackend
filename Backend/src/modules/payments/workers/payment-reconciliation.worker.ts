@@ -1,102 +1,91 @@
+import { Types } from 'mongoose';
 import { PaymentAttempt } from '../models/payment-attempt.model';
-import { PaymentAttemptState } from '../models/payment-attempt.types';
+import { OPEN_PAYMENT_STATES, PaymentAttemptState } from '../models/payment-attempt.types';
+import { PaymentOutboxService } from '../services/payment-outbox.service';
 import { PaymentService } from '../services/payment.service';
+import { withHeartbeat } from '../../../utils/heartbeat';
 
+const MINUTE = 60_000;
+/** Older messages ("payment received") would only confuse people now. */
+const MESSAGE_MAX_AGE_MS = 24 * 60 * MINUTE;
+
+/** Automatic renewals have their own check, in the billing job. */
+const CHECKOUTS = { kind: { $ne: 'AUTOPAY_RENEWAL' as const } };
+
+/**
+ * Finishes payments whose answer never reached us (closed browser, lost network, missed webhook),
+ * starts plans that were paid but not started, and sends the waiting payment messages.
+ */
 export class PaymentReconciliationWorker {
-    private paymentService: PaymentService;
-    private isRunning = false;
-    private timer?: NodeJS.Timeout;
+    private static timer: NodeJS.Timeout | null = null;
+    private static busy = false;
 
-    constructor(paymentService?: PaymentService) {
-        this.paymentService = paymentService || new PaymentService();
-    }
+    constructor(private paymentService = new PaymentService()) {}
 
-    /**
-     * Reconcile a single batch of eligible payment attempts.
-     */
-    async reconcileBatch(batchSize = 25): Promise<{
-        processed: number;
-        succeeded: number;
-        failed: number;
-    }> {
+    async reconcileBatch(batchSize = 25, companyId?: string): Promise<{ processed: number; succeeded: number; failed: number }> {
         const now = new Date();
-        const staleThreshold = new Date(now.getTime() - 2 * 60 * 1000); // at least 2 minutes old
-
-        const eligibleAttempts = await PaymentAttempt.find({
-            state: {
-                $in: [
-                    PaymentAttemptState.PENDING,
-                    PaymentAttemptState.UNKNOWN,
-                    PaymentAttemptState.RECONCILING,
-                ],
-            },
+        const due = await PaymentAttempt.find({
+            ...CHECKOUTS,
+            ...(companyId ? { companyId: new Types.ObjectId(companyId) } : {}),
             $or: [
-                { nextReconcileAt: { $lte: now } },
-                {
-                    nextReconcileAt: null,
-                    createdAt: { $lte: staleThreshold },
-                },
+                { state: { $in: OPEN_PAYMENT_STATES }, nextReconcileAt: { $lte: now } },
+                { state: { $in: OPEN_PAYMENT_STATES }, nextReconcileAt: null, createdAt: { $lte: new Date(now.getTime() - 2 * MINUTE) } },
+                { state: { $in: [PaymentAttemptState.FAILED, PaymentAttemptState.CANCELLED] }, nextReconcileAt: { $ne: null, $lte: now } },
             ],
         })
-            .sort({ nextReconcileAt: 1 })
+            .sort({ createdAt: -1 })
             .limit(batchSize)
             .exec();
 
         let succeeded = 0;
         let failed = 0;
-
-        for (const attempt of eligibleAttempts) {
+        for (const attempt of due) {
             try {
-                const reconciled = await this.paymentService.reconcileAttempt(attempt.attemptId);
-                if (reconciled.state === PaymentAttemptState.SUCCEEDED) {
-                    succeeded++;
-                } else if (reconciled.state === PaymentAttemptState.FAILED) {
-                    failed++;
-                }
+                const { state } = await this.paymentService.reconcileAttempt(attempt.attemptId);
+                if (state === PaymentAttemptState.SUCCEEDED) succeeded++;
+                else if (state === PaymentAttemptState.FAILED || state === PaymentAttemptState.CANCELLED) failed++;
             } catch (err) {
-                // Non-blocking log, next cycle will retry with backoff
-                console.error(`[ReconciliationWorker] Error reconciling attempt ${attempt.attemptId}:`, err);
+                console.error(`[PaymentFollowUp] attempt ${attempt.attemptId}:`, err);
             }
         }
-
-        return {
-            processed: eligibleAttempts.length,
-            succeeded,
-            failed,
-        };
+        return { processed: due.length, succeeded, failed };
     }
 
-    /**
-     * Start background recurring worker.
-     */
-    start(intervalMs = 30000): void {
-        if (this.isRunning) return;
-        this.isRunning = true;
-
-        const loop = async () => {
-            if (!this.isRunning) return;
+    /** Paid, but the plan did not start (a crash or a database error in between). */
+    async startPaidPlans(): Promise<number> {
+        const waiting = await PaymentAttempt.find({
+            activationPending: true,
+            state: PaymentAttemptState.SUCCEEDED,
+            confirmedAt: { $lte: new Date(Date.now() - MINUTE) },
+        }).limit(25);
+        let started = 0;
+        for (const attempt of waiting) {
             try {
-                await this.reconcileBatch();
+                await this.paymentService.startPaidPlan(attempt);
+                started++;
             } catch (err) {
-                console.error('[ReconciliationWorker] Polling loop error:', err);
-            } finally {
-                if (this.isRunning) {
-                    this.timer = setTimeout(loop, intervalMs);
-                }
+                console.error(`[PaymentFollowUp] plan of paid attempt ${attempt.attemptId} still not started:`, err);
             }
-        };
-
-        this.timer = setTimeout(loop, 1000);
+        }
+        return started;
     }
 
-    /**
-     * Stop background worker gracefully.
-     */
-    stop(): void {
-        this.isRunning = false;
-        if (this.timer) {
-            clearTimeout(this.timer);
-            this.timer = undefined;
-        }
+    static async tick(worker = new PaymentReconciliationWorker()): Promise<void> {
+        await worker.startPaidPlans();
+        await worker.reconcileBatch();
+        await PaymentOutboxService.processPendingBatch(50, new Date(Date.now() - MESSAGE_MAX_AGE_MS));
+    }
+
+    static start(intervalMs = MINUTE / 2): void {
+        if (this.timer) return;
+        this.timer = setInterval(() => {
+            // A slow Razorpay must not make runs pile up.
+            if (this.busy) return;
+            this.busy = true;
+            withHeartbeat('PAYMENT_FOLLOW_UP', this.tick())
+                .catch((e) => console.error('[PaymentFollowUp] failed:', e?.message))
+                .finally(() => { this.busy = false; });
+        }, intervalMs);
+        this.timer.unref?.();
     }
 }

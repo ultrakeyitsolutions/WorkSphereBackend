@@ -26,6 +26,7 @@ import { parseBody } from '../shared/parse-body';
 import { LegalService } from '../../legal/legal.service';
 import { User } from '../../users/user.model';
 import { SignupService } from '../signups/signup.service';
+import { paysAtSignup, signupDays } from '../signups/signup-terms';
 import { RedisRateLimitStore } from '../../../middleware/redis-rate-limit.store';
 
 /**
@@ -86,6 +87,8 @@ const publicCompanyRegisterSchema = z.object({
     adminName: z.string().trim().min(2, { message: 'Admin name must be at least 2 characters' }).max(100),
     adminEmail: z.string().trim().email({ message: 'Admin email must be a valid email address' }).toLowerCase(),
     adminPassword: z.string().min(8, { message: 'Password must be at least 8 characters' }),
+    /** The plan picked on the pricing page. Without it the company starts on the default plan. */
+    planId: z.string().regex(/^[a-f0-9]{24}$/i, 'Choose a plan').optional(),
     /** Needed while the platform checks email addresses (GET /signup-status). */
     emailCode: z.string().trim().max(10).optional(),
     /** The terms and privacy versions shown on the form. Without them people are asked after signing in. */
@@ -164,6 +167,9 @@ router.get('/plans', availabilityLimiter, async (_req: Request, res: Response) =
 
         const result = plans.map((p) => ({
             ...p,
+            /** What a new company gets: 0 while it has to pay first, or when a free plan has no day limit. */
+            trialPeriodDays: paysAtSignup(p) ? 0 : signupDays(p),
+            payFirst: paysAtSignup(p),
             features: (featuresByPlan.get(String(p._id)) ?? []).sort(
                 (a, b) =>
                     (a.category || '').localeCompare(b.category || '') || (a.name || '').localeCompare(b.name || '')
@@ -191,6 +197,9 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
     try {
         const d = parsed.data;
         SignupService.assertOpen();
+        if (d.planId && !(await Plan.exists({ _id: d.planId, isActive: true, isArchived: { $ne: true } }))) {
+            throw AppError.badRequest('This plan is no longer available. Choose another one.', { code: 'PLAN_UNAVAILABLE' });
+        }
         await SignupService.checkCode(d.adminEmail, d.emailCode);
         const needsApproval = env.SIGNUP_MODE === 'APPROVAL';
         const idempotencyKey = (req.headers['idempotency-key'] || req.headers['x-idempotency-key']) as string | undefined;
@@ -214,6 +223,8 @@ router.post('/register', registerLimiter, async (req: Request, res: Response) =>
                 adminName: d.adminName,
                 adminEmail: d.adminEmail,
                 adminPassword: d.adminPassword,
+                planId: d.planId,
+                selfSignup: true,
             },
             undefined,
             idempotencyKey

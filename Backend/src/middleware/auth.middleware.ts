@@ -64,6 +64,9 @@ const MFA_SETUP_ALLOWED = [
     /\/auth\/sessions?(\/|\?|$)/,
 ];
 
+/** Writes still allowed while a signed-up company has not paid: paying, signing out, asking for help. */
+const LOCKED_ALLOWED = /^(\/public)?\/api\/(v1\/)?(auth|payments|notifications|legal|(company|company-admin|companyadmin)\/(billing|support-tickets))(\/|\?|$)/;
+
 async function hasActiveMembership(user: any, companyId: string, _role: string): Promise<boolean> {
     // No primary company recorded (legacy accounts): keep prior behaviour — the
     // account-status and company-status checks in the caller still apply.
@@ -86,7 +89,7 @@ async function hasActiveMembership(user: any, companyId: string, _role: string):
 
 /** Fields the status checks below need — nothing else is loaded. */
 const AUTH_USER_FIELDS = 'isActive isDeleted status accountStatus mustChangePassword mfaEnabled platformRole companyId role';
-const AUTH_COMPANY_FIELDS = 'status isActive';
+const AUTH_COMPANY_FIELDS = 'status isActive signupAccessEndsAt';
 
 async function loadAuthUser(userId: string): Promise<CachedAuthUser | null> {
     const cached = AuthContextCache.getUser(userId);
@@ -399,6 +402,15 @@ export const authenticate = async (
                 }
                 if (company.status === 'DELETED' || !company.isActive) {
                     return sendError(res, 'Your organization account is no longer active.', 403);
+                }
+                // Not paid in time (or not yet): nothing can be changed. The web app shows a lock screen as well.
+                if (
+                    company.signupAccessEndsAt &&
+                    +new Date(company.signupAccessEndsAt) <= Date.now() &&
+                    !SAFE_METHODS.has(req.method.toUpperCase()) &&
+                    !LOCKED_ALLOWED.test(req.originalUrl || req.url)
+                ) {
+                    return sendError(res, 'This workspace is locked until a company admin pays for a plan.', 402, undefined, 'WORKSPACE_LOCKED');
                 }
             }
 

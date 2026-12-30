@@ -248,7 +248,7 @@ export class AccessSnapshotService {
         // Subscription validity: the same cached read the availability used.
         const subscription = await section('subscription', async () => {
             const effective = await EntitlementService.getEffectiveEntitlements(companyId);
-            return evaluateSubscription(effective.subscription ? { status: effective.subscription.status, currentPeriodEnd: effective.subscription.currentPeriodEnd } : null);
+            return evaluateSubscription(effective.subscription ? { status: effective.subscription.status, currentPeriodEnd: effective.subscription.currentPeriodEnd, signupBilling: effective.subscription.signupBilling } : null);
         });
 
         // ── Modules and features ─────────────────────────────────────────────

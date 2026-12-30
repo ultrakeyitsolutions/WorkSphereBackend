@@ -129,6 +129,9 @@ router.use('/ext/v1', externalApiRoutes);
 router.use('/v1/legal', legalRoutes);
 router.use('/public/legal', publicLegalRoutes);
 router.use('/v1/public/legal', publicLegalRoutes);
+import { publicContactRoutes } from '../modules/contact/contact.routes';
+router.use('/public/contact', publicContactRoutes);
+router.use('/v1/public/contact', publicContactRoutes);
 router.use('/public/backup-reports', backupReportRoutes);
 router.use('/v1/public/backup-reports', backupReportRoutes);
 

@@ -80,7 +80,14 @@ export const maintenanceSchema = z
     })
     .strict();
 
-export const signupSettingsSchema = z.object({ SIGNUP_MODE: z.enum(['OPEN', 'APPROVAL', 'CLOSED']), SIGNUP_VERIFY_EMAIL: z.boolean() }).strict();
+export const signupSettingsSchema = z
+    .object({
+        SIGNUP_MODE: z.enum(['OPEN', 'APPROVAL', 'CLOSED']),
+        SIGNUP_VERIFY_EMAIL: z.boolean(),
+        SIGNUP_REQUIRE_PAYMENT: z.boolean().optional(),
+        SIGNUP_PAY_LATER_DAYS: z.number().int().min(1).max(90).optional(),
+    })
+    .strict();
 
 export const dataSettingsSchema = z
     .object({
@@ -332,6 +339,9 @@ export class PlatformSettingsService {
     }
 
     static async saveSignup(input: z.infer<typeof signupSettingsSchema>, actorId: string) {
+        if (input.SIGNUP_REQUIRE_PAYMENT && !(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET)) {
+            throw AppError.badRequest('Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET on the server first. Without them nobody could pay, so new companies would stay locked.');
+        }
         return this.saveOverrides(input, actorId, 'Signup settings changed');
     }
 

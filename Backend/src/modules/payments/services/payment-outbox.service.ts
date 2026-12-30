@@ -1,5 +1,7 @@
 import { Types } from 'mongoose';
 import { PaymentOutboxJob, OutboxJobType } from '../models/payment-outbox.model';
+import { PaymentAttempt } from '../models/payment-attempt.model';
+import { PaymentAttemptState } from '../models/payment-attempt.types';
 import { NotificationService } from '../../notifications/notification.service';
 import { NotificationType } from '../../notifications/notification.types';
 
@@ -54,7 +56,11 @@ export class PaymentOutboxService {
         try {
             if (job.type === 'PAYMENT_NOTIFICATION') {
                 const { notificationType, companyId, actorId, metadata, recipientIds, actionUrl } = job.payload;
-                await this.notificationService.publish({
+                const paidMeanwhile =
+                    notificationType === 'PAYMENT_FAILED' &&
+                    job.attemptId &&
+                    (await PaymentAttempt.exists({ attemptId: job.attemptId, state: PaymentAttemptState.SUCCEEDED }));
+                if (!paidMeanwhile) await this.notificationService.publish({
                     type: notificationType as NotificationType,
                     companyId: String(companyId),
                     actorId: String(actorId),
@@ -109,13 +115,15 @@ export class PaymentOutboxService {
     /**
      * Poll and process pending outbox jobs in batches.
      */
-    static async processPendingBatch(batchSize = 20): Promise<number> {
+    static async processPendingBatch(batchSize = 20, notOlderThan?: Date): Promise<number> {
         const now = new Date();
         const lockId = `worker_${process.pid}_${Date.now()}`;
 
         // Find and lock jobs atomically
         const jobs = await PaymentOutboxJob.find({
-            status: { $in: ['PENDING', 'FAILED'] },
+            // PROCESSING with an old lock: cut off by a restart.
+            status: { $in: ['PENDING', 'FAILED', 'PROCESSING'] },
+            ...(notOlderThan ? { createdAt: { $gt: notOlderThan } } : {}),
             nextRunAt: { $lte: now },
             $or: [
                 { lockedAt: null },

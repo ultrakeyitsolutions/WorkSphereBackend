@@ -6,6 +6,9 @@ import { EntitlementService } from '../../../services/entitlement.service';
 import { CompanyEmailEntitlementService } from '../../companyadmin/settings/company-email-entitlement.service';
 import { CompanyThemeEntitlementService } from '../../companyadmin/settings/company-theme-entitlement.service';
 import { Feature } from '../features/features.model';
+import { SignupDaysService } from '../signups/signup-days.service';
+import { Subscription } from '../subscriptions/subscription.model';
+import { SubscriptionStatus } from '../subscriptions/subscription.types';
 import { PlanFeature } from '../plan-features/plan-features.model';
 import { WHITE_LABELING_FEATURE_KEY, isWhiteLabelBillingCycle } from '../white-label/white-label.entitlement';
 
@@ -120,10 +123,13 @@ export class PlanService {
     }
 
     // ── Update ────────────────────────────────────────────────────────────────
-    static async updatePlan(id: string, dto: UpdatePlanInput) {
+    static async updatePlan(id: string, { applyDaysToCurrent, ...dto }: UpdatePlanInput, actorId?: string) {
         const plan = await Plan.findById(id);
         if (!plan) throw new Error('Plan not found');
         if (plan.isArchived) throw new Error('Archived plans cannot be edited');
+        if (dto.name && (await Plan.exists({ name: dto.name, _id: { $ne: id } }))) throw new Error('A plan with this name already exists');
+        // New companies need a default plan: choose another one instead of leaving none.
+        if (plan.isDefault && dto.isDefault === false) throw new Error('One plan must be the default. Set another plan as default instead');
 
         const session = await mongoose.startSession();
         session.startTransaction();
@@ -142,6 +148,15 @@ export class PlanService {
             const { features, ...planFields } = dto;
             await Plan.findByIdAndUpdate(id, planFields, { session, runValidators: true });
 
+            // Companies in a paid period keep the credit of the price they paid, not of the new price.
+            if (dto.price !== undefined && dto.price !== plan.price) {
+                await Subscription.updateMany(
+                    { planId: plan._id, status: SubscriptionStatus.ACTIVE, paidPlanPrice: null },
+                    { $set: { paidPlanPrice: plan.price } },
+                    { session }
+                );
+            }
+
             // If features were provided, replace all entitlements (including empty array to remove all)
             const billingCycle = dto.billingCycle ?? plan.billingCycle;
             if (features !== undefined) {
@@ -157,14 +172,16 @@ export class PlanService {
             EntitlementService.clearAllCache();
             CompanyEmailEntitlementService.clearAllCache();
             CompanyThemeEntitlementService.clearAllCache();
-
-            return this.buildResponse(id);
         } catch (error) {
             await session.abortTransaction();
             throw error;
         } finally {
             session.endSession();
         }
+
+        const companiesChanged =
+            applyDaysToCurrent && actorId ? await SignupDaysService.apply(id, dto.trialPeriodDays ?? plan.trialPeriodDays ?? 0, actorId) : 0;
+        return { ...(await this.buildResponse(id)), companiesChanged };
     }
 
     // ── Activate / Deactivate ─────────────────────────────────────────────────

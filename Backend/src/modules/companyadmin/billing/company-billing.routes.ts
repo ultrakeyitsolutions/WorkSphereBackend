@@ -32,6 +32,9 @@ const couponLimiter = rateLimit({
 // GET /api/v1/company/billing/overview
 router.get('/overview', CompanyBillingController.getOverview);
 
+// GET /api/v1/payments/company/access — is this workspace waiting for its first payment? For every member.
+router.get('/access', CompanyBillingController.getAccess);
+
 // GET /api/v1/company/billing/payments
 router.get('/payments', CompanyBillingController.getPaymentHistory);
 

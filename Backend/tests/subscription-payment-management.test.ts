@@ -49,6 +49,8 @@ vi.mock('../src/services/super-admin-status.service', () => ({
 vi.mock('../src/modules/payments/models/payment-attempt.model', () => ({
     PaymentAttempt: {
         create: vi.fn(),
+        updateOne: vi.fn(async () => ({ matchedCount: 1 })),
+        exists: vi.fn(async () => null),
         findOne: vi.fn(),
         findOneAndUpdate: vi.fn(),
         find: vi.fn(),

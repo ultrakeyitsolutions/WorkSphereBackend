@@ -210,6 +210,7 @@ const paymentAttemptSchema = new Schema<IPaymentAttemptDocument>(
             type: Date,
             default: null,
         },
+        activationPending: { type: Boolean },
         coupon: {
             type: new Schema(
                 { couponId: { type: Schema.Types.ObjectId, ref: 'Coupon' }, code: String, percentOff: Number, amountOff: Number, discount: Number },
@@ -258,6 +259,12 @@ paymentAttemptSchema.index(
 // 5. Worker polling index for stale/uncertain attempts
 paymentAttemptSchema.index(
     { state: 1, nextReconcileAt: 1 }
+);
+
+// 5b. Paid attempts whose plan still has to start
+paymentAttemptSchema.index(
+    { activationPending: 1 },
+    { partialFilterExpression: { activationPending: true } }
 );
 
 // 6. Chronological company history index

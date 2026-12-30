@@ -4,6 +4,7 @@ import { SubscriptionEventType } from './subscription-event.types';
 import { SubscriptionStatus } from './subscription.types';
 import { env } from '../../../config/env';
 import { graceMs } from './subscription-status.util';
+import { SignupBillingService } from '../signups/signup-billing.service';
 import { Company } from '../companies/company.model';
 import { CompanyService } from '../companies/company.service';
 import { User } from '../../users/user.model';
@@ -53,7 +54,7 @@ export class SubscriptionLifecycleJob {
             await this.autoRenew(now);
             const d7 = await this.sendNotices('d7', { $gt: new Date(t + DAY), $lte: new Date(t + 7 * DAY) }, LIVE);
             const d1 = await this.sendNotices('d1', { $gt: now, $lte: new Date(t + DAY) }, LIVE);
-            const ended = await this.sendNotices('ended', { $gt: new Date(t - graceMs()), $lte: now }, LIVE);
+            const ended = await this.sendNotices('ended', { $gt: new Date(t - graceMs()), $lte: now }, LIVE, { signupBilling: null });
             const expired = await this.expire(now);
             const suspended = await this.autoSuspend(now);
             return { d7, d1, ended, expired, suspended };
@@ -75,9 +76,9 @@ export class SubscriptionLifecycleJob {
         }
     }
 
-    private static async sendNotices(notice: Notice, periodEnd: Record<string, Date>, statuses: SubscriptionStatus[]) {
-        const subs = await Subscription.find({ status: { $in: statuses }, currentPeriodEnd: periodEnd })
-            .select('_id companyId planId status currentPeriodEnd lifecycleNotices isComplimentary cancelAtPeriodEnd autoPay')
+    private static async sendNotices(notice: Notice, periodEnd: Record<string, Date>, statuses: SubscriptionStatus[], only: Record<string, unknown> = {}) {
+        const subs = await Subscription.find({ ...only, status: { $in: statuses }, currentPeriodEnd: periodEnd })
+            .select('_id companyId planId status currentPeriodEnd lifecycleNotices isComplimentary cancelAtPeriodEnd autoPay signupBilling')
             .populate('planId', 'name')
             .limit(BATCH)
             .lean();
@@ -105,8 +106,13 @@ export class SubscriptionLifecycleJob {
     /** Past the grace period: mark PAST_DUE and tell the company once. */
     private static async expire(now: Date) {
         const cutoff = new Date(now.getTime() - graceMs());
-        const subs = await Subscription.find({ status: { $in: LIVE }, currentPeriodEnd: { $lte: cutoff } })
-            .select('_id companyId planId status currentPeriodEnd isComplimentary')
+        // Companies that signed up and have not paid yet get no grace period.
+        const subs = await Subscription.find({
+            status: { $in: LIVE },
+            currentPeriodEnd: { $lte: now },
+            $or: [{ currentPeriodEnd: { $lte: cutoff } }, { signupBilling: { $ne: null } }],
+        })
+            .select('_id companyId planId status currentPeriodEnd isComplimentary signupBilling')
             .populate('planId', 'name')
             .limit(BATCH)
             .lean();
@@ -141,7 +147,7 @@ export class SubscriptionLifecycleJob {
                 metadata: { subscriptionId: String(sub._id) },
             }).catch(() => {});
 
-            await this.notifyCompany(sub, 'expired').catch((err) =>
+            await (sub.signupBilling ? SignupBillingService.notifyLocked(sub) : this.notifyCompany(sub, 'expired')).catch((err) =>
                 console.error(`[SubscriptionLifecycle] expired notice failed for company ${sub.companyId}:`, err?.message)
             );
         }
@@ -198,7 +204,7 @@ export class SubscriptionLifecycleJob {
     private static copy(notice: Notice, planName: string, periodEnd: Date, sub: any = {}) {
         const date = fmtDate(periodEnd);
         const when = notice === 'd7' ? 'in 7 days' : 'tomorrow';
-        if (sub.status === SubscriptionStatus.TRIALING && (notice === 'd7' || notice === 'd1')) {
+        if ((sub.status === SubscriptionStatus.TRIALING || sub.signupBilling === 'FREE') && (notice === 'd7' || notice === 'd1')) {
             return {
                 title: notice === 'd7' ? 'Your free trial ends in 7 days' : 'Your free trial ends tomorrow',
                 message: `Your free trial of ${planName} ends on ${date}. Choose and pay for a plan before then to keep every feature running.`,
@@ -280,7 +286,7 @@ export class SubscriptionLifecycleJob {
                 title,
                 message,
                 actionUrl: BILLING_URL,
-                actionLabel: 'Renew plan',
+                actionLabel: sub.status === SubscriptionStatus.TRIALING || sub.signupBilling ? 'Upgrade now' : 'Renew plan',
                 companyId,
                 category: `billing-${notice}`,
                 template,

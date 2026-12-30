@@ -12,6 +12,8 @@ import { User } from '../../users/user.model';
 import { Company } from '../companies/company.model';
 import { objectId } from '../shared/parse-body';
 import { Subscription } from '../subscriptions/subscription.model';
+import { SubscriptionStatus } from '../subscriptions/subscription.types';
+import { SignupBillingService } from './signup-billing.service';
 import { SignupCode } from './signup-code.model';
 
 const CODE_TTL_MS = 15 * 60 * 1000;
@@ -112,6 +114,11 @@ export class SignupService {
         if (sub?.currentPeriodStart && sub.currentPeriodEnd) {
             const length = +sub.currentPeriodEnd - +sub.currentPeriodStart;
             sub.set({ startedAt: now, currentPeriodStart: now, currentPeriodEnd: new Date(+now + length) });
+            // It ran out while it waited: start it again.
+            if (sub.signupBilling && sub.status === SubscriptionStatus.PAST_DUE) {
+                sub.set({ status: sub.signupBilling === 'FREE' ? SubscriptionStatus.ACTIVE : SubscriptionStatus.TRIALING });
+                sub.markModified('signupBilling');
+            }
             await sub.save();
             await SubscriptionEntitlementSyncService.sync({
                 companyId: String(company._id), toPlanId: String(sub.planId), actorId, action: AuditAction.SIGNUP_APPROVED, effectiveDate: now, metadata: { companyName: company.name },
@@ -120,6 +127,7 @@ export class SignupService {
             await AuditLogService.log({ action: AuditAction.SIGNUP_APPROVED, actorId, companyId, companyName: company.name, success: true, description: `Signup of "${company.name}" approved` });
         }
         await this.tellAdmin(company, 'signup-approved', { link: signInUrl(company.slug) });
+        await SignupBillingService.notifyStart(String(company._id)).catch((err) => console.error('[Signup] billing notice not sent:', err?.message));
         return this.waiting();
     }
 

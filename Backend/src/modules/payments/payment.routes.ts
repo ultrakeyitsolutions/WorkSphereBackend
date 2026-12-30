@@ -44,6 +44,9 @@ router.post(
     PaymentController.verifyPayment
 );
 
+// POST /api/v1/payments/attempts/:attemptId/close — the Razorpay window was closed
+router.post('/attempts/:attemptId/close', authorizeRoles('COMPANY_ADMIN', 'SUPER_ADMIN', 'Admin'), PaymentController.closeCheckout);
+
 // POST /api/v1/payments/attempts/:attemptId/reconcile
 router.post(
     '/attempts/:attemptId/reconcile',

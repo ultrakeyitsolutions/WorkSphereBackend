@@ -4,6 +4,7 @@ import { catchAsync } from '../../../utils/catchAsync';
 import { sendSuccess } from '../../../utils/response';
 import { AppError } from '../../../utils/AppError';
 import { PaymentService } from '../../payments/services/payment.service';
+import { PaymentReconciliationWorker } from '../../payments/workers/payment-reconciliation.worker';
 import { AutoPayService } from '../../payments/services/autopay.service';
 import { getPaginationParams } from '../../super-admin/shared/pagination.util';
 import { PlanUpgradeRequest } from '../../super-admin/subscriptions/plan-upgrade-request.model';
@@ -18,7 +19,16 @@ import { SubscriptionService } from '../../super-admin/subscriptions/subscriptio
 
 const paymentService = new PaymentService();
 
+import { SignupBillingService } from '../../super-admin/signups/signup-billing.service';
+
 export class CompanyBillingController {
+    /** GET /access: the signup terms of the company, for the lock screen and the "days left" bar. */
+    static getAccess = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        if (!companyId) throw AppError.badRequest('Organization context is required');
+        return sendSuccess(res, 'Workspace access', await SignupBillingService.access(String(companyId)));
+    });
+
     /**
      * GET /api/v1/company/billing/overview
      * Retrieves current subscription, plan features, renewal information, and available upgrades.
@@ -53,6 +63,8 @@ export class CompanyBillingController {
             search: req.query.search as string,
         };
 
+        // Someone is looking at the list: finish what is due for this company now. The page asks again while a payment is open.
+        void new PaymentReconciliationWorker(paymentService).reconcileBatch(5, String(companyId)).catch(() => {});
         const result = await paymentService.getTenantPaymentHistory(companyId, filters, pagination);
 
         return sendSuccess(res, 'Payment transaction history retrieved successfully', result);

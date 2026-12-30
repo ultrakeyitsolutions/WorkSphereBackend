@@ -24,6 +24,8 @@ import { errorHandler } from '../src/middleware/error.middleware';
 vi.mock('../src/modules/payments/models/payment-attempt.model', () => ({
     PaymentAttempt: {
         create: vi.fn(),
+        updateOne: vi.fn(async () => ({ matchedCount: 1 })),
+        exists: vi.fn(async () => null),
         findOne: vi.fn(),
         findOneAndUpdate: vi.fn(),
         find: vi.fn(),
@@ -504,9 +506,10 @@ describe('WorkSphere Payment Backend — Production Reliability Test Suite', () 
         expect(existingSub.save).toHaveBeenCalled();
         const firstPeriodEnd = existingSub.currentPeriodEnd.getTime();
 
-        // Second activation for the same subscription does not double extend beyond target period
+        // The same payment again must not add the time a second time.
         await paymentService.activateSubscriptionForPayment(attemptDoc);
-        expect(existingSub.save).toHaveBeenCalledTimes(2);
+        expect(existingSub.save).toHaveBeenCalledTimes(1);
+        expect(existingSub.currentPeriodEnd.getTime()).toBe(firstPeriodEnd);
     });
 
     // ── 9. Duplicate success and failure notifications ─────────────────────────

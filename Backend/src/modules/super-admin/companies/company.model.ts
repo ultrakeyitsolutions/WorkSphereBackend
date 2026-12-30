@@ -151,6 +151,9 @@ const companySchema = new Schema<ICompanyDocument>(
             default: null,
         },
 
+        /** Signed up and not paid yet: when the workspace locks. Kept in step by the Subscription model. */
+        signupAccessEndsAt: { type: Date, default: null },
+
         // Activation audit trail
         activatedAt: {
             type: Date,

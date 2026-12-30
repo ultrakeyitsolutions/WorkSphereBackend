@@ -2,14 +2,15 @@ import { buildSearchRegex } from '../../../utils/regex';
 import crypto from 'crypto';
 import { Types } from 'mongoose';
 import { PaymentAttempt } from '../models/payment-attempt.model';
-import { IPaymentAttemptDocument, PaymentAttemptState } from '../models/payment-attempt.types';
-import { IPaymentGatewayAdapter } from '../providers/payment-gateway.interface';
+import { IPaymentAttemptDocument, OPEN_PAYMENT_STATES, PaymentAttemptState, SETTLED_PAYMENT_STATES } from '../models/payment-attempt.types';
+import { GatewayPaymentResult, IPaymentGatewayAdapter } from '../providers/payment-gateway.interface';
 import { RazorpayAdapter } from '../providers/razorpay.adapter';
 import { PaymentOutboxService } from './payment-outbox.service';
 import { CouponService } from '../../super-admin/coupons/coupon.service';
 import { PlatformSettingsService } from '../../super-admin/platform-settings/platform-settings.service';
 import { AutoPayService } from './autopay.service';
 import { taxSnapshotFor } from '../invoice-tax';
+import { signupDays } from '../../super-admin/signups/signup-terms';
 import { Plan } from '../../super-admin/plans/plans.model';
 import { Subscription } from '../../super-admin/subscriptions/subscription.model';
 import { SubscriptionService } from '../../super-admin/subscriptions/subscription.service';
@@ -32,6 +33,13 @@ import { env } from '../../../config/env';
 import { SubscriptionEntitlementSyncService } from '../../../services/subscription-entitlement-sync.service';
 import { SuperAdminNotificationService } from '../../super-admin/notifications/super-admin-notification.service';
 import { ProductAnalytics } from '../../../services/product-analytics.service';
+
+const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+/** How long a checkout may stay open without a payment. */
+const CHECKOUT_WINDOW_MS = 30 * MINUTE;
+/** Money that arrives later than this no longer starts a plan by itself: the platform team decides. */
+const LATE_PAYMENT_MS = 3 * DAY;
 
 export interface CreatePaymentAttemptDTO {
     companyId: string;
@@ -124,6 +132,11 @@ export class PaymentService {
             throw AppError.badRequest('Cannot create payment attempt for inactive or archived plan');
         }
 
+        // A free plan with a day limit can be used once.
+        if (!(plan.price > 0) && signupDays(plan) > 0 && (await Subscription.exists({ companyId: company._id, freePlanUsedAt: { $ne: null } }))) {
+            throw AppError.conflict(`Your company has already used ${plan.name}. Choose a paid plan to continue.`, { code: 'FREE_PLAN_USED' });
+        }
+
         // Paying by hand while the automatic renewal is on its way would charge the company twice.
         if (AutoPayService.isAvailable() && (await AutoPayService.chargeInProgress(companyId))) {
             throw AppError.conflict(
@@ -196,7 +209,7 @@ export class PaymentService {
                     const effectiveBasePrice =
                         typeof activeSub.pricingOverride === 'number' && activeSub.pricingOverride >= 0
                             ? activeSub.pricingOverride
-                            : (currentPlan?.price || 0);
+                            : (activeSub.paidPlanPrice ?? currentPlan?.price ?? 0);
 
                     if (effectiveBasePrice > 0 && activeSub.currentPeriodStart) {
                         const now = Date.now();
@@ -262,9 +275,9 @@ export class PaymentService {
                 existingAttempt.state === PaymentAttemptState.FAILED ||
                 existingAttempt.state === PaymentAttemptState.CANCELLED
             ) {
-                // If the previous attempt permanently failed or was cancelled,
-                // clean up the failed attempt so a fresh retry can proceed.
-                await PaymentAttempt.deleteOne({ _id: existingAttempt._id });
+                // Free the key for a new try. A checkout that reached Razorpay is kept: it could still be paid.
+                if (existingAttempt.providerOrderId) await this.retire(existingAttempt);
+                else await PaymentAttempt.deleteOne({ _id: existingAttempt._id });
             } else if (existingAttempt.requestFingerprint === requestFingerprint) {
                 // Idempotent Replay: return existing attempt
                 return {
@@ -292,53 +305,62 @@ export class PaymentService {
 
         // 4. Concurrent Active Obligation Guard:
         // Ensure no other active attempt is currently payable for this obligation
-        const activeObligationAttempt = await PaymentAttempt.findOne({
+        let active = await PaymentAttempt.findOne({
             companyId: new Types.ObjectId(companyId),
             billingObligationId,
-            state: {
-                $in: [
-                    PaymentAttemptState.INITIATED,
-                    PaymentAttemptState.PROCESSING,
-                    PaymentAttemptState.PENDING,
-                    PaymentAttemptState.UNKNOWN,
-                    PaymentAttemptState.RECONCILING,
-                ],
-            },
+            state: { $in: OPEN_PAYMENT_STATES },
         });
 
-        if (activeObligationAttempt) {
-            // If there is an existing PENDING attempt with an active gateway order:
-            if (
-                activeObligationAttempt.state === PaymentAttemptState.PENDING &&
-                activeObligationAttempt.providerOrderId
-            ) {
-                // If amount matches, seamlessly resume the pending attempt so customer can complete payment
-                const sameRenewalChoice =
-                    Boolean(activeObligationAttempt.isAutoPay) === isAutoPay &&
-                    (!isAutoPay || activeObligationAttempt.autoPayMandate?.method === autoPayMethod) &&
-                    (activeObligationAttempt.coupon?.code ?? null) === (coupon?.code ?? null);
-                if (activeObligationAttempt.amount === amountInMinorUnits && sameRenewalChoice) {
-                    return {
-                        attempt: activeObligationAttempt,
-                        isReplay: true,
-                        order: {
-                            orderId: activeObligationAttempt.providerOrderId,
-                            providerOrderId: activeObligationAttempt.providerOrderId,
-                            amount: activeObligationAttempt.amount,
-                            currency: activeObligationAttempt.currency,
-                            status: activeObligationAttempt.providerStatus || 'created',
-                            receipt: activeObligationAttempt.attemptId,
-                        },
-                    };
-                } else {
-                    // Parameters changed (e.g. proration policy toggled): remove stale pending attempt to free obligation & unique index
-                    await PaymentAttempt.deleteOne({ _id: activeObligationAttempt._id });
-                }
-            } else {
+        if (active && !active.providerOrderId) {
+            // The customer never got an order to pay. Only a request that is still running has to be waited for.
+            const abandoned =
+                active.state === PaymentAttemptState.UNKNOWN ||
+                (active.createdAt && Date.now() - new Date(active.createdAt).getTime() > MINUTE);
+            if (!abandoned) {
                 throw AppError.conflict(
-                    'A payment attempt is already in progress for this billing obligation. Please complete or await reconciliation.',
+                    'A payment attempt is already in progress for this billing obligation. Please wait a moment and try again.',
                     'ACTIVE_ATTEMPT_IN_PROGRESS'
                 );
+            }
+            await this.retire(active);
+            active = null;
+        }
+
+        if (active) {
+            // It may have been paid while the customer's connection was gone: ask Razorpay before asking for money again.
+            const checked = await this.reconcileAttempt(active.attemptId);
+            if (checked.state === PaymentAttemptState.SUCCEEDED) return { attempt: checked, isReplay: true };
+
+            if (OPEN_PAYMENT_STATES.includes(checked.state)) {
+                if (checked.providerPaymentId) {
+                    throw AppError.conflict('We received your payment and are confirming it with the bank. Do not pay again.', 'ACTIVE_ATTEMPT_IN_PROGRESS');
+                }
+                const sameRenewalChoice =
+                    Boolean(checked.isAutoPay) === isAutoPay &&
+                    (!isAutoPay || checked.autoPayMandate?.method === autoPayMethod) &&
+                    (checked.coupon?.code ?? null) === (coupon?.code ?? null);
+                if (checked.amount === amountInMinorUnits && sameRenewalChoice) {
+                    // The same order again: Razorpay takes the money for one order only once.
+                    checked.state = PaymentAttemptState.PENDING;
+                    await PaymentAttempt.updateOne(
+                        { _id: checked._id, state: { $in: OPEN_PAYMENT_STATES } },
+                        { $set: { state: PaymentAttemptState.PENDING }, $unset: { 'metadata.checkoutClosedAt': 1 } }
+                    );
+                    return {
+                        attempt: checked,
+                        isReplay: true,
+                        order: {
+                            orderId: checked.providerOrderId,
+                            providerOrderId: checked.providerOrderId,
+                            amount: checked.amount,
+                            currency: checked.currency,
+                            status: checked.providerStatus || 'created',
+                            receipt: checked.attemptId,
+                        },
+                    };
+                }
+                // Another amount, coupon or renewal choice: a new order takes its place.
+                await this.retire(checked);
             }
         }
 
@@ -462,6 +484,8 @@ export class PaymentService {
             }
             const orderResult = await this.provider.createOrder({
                 mandate,
+                // Without this an account set to manual capture only reserves the money and gives it back days later.
+                autoCapture: true,
                 receipt: attempt.attemptId,
                 amount: attempt.amount,
                 currency: attempt.currency,
@@ -653,14 +677,15 @@ export class PaymentService {
     ): Promise<IPaymentAttemptDocument> {
         const attempt = await this.getAttemptById(attemptId, companyId);
 
-        // 1. Idempotent check: if already SUCCEEDED, return immediately
-        if (attempt.state === PaymentAttemptState.SUCCEEDED) {
+        // 1. Idempotent check: if already settled, return immediately
+        if (SETTLED_PAYMENT_STATES.includes(attempt.state)) {
             return attempt;
         }
 
-        // 2. Reject terminal non-successful states
-        if (attempt.state === PaymentAttemptState.FAILED || attempt.state === PaymentAttemptState.CANCELLED) {
-            throw AppError.badRequest(`Cannot verify payment for attempt in state ${attempt.state}`);
+        // 2. A failed or closed checkout is still checked: customers often succeed on a second try
+        // of the same order. The proof must be for this order, not for another payment.
+        if (attempt.providerOrderId && payload.providerOrderId !== attempt.providerOrderId) {
+            throw AppError.badRequest('This payment belongs to a different order.');
         }
 
         // 3. Cryptographic Signature Verification
@@ -671,13 +696,14 @@ export class PaymentService {
         });
 
         if (!isSignatureValid) {
-            attempt.state = PaymentAttemptState.FAILED;
-            attempt.errorCode = 'INVALID_SIGNATURE';
-            attempt.errorMessage = 'Payment signature verification failed';
-            attempt.errorSource = 'security';
-            attempt.errorStep = 'payment_verification';
-            attempt.errorReason = 'signature_mismatch';
-            await attempt.save();
+            await this.settle(attempt, {
+                state: PaymentAttemptState.FAILED,
+                errorCode: 'INVALID_SIGNATURE',
+                errorMessage: 'Payment signature verification failed',
+                errorSource: 'security',
+                errorStep: 'payment_verification',
+                errorReason: 'signature_mismatch',
+            });
 
             console.error(
                 `[PaymentService] Signature verification failed: attemptId=${attemptId}, orderId=${payload.providerOrderId}, paymentId=${payload.providerPaymentId}`
@@ -700,27 +726,28 @@ export class PaymentService {
         try {
             paymentDetails = await this.provider.fetchPayment(payload.providerPaymentId);
         } catch {
-            // If provider fetch fails after signature, mark UNKNOWN and reconcile
-            attempt.state = PaymentAttemptState.UNKNOWN;
-            attempt.providerPaymentId = payload.providerPaymentId;
-            attempt.nextReconcileAt = new Date(Date.now() + 30000);
-            await attempt.save();
-            return attempt;
+            return this.waitForBank(attempt, payload.providerPaymentId);
         }
 
         const isCaptured =
             paymentDetails.status === 'captured' || paymentDetails.status === 'authorized';
 
+        // Not failed, only not finished: UPI and net banking can take a few minutes.
+        if (!isCaptured && paymentDetails.status === 'created') {
+            return this.waitForBank(attempt, payload.providerPaymentId);
+        }
+
         if (!isCaptured) {
-            attempt.state = PaymentAttemptState.FAILED;
-            attempt.providerPaymentId = payload.providerPaymentId;
-            attempt.providerStatus = paymentDetails.status;
-            attempt.errorCode = paymentDetails.errorCode || 'PAYMENT_NOT_CAPTURED';
-            attempt.errorMessage = paymentDetails.errorDescription || 'Payment was not captured';
-            attempt.errorSource = paymentDetails.errorSource || null;
-            attempt.errorStep = paymentDetails.errorStep || null;
-            attempt.errorReason = paymentDetails.errorReason || null;
-            await attempt.save();
+            await this.settle(attempt, {
+                state: PaymentAttemptState.FAILED,
+                providerPaymentId: payload.providerPaymentId,
+                providerStatus: paymentDetails.status,
+                errorCode: paymentDetails.errorCode || 'PAYMENT_NOT_CAPTURED',
+                errorMessage: paymentDetails.errorDescription || 'Payment was not captured',
+                errorSource: paymentDetails.errorSource || null,
+                errorStep: paymentDetails.errorStep || null,
+                errorReason: paymentDetails.errorReason || null,
+            });
 
             console.warn(
                 `[PaymentService] Payment verification failed (status=${paymentDetails.status}): attemptId=${attemptId}, orderId=${payload.providerOrderId}, paymentId=${payload.providerPaymentId}, code=${attempt.errorCode}, description=${attempt.errorMessage}, source=${attempt.errorSource}, step=${attempt.errorStep}, reason=${attempt.errorReason}`
@@ -731,13 +758,14 @@ export class PaymentService {
 
         // Validate provider amount matches expected attempt amount exactly (paise)
         if (typeof paymentDetails.amount === 'number' && paymentDetails.amount !== attempt.amount) {
-            attempt.state = PaymentAttemptState.FAILED;
-            attempt.errorCode = 'AMOUNT_MISMATCH';
-            attempt.errorMessage = `Payment amount mismatch: gateway received ${paymentDetails.amount} paise, expected ${attempt.amount} paise`;
-            attempt.errorSource = 'business';
-            attempt.errorStep = 'payment_verification';
-            attempt.errorReason = 'amount_mismatch';
-            await attempt.save();
+            await this.settle(attempt, {
+                state: PaymentAttemptState.FAILED,
+                errorCode: 'AMOUNT_MISMATCH',
+                errorMessage: `Payment amount mismatch: gateway received ${paymentDetails.amount} paise, expected ${attempt.amount} paise`,
+                errorSource: 'business',
+                errorStep: 'payment_verification',
+                errorReason: 'amount_mismatch',
+            });
 
             console.warn(
                 `[PaymentService] Payment amount mismatch: attemptId=${attemptId}, expected=${attempt.amount}, received=${paymentDetails.amount}`
@@ -765,23 +793,15 @@ export class PaymentService {
             raw?: Record<string, any>;
         }
     ): Promise<IPaymentAttemptDocument> {
-        // An automatic charge can succeed after a first failed try by the bank; a checkout cannot.
-        const lateStates = attempt.kind === 'AUTOPAY_RENEWAL' ? [PaymentAttemptState.FAILED] : [];
+        const review = await this.needsReview(attempt);
 
         // Atomic conditional update to prevent double activation
         const updated = await PaymentAttempt.findOneAndUpdate(
             {
                 attemptId: attempt.attemptId,
-                state: {
-                    $in: [
-                        PaymentAttemptState.INITIATED,
-                        PaymentAttemptState.PROCESSING,
-                        PaymentAttemptState.PENDING,
-                        PaymentAttemptState.UNKNOWN,
-                        PaymentAttemptState.RECONCILING,
-                        ...lateStates,
-                    ],
-                },
+                // Also after "failed" or "cancelled": a second try of the same order, or a slow bank, can still
+                // take the money, and money that was taken must count.
+                state: { $nin: SETTLED_PAYMENT_STATES },
             },
             {
                 $set: {
@@ -794,6 +814,12 @@ export class PaymentService {
                     rawResponse: details.raw || attempt.rawResponse,
                     errorCode: null,
                     errorMessage: null,
+                    errorSource: null,
+                    errorStep: null,
+                    errorReason: null,
+                    nextReconcileAt: null,
+                    activationPending: !review,
+                    ...(review ? { 'metadata.needsReview': review } : {}),
                 },
             },
             { returnDocument: 'after' }
@@ -808,13 +834,9 @@ export class PaymentService {
             console.error(`[Billing] no invoice number yet for attempt ${updated.attemptId}, it is assigned when the invoice is opened:`, err?.message)
         );
 
-        // 1. Idempotently Activate Subscription
-        await this.activateSubscriptionForPayment(updated);
-        if (updated.kind !== 'AUTOPAY_RENEWAL') {
-            await AutoPayService.onCheckoutPaid(this.provider, updated).catch((err) =>
-                console.error(`[AutoPay] could not save the renewal choice of attempt ${updated.attemptId}:`, err?.message)
-            );
-        }
+        if (review) this.reportForReview(updated, review);
+        // 1. Start the plan. If this fails the payment still counts, and the follow-up job starts the plan.
+        else await this.startPaidPlan(updated).catch((err) => console.error(`[PaymentService] plan of attempt ${updated.attemptId} not started yet, will retry:`, err?.message));
 
         // 2. Sync to legacy Payment model for backwards compatibility with reporting
         try {
@@ -872,7 +894,8 @@ export class PaymentService {
             },
         });
 
-        await PaymentOutboxService.enqueueJob({
+        const started = review ? null : await SubscriptionService.getActiveSubscriptionDocument(updated.companyId).catch(() => null);
+        if (started) await PaymentOutboxService.enqueueJob({
             type: 'PAYMENT_NOTIFICATION',
             companyId: updated.companyId,
             attemptId: updated.attemptId,
@@ -885,7 +908,9 @@ export class PaymentService {
                     companyName: 'Your Organization',
                     planName,
                     billingCycle: updated.billingCycle,
-                    periodEnd: new Date().toLocaleDateString(),
+                    periodEnd: started.currentPeriodEnd
+                        ? new Date(started.currentPeriodEnd).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+                        : '',
                 },
             },
         });
@@ -952,6 +977,7 @@ export class PaymentService {
         let prevPlanId: any = null;
         let isUpgrade = false;
 
+        const alreadyApplied = Boolean(attempt.attemptId) && existingSub?.lastPaidAttemptId === attempt.attemptId;
         const samePlan = Boolean(existingSub) && String(existingSub!.planId) === String(attempt.planId);
         const creditApplied = (Number((attempt.metadata as any)?.prorationCredit) || 0) > 0;
         if (existingSub && existingSub.status === SubscriptionStatus.ACTIVE && existingSub.currentPeriodEnd > now) {
@@ -984,6 +1010,15 @@ export class PaymentService {
             periodEnd.setMonth(periodEnd.getMonth() + 1);
         }
 
+        // A free plan with a day limit lasts those days, then the workspace locks until a paid plan is bought.
+        const freeDays = plan.price > 0 ? 0 : signupDays(plan);
+        if (freeDays > 0) {
+            periodStart = now;
+            periodEnd = SubscriptionService.calculatePeriodEnd(now, plan.billingCycle, freeDays);
+        }
+        const freeTerms = freeDays > 0 ? { signupBilling: 'FREE' as const, freePlanUsedAt: now } : {};
+        const paidTerms = { lastPaidAttemptId: attempt.attemptId, paidPlanPrice: attempt.planSnapshot?.price ?? plan.price };
+
         let subscriptionDoc;
         if (!existingSub) {
             subscriptionDoc = await Subscription.create({
@@ -994,6 +1029,8 @@ export class PaymentService {
                 currentPeriodStart: periodStart,
                 currentPeriodEnd: periodEnd,
                 cancelAtPeriodEnd: false,
+                ...paidTerms,
+                ...freeTerms,
             });
 
             await SubscriptionEvent.create({
@@ -1009,6 +1046,9 @@ export class PaymentService {
                     billingObligationId: attempt.billingObligationId,
                 },
             });
+        } else if (alreadyApplied) {
+            // An earlier try was cut off after saving the period: only the steps below are left.
+            subscriptionDoc = existingSub;
         } else {
             isUpgrade = String(existingSub.planId) !== String(attempt.planId);
             prevPlanId = existingSub.planId;
@@ -1024,6 +1064,8 @@ export class PaymentService {
             existingSub.complimentaryGrantedBy = null;
             existingSub.complimentaryGrantedAt = null;
             existingSub.pricingOverride = null;
+            Object.assign(existingSub, paidTerms);
+            if (freeDays > 0) existingSub.set(freeTerms);
             await existingSub.save();
             subscriptionDoc = existingSub;
 
@@ -1070,81 +1112,180 @@ export class PaymentService {
         });
     }
 
+    /** Changes an attempt unless it was paid or refunded meanwhile (webhook, browser and follow-up job run side by side). */
+    private async settle(attempt: IPaymentAttemptDocument, set: Partial<IPaymentAttemptDocument>): Promise<IPaymentAttemptDocument> {
+        const res = await PaymentAttempt.updateOne({ attemptId: attempt.attemptId, state: { $nin: SETTLED_PAYMENT_STATES } }, { $set: set });
+        if (res.matchedCount === 0) return (await PaymentAttempt.findOne({ attemptId: attempt.attemptId })) ?? attempt;
+        return Object.assign(attempt, set);
+    }
+
+    /** The customer approved a payment, but the bank or Razorpay has not answered yet. */
+    private waitForBank(attempt: IPaymentAttemptDocument, providerPaymentId: string) {
+        return this.settle(attempt, { state: PaymentAttemptState.UNKNOWN, providerPaymentId, nextReconcileAt: new Date(Date.now() + MINUTE / 2) });
+    }
+
+    /** Makes room for a new checkout. The old one is kept, so a payment that still arrives for it is not lost. */
+    private async retire(attempt: IPaymentAttemptDocument): Promise<void> {
+        await this.settle(attempt, {
+            state: PaymentAttemptState.CANCELLED,
+            errorCode: 'REPLACED',
+            errorMessage: 'Replaced by a new checkout',
+            idempotencyKey: `${attempt.idempotencyKey}#${attempt.attemptId}`,
+            nextReconcileAt: attempt.providerOrderId ? new Date(Date.now() + 10 * MINUTE) : null,
+        });
+    }
+
+    /** Money that must not start a plan by itself: it came days later, or after the company had already paid another way. */
+    private async needsReview(attempt: IPaymentAttemptDocument): Promise<'PAID_LATE' | 'PAID_TWICE' | null> {
+        if (attempt.kind === 'AUTOPAY_RENEWAL' || !attempt.createdAt || !attempt.providerOrderId) return null;
+        const createdAt = new Date(attempt.createdAt);
+        if (Date.now() - createdAt.getTime() > LATE_PAYMENT_MS) return 'PAID_LATE';
+        const paidSince = await PaymentAttempt.exists({
+            companyId: attempt.companyId,
+            attemptId: { $ne: attempt.attemptId },
+            state: PaymentAttemptState.SUCCEEDED,
+            amount: { $gt: 0 },
+            confirmedAt: { $gt: createdAt },
+        });
+        return paidSince ? 'PAID_TWICE' : null;
+    }
+
+    private reportForReview(attempt: IPaymentAttemptDocument, review: 'PAID_LATE' | 'PAID_TWICE'): void {
+        const amount = `${attempt.currency} ${(attempt.amount / 100).toFixed(2)}`;
+        SuperAdminNotificationService.dispatchNotification({
+            type: 'PAYMENT_FAILED',
+            title: 'A payment needs your decision',
+            message:
+                `${amount} arrived ${review === 'PAID_TWICE' ? 'after this company had already paid for a plan' : 'days after the checkout was closed'}. ` +
+                `The plan was not changed. Refund payment ${attempt.attemptId} on the Payments page, or give the company the plan.`,
+            priority: 'HIGH',
+            companyId: String(attempt.companyId),
+            eventId: `sa_pay_review_${attempt.attemptId}`,
+            metadata: { paymentAttemptId: attempt.attemptId, amount: (attempt.amount / 100).toFixed(2), currency: attempt.currency },
+        }).catch(() => {});
+    }
+
+    /** Starts the plan of a paid attempt and saves its renewal choice. Safe to repeat. */
+    async startPaidPlan(attempt: IPaymentAttemptDocument): Promise<void> {
+        await this.activateSubscriptionForPayment(attempt);
+        if (attempt.kind !== 'AUTOPAY_RENEWAL') {
+            await AutoPayService.onCheckoutPaid(this.provider, attempt).catch((err) =>
+                console.error(`[AutoPay] could not save the renewal choice of attempt ${attempt.attemptId}:`, err?.message)
+            );
+        }
+        await PaymentAttempt.updateOne({ attemptId: attempt.attemptId }, { $unset: { activationPending: 1 } });
+    }
+
     /**
-     * Reconcile an unknown or pending payment attempt against the gateway provider.
+     * The customer closed the Razorpay window. Razorpay is asked first: they may have paid just before closing.
      */
+    async closeCheckout(attemptId: string, companyId: string): Promise<IPaymentAttemptDocument> {
+        const attempt = await this.getAttemptById(attemptId, companyId);
+        if (attempt.kind === 'AUTOPAY_RENEWAL') throw AppError.badRequest('An automatic renewal cannot be cancelled here.');
+        if (!OPEN_PAYMENT_STATES.includes(attempt.state)) return attempt;
+        await PaymentAttempt.updateOne({ attemptId }, { $set: { 'metadata.checkoutClosedAt': new Date() } });
+        return this.reconcileAttempt(attemptId);
+    }
+
+    /** Asks Razorpay what happened to a payment that has no final answer here. */
     async reconcileAttempt(attemptId: string): Promise<IPaymentAttemptDocument> {
         const attempt = await PaymentAttempt.findOne({ attemptId });
         if (!attempt) {
             throw AppError.notFound(`Payment attempt "${attemptId}" not found for reconciliation`);
         }
+        if (SETTLED_PAYMENT_STATES.includes(attempt.state)) return attempt;
 
-        if (
-            attempt.state === PaymentAttemptState.SUCCEEDED ||
-            attempt.state === PaymentAttemptState.REFUNDED
-        ) {
-            return attempt;
-        }
+        const isAutoPay = attempt.kind === 'AUTOPAY_RENEWAL';
+        const isOpen = OPEN_PAYMENT_STATES.includes(attempt.state);
+        const age = attempt.createdAt ? Date.now() - new Date(attempt.createdAt).getTime() : 0;
+        const looks = {
+            reconciledAt: new Date(),
+            reconciliationCount: (attempt.reconciliationCount || 0) + 1,
+        };
+        /** Closed checkouts are looked at a few more times, in case the bank was slow and the webhook got lost. */
+        const lookAgainAt = (undecided: boolean) => {
+            if (isAutoPay || !attempt.providerOrderId || age > DAY) return null;
+            if (undecided && age < CHECKOUT_WINDOW_MS) return new Date(Date.now() + 2 * MINUTE);
+            return new Date(Date.now() + (age < 60 * MINUTE ? 20 * MINUTE : 6 * 60 * MINUTE));
+        };
+        const giveUp = (failed?: GatewayPaymentResult, undecided = false) => {
+            if (!isOpen) return this.settle(attempt, { ...looks, nextReconcileAt: lookAgainAt(undecided) });
+            const declined = !undecided && failed && failed.errorReason !== 'payment_cancelled';
+            return this.settle(attempt, {
+                ...looks,
+                nextReconcileAt: lookAgainAt(undecided),
+                ...(declined
+                    ? {
+                          state: PaymentAttemptState.FAILED,
+                          providerPaymentId: failed.providerPaymentId,
+                          providerStatus: failed.status,
+                          errorCode: failed.errorCode || 'PAYMENT_FAILED',
+                          errorMessage: failed.errorDescription || 'Payment was declined',
+                          errorSource: failed.errorSource || null,
+                          errorStep: failed.errorStep || null,
+                          errorReason: failed.errorReason || null,
+                      }
+                    : isAutoPay
+                      ? { state: PaymentAttemptState.FAILED, errorCode: 'PAYMENT_EXPIRED', errorMessage: 'Payment window expired without confirmation' }
+                      : {
+                            state: PaymentAttemptState.CANCELLED,
+                            errorCode: undecided ? 'CLOSED_BEFORE_ANSWER' : 'CHECKOUT_CLOSED',
+                            errorMessage: 'The checkout was closed without paying',
+                        }),
+            });
+        };
 
-        attempt.state = PaymentAttemptState.RECONCILING;
-        attempt.reconciliationCount += 1;
-        await attempt.save();
+        // No order and no payment: nothing that could have been paid.
+        if (!isAutoPay && !attempt.providerOrderId && !attempt.providerPaymentId) return giveUp();
 
         try {
-            let capturedPayment: any = null;
+            const payments = attempt.providerOrderId ? await this.provider.fetchOrderPayments(attempt.providerOrderId) : [];
+            if (attempt.providerPaymentId && !payments.some((p) => p.providerPaymentId === attempt.providerPaymentId)) {
+                payments.push(await this.provider.fetchPayment(attempt.providerPaymentId));
+            }
 
-            // 1. If we have a providerPaymentId, query it directly
-            if (attempt.providerPaymentId) {
-                const payment = await this.provider.fetchPayment(attempt.providerPaymentId);
-                if (payment.status === 'captured' || payment.status === 'authorized') {
-                    capturedPayment = payment;
+            const paid = payments.find((p) => p.status === 'captured') ?? payments.find((p) => p.status === 'authorized');
+            if (paid) {
+                if (typeof paid.amount === 'number' && paid.amount !== attempt.amount) {
+                    return this.settle(attempt, {
+                        ...looks,
+                        state: PaymentAttemptState.FAILED,
+                        nextReconcileAt: null,
+                        errorCode: 'AMOUNT_MISMATCH',
+                        errorMessage: `Payment amount mismatch: gateway received ${paid.amount} paise, expected ${attempt.amount} paise`,
+                    });
                 }
-            }
-
-            // 2. If not found or no paymentId, query all payments for the order
-            if (!capturedPayment && attempt.providerOrderId) {
-                const payments = await this.provider.fetchOrderPayments(attempt.providerOrderId);
-                capturedPayment = payments.find(
-                    (p) => p.status === 'captured' || p.status === 'authorized'
-                );
-            }
-
-            if (capturedPayment) {
                 return await this.confirmPaymentSuccess(attempt, {
-                    providerPaymentId: capturedPayment.providerPaymentId,
-                    providerStatus: capturedPayment.status,
-                    raw: capturedPayment.raw,
+                    providerPaymentId: paid.providerPaymentId,
+                    providerStatus: paid.status,
+                    raw: paid.raw,
                 });
             }
 
-            // If no payment succeeded and attempt is stale (> 30 mins old)
-            const createdTime = attempt.createdAt?.getTime ? attempt.createdAt.getTime() : Date.now();
+            const failed = payments.find((p) => p.status === 'failed');
+            const undecided = payments.some((p) => p.status !== 'failed');
             // Razorpay debits a mandate 25-36 hours after we ask, and a UPI retry can take some days more.
-            const payWindowMs = attempt.kind === 'AUTOPAY_RENEWAL' ? 7 * 24 * 60 * 60 * 1000 : 30 * 60 * 1000;
-            const isStale = Date.now() - createdTime > payWindowMs;
-            if (isStale) {
-                attempt.state = PaymentAttemptState.FAILED;
-                attempt.errorCode = 'PAYMENT_EXPIRED';
-                attempt.errorMessage = 'Payment window expired without confirmation';
-                attempt.reconciledAt = new Date();
-                attempt.nextReconcileAt = null;
-                await attempt.save();
-                return attempt;
-            }
+            const isOver = age > (isAutoPay ? 7 * DAY : CHECKOUT_WINDOW_MS);
+            const closedByCustomer = Boolean((attempt.metadata as any)?.checkoutClosedAt);
+            // Razorpay has an unfinished payment as soon as a UPI app or QR code is chosen. After the customer closed the
+            // window it is almost never paid, so it counts as cancelled; if the money does come, the plan still starts.
+            const closed = closedByCustomer && !attempt.providerPaymentId;
+            if (!isOpen || isOver || closed || (isAutoPay && failed && !undecided)) return giveUp(failed, undecided);
 
-            // Otherwise, keep in UNKNOWN with backoff
-            attempt.state = PaymentAttemptState.UNKNOWN;
-            attempt.reconciledAt = new Date();
-            const backoffMinutes = Math.min(60, Math.pow(2, attempt.reconciliationCount));
-            attempt.nextReconcileAt = new Date(Date.now() + backoffMinutes * 60 * 1000);
-            await attempt.save();
-            return attempt;
+            const waitMinutes = Math.min(isAutoPay ? 60 : 5, 2 ** looks.reconciliationCount);
+            return this.settle(attempt, {
+                ...looks,
+                ...(isAutoPay ? { state: PaymentAttemptState.UNKNOWN } : {}),
+                nextReconcileAt: new Date(Date.now() + waitMinutes * MINUTE),
+            });
         } catch (err: any) {
-            attempt.state = PaymentAttemptState.UNKNOWN;
-            attempt.errorMessage = `Reconciliation error: ${err.message}`;
-            attempt.nextReconcileAt = new Date(Date.now() + 5 * 60 * 1000);
-            await attempt.save();
-            return attempt;
+            // No answer from Razorpay is not a "no". After a day it is not waited for any longer.
+            if (!isAutoPay && age > DAY) return giveUp();
+            return this.settle(attempt, {
+                ...looks,
+                ...(isOpen ? { errorMessage: `Reconciliation error: ${err.message}` } : {}),
+                nextReconcileAt: new Date(Date.now() + (looks.reconciliationCount < 5 ? 1 : 10) * MINUTE),
+            });
         }
     }
 
@@ -1782,7 +1923,7 @@ export class PaymentService {
         const effectiveBasePrice = isEligibleForProration
             ? typeof (subscription as any).pricingOverride === 'number' && (subscription as any).pricingOverride >= 0
                 ? (subscription as any).pricingOverride
-                : (currentPlan?.price || 0)
+                : ((subscription as any).paidPlanPrice ?? currentPlan?.price ?? 0)
             : 0;
 
         const totalPeriodMs =
@@ -1891,6 +2032,7 @@ export class PaymentService {
                   isComplimentary: Boolean(subscription.isComplimentary),
                   complimentaryReason: subscription.isComplimentary ? subscription.complimentaryReason : undefined,
                   pricingOverride: (subscription as any).pricingOverride,
+                  signupBilling: (subscription as any).signupBilling ?? null,
               }
             : null;
 
@@ -2010,7 +2152,8 @@ export class PaymentService {
         const query: any = { companyId: new Types.ObjectId(companyId) };
 
         if (filters.status) {
-            query.state = filters.status.toUpperCase();
+            const status = filters.status.toUpperCase();
+            query.state = status === PaymentAttemptState.PENDING ? { $in: OPEN_PAYMENT_STATES } : status;
         }
 
         if (filters.dateFrom || filters.dateTo) {

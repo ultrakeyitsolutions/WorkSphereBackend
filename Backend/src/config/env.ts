@@ -150,6 +150,10 @@ export const env = {
     // Public signup: OPEN, APPROVAL (a superadmin approves each company) or CLOSED.
     SIGNUP_MODE: (['OPEN', 'APPROVAL', 'CLOSED'].includes(process.env.SIGNUP_MODE || '') ? process.env.SIGNUP_MODE : 'OPEN') as 'OPEN' | 'APPROVAL' | 'CLOSED',
     SIGNUP_VERIFY_EMAIL: process.env.SIGNUP_VERIFY_EMAIL === 'true',
+    // A company that picks a paid plan pays before it can start. Off: it starts now and pays within the plan's
+    // free days, or within SIGNUP_PAY_LATER_DAYS when the plan has none of its own.
+    SIGNUP_REQUIRE_PAYMENT: process.env.SIGNUP_REQUIRE_PAYMENT === 'true',
+    SIGNUP_PAY_LATER_DAYS: Math.min(90, Math.max(1, wholeDays(process.env.SIGNUP_PAY_LATER_DAYS, 7))),
 
     // Audit log entries older than this are deleted. 0 keeps them forever.
     AUDIT_LOG_RETENTION_DAYS: Math.max(0, Number(process.env.AUDIT_LOG_RETENTION_DAYS) || 0),

@@ -173,6 +173,14 @@ export class PaymentController {
         });
     });
 
+    /** POST /api/v1/payments/attempts/:attemptId/close: the customer closed the Razorpay window. */
+    static closeCheckout = catchAsync(async (req: AuthenticatedRequest, res: Response) => {
+        const companyId = req.currentUser?.companyId;
+        if (!companyId) throw AppError.badRequest('Organization context is required');
+        const attempt = await paymentService.closeCheckout(String(req.params.attemptId), String(companyId));
+        return sendSuccess(res, 'Checkout closed', { paymentAttemptId: attempt.attemptId, status: attempt.state, mayStillBePaid: attempt.errorCode === 'CLOSED_BEFORE_ANSWER' });
+    });
+
     /**
      * POST /api/v1/payments/attempts/:attemptId/reconcile
      * Explicit reconciliation trigger.

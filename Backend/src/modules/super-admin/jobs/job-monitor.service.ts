@@ -8,6 +8,7 @@ import { MeetingSchedulerJob } from '../../meetings/meeting-scheduler.job';
 import { ApprovalScheduler } from '../../organization/approvals/approval.scheduler';
 import { DelegationScheduler } from '../../organization/delegations/delegation.scheduler';
 import { PaymentWebhookRetryJob } from '../../payments/workers/payment-webhook-retry.job';
+import { PaymentReconciliationWorker } from '../../payments/workers/payment-reconciliation.worker';
 import { StickyNoteReminderService } from '../../sticky-notes/sticky-note-reminder.service';
 import { RecurringTaskScheduler } from '../../tasks/recurring-task.scheduler';
 import { AnnouncementService } from '../announcements/announcement.service';
@@ -39,6 +40,7 @@ export const JOBS: Record<HeartbeatName, JobInfo> = {
     },
     SCHEDULED_STOPS: { name: 'Scheduled plan stops', description: 'Stops and resumes subscriptions at the planned time', everyMs: MINUTE / 4, run: () => SubscriptionScheduledStopService.processDue() },
     WEBHOOK_RETRY: { name: 'Payment event retries', description: 'Tries Razorpay events again that could not be processed', everyMs: MINUTE, run: () => PaymentWebhookRetryJob.tick() },
+    PAYMENT_FOLLOW_UP: { name: 'Payment follow-up', description: 'Asks Razorpay about unfinished payments, starts paid plans and sends payment messages', everyMs: MINUTE / 2, run: () => PaymentReconciliationWorker.tick() },
     MEETING_REMINDERS: { name: 'Meeting reminders', description: 'Reminders before a meeting starts', everyMs: MINUTE, run: () => MeetingSchedulerJob.processReminders() },
     STICKY_NOTE_REMINDERS: { name: 'Note reminders', description: 'Reminders set on sticky notes', everyMs: MINUTE, run: () => StickyNoteReminderService.processDueReminders() },
     RECURRING_TASKS: { name: 'Recurring tasks', description: 'Creates the next task of each repeating rule', everyMs: MINUTE, run: () => RecurringTaskScheduler.processDue() },

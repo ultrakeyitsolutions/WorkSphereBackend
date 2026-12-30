@@ -23,6 +23,8 @@ export enum SubscriptionEventType {
     PLAN_CHANGE_REQUEST_WITHDRAWN = 'PLAN_CHANGE_REQUEST_WITHDRAWN',
     TRIAL_STARTED = 'TRIAL_STARTED',
     TRIAL_EXTENDED = 'TRIAL_EXTENDED',
+    /** The days of the plan were changed, for companies already using them too. */
+    TRIAL_DAYS_CHANGED = 'TRIAL_DAYS_CHANGED',
     TRIAL_ENDED = 'TRIAL_ENDED',
     TRIAL_CONVERTED = 'TRIAL_CONVERTED',
 }

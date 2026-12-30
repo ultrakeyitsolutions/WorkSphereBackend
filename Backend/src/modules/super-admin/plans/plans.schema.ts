@@ -65,6 +65,8 @@ export const updatePlanSchema = z.object({
     price: z.number().min(0).optional(),
     currency: z.string().trim().length(3).optional(),
     trialPeriodDays: z.number().int().min(0).optional(),
+    /** Also give the new days to companies that are still in their free days on this plan. */
+    applyDaysToCurrent: z.boolean().optional(),
     features: z.array(planFeatureEntitlementSchema).optional(),
     isActive: z.boolean().optional(),
     isDefault: z.boolean().optional(),

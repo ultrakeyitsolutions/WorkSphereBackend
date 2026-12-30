@@ -17,7 +17,7 @@ import {
     type FeatureKeyResolution,
 } from '../modules/entitlements/feature-keys';
 import { applyOverride, CompanyOverrides, overrideIsActive, readCompanyOverrides } from '../modules/super-admin/feature-overrides/apply-override';
-import { evaluateSubscription, graceMs, type SubscriptionValidity } from '../modules/entitlements/subscription-validity';
+import { evaluateSubscription, graceMsOf, type SubscriptionValidity } from '../modules/entitlements/subscription-validity';
 
 /**
  * EntitlementService
@@ -55,6 +55,8 @@ export interface EffectiveFeatureEntitlement {
 }
 
 export interface EffectiveSubscriptionInfo {
+    /** Signed up and not paid yet (signups/signup-terms.ts). */
+    signupBilling?: string | null;
     id: string;
     status: string;
     planId: string;
@@ -478,6 +480,7 @@ export class EntitlementService {
                               currentPeriodStart: sub.currentPeriodStart,
                               currentPeriodEnd: sub.currentPeriodEnd,
                               cancelAtPeriodEnd: !!sub.cancelAtPeriodEnd,
+                              signupBilling: sub.signupBilling ?? null,
                           }
                         : null,
                     features: inactiveFeatures,
@@ -547,6 +550,7 @@ export class EntitlementService {
                     currentPeriodStart: sub.currentPeriodStart,
                     currentPeriodEnd: sub.currentPeriodEnd,
                     cancelAtPeriodEnd: !!sub.cancelAtPeriodEnd,
+                    signupBilling: sub.signupBilling ?? null,
                 },
                 features: featureEntitlements,
             };
@@ -811,7 +815,7 @@ export class EntitlementService {
 
         const nowMs = Date.now();
         const periodEndMs = sub?.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : Infinity;
-        const isNotExpired = !sub?.currentPeriodEnd || (periodEndMs + graceMs()) >= nowMs;
+        const isNotExpired = !sub?.currentPeriodEnd || (periodEndMs + graceMsOf(sub)) >= nowMs;
         // Previously also PAST_DUE inside the grace period; the one policy does not count PAST_DUE.
         const legacyActive = Boolean(sub && (sub.status === 'ACTIVE' || sub.status === 'TRIALING' || (sub.status === 'PAST_DUE' && isNotExpired)) && isNotExpired);
         const centralActive = evaluateSubscription(sub, nowMs).valid;

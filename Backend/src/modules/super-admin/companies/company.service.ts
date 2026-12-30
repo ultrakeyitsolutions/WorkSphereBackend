@@ -11,6 +11,8 @@ import { User } from '../../users/user.model';
 import { Role } from '../../roles/role.model';
 import { hashPassword } from '../../../utils/password';
 import { SignupService } from '../signups/signup.service';
+import { SignupBillingService } from '../signups/signup-billing.service';
+import { signupTerms } from '../signups/signup-terms';
 import { CreateCompanyDto } from './company.schema';
 import { AuditLogService } from '../../audit-logs/audit-log.service';
 import { AuditAction } from '../../audit-logs/audit-log.types';
@@ -98,7 +100,7 @@ export class CompanyService {
      *  12. Post-commit: invalidate caches, audit log, notifications, welcome email
      */
     static async createWithAdmin(
-        dto: CreateCompanyDto & { signupStatus?: 'PENDING' },
+        dto: CreateCompanyDto & { signupStatus?: 'PENDING'; /** Registered on the website, not added by the platform team. */ selfSignup?: boolean },
         actorUserId?: string,
         idempotencyKey?: string
     ) {
@@ -299,6 +301,7 @@ export class CompanyService {
                 // Step 8 ── Apply Subscription Plan ─────────────────────────────
                 const targetPlanId = dto.planId || dto.subscriptionPlan;
                 let selectedPlan: any = null;
+                let billing: { mode: string | null; planName: string; days: number | null; accessEndsAt: Date } | null = null;
 
                 if (targetPlanId) {
                     if (mongoose.Types.ObjectId.isValid(targetPlanId)) {
@@ -320,14 +323,21 @@ export class CompanyService {
                     const now = new Date();
                     // A paid plan with trial days starts as a trial that ends after exactly those days.
                     const trialDays = selectedPlan.price > 0 ? Math.max(0, Number(selectedPlan.trialPeriodDays) || 0) : 0;
-                    const periodEnd = SubscriptionService.calculatePeriodEnd(now, selectedPlan.billingCycle || 'MONTHLY', trialDays);
+                    // Never a full period of a paid plan for free: someone who registers pays first, or within some days.
+                    const terms = dto.selfSignup ? signupTerms(selectedPlan, Boolean(targetPlanId)) : null;
+                    const periodEnd = terms?.signupBilling === 'PAY_FIRST'
+                        ? now
+                        : SubscriptionService.calculatePeriodEnd(now, selectedPlan.billingCycle || 'MONTHLY', terms ? terms.days ?? 0 : trialDays);
+                    if (terms) billing = { mode: terms.signupBilling, planName: selectedPlan.name, days: terms.days, accessEndsAt: periodEnd };
 
                     const [subscription] = await Subscription.create(
                         [
                             {
                                 companyId: company._id,
                                 planId: selectedPlan._id,
-                                status: trialDays > 0 ? SubscriptionStatus.TRIALING : SubscriptionStatus.ACTIVE,
+                                status: terms?.status ?? (trialDays > 0 ? SubscriptionStatus.TRIALING : SubscriptionStatus.ACTIVE),
+                                signupBilling: terms?.signupBilling ?? null,
+                                freePlanUsedAt: terms?.signupBilling === 'FREE' ? now : null,
                                 startedAt: now,
                                 currentPeriodStart: now,
                                 currentPeriodEnd: periodEnd,
@@ -434,7 +444,12 @@ export class CompanyService {
                     }).catch(() => {});
                 } catch {}
 
+                if (billing?.mode && dto.signupStatus !== 'PENDING') {
+                    SignupBillingService.notifyStart(String(company._id)).catch((err) => console.error('[Signup] billing notice not sent:', err?.message));
+                }
+
                 const resultPayload = {
+                    billing,
                     company: {
                         id: company._id,
                         tenantId: company.tenantId,

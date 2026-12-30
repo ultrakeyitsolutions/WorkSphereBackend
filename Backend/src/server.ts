@@ -37,6 +37,7 @@ import { ensureChatFeatures } from './modules/chat/chat-features';
 import { ensureIntegrationFeatures } from './modules/integrations/integration-features';
 import { AuditRetentionJob } from './modules/super-admin/audit/audit-retention.job';
 import { PaymentWebhookRetryJob } from './modules/payments/workers/payment-webhook-retry.job';
+import { PaymentReconciliationWorker } from './modules/payments/workers/payment-reconciliation.worker';
 import { installConsoleBridge } from './config/logger';
 import { installObservabilityShutdown } from './utils/observability-shutdown';
 
@@ -142,6 +143,7 @@ const startServer = async () => {
 
             // Payment events that could not be processed, old audit log entries, and "Run now"
             PaymentWebhookRetryJob.start();
+            PaymentReconciliationWorker.start();
             AuditRetentionJob.start();
             AnnouncementService.start();
             WeeklyReportService.start();

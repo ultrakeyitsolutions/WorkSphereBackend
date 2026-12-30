@@ -109,7 +109,7 @@ export class TrialService {
         SubscriptionService.clearScheduledChange(sub);
         sub.set({
             cancelAtPeriodEnd: false, scheduledCancelAt: null, scheduledCancelBy: null, cancelledAt: null, cancellationReason: undefined,
-            pausedAt: null, resumeAt: null, isComplimentary: false, complimentaryReason: null, pricingOverride: null,
+            pausedAt: null, resumeAt: null, isComplimentary: false, complimentaryReason: null, pricingOverride: null, signupBilling: null,
         });
     }
 

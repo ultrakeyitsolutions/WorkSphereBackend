@@ -88,6 +88,7 @@ export interface CachedAuthUser {
 
 export interface CachedAuthCompany {
     _id: unknown;
+    signupAccessEndsAt?: Date | string | null;
     status?: string;
     isActive?: boolean;
 }

@@ -19,6 +19,7 @@ export type HeartbeatName =
     | 'DELEGATIONS'
     | 'APPROVALS'
     | 'WEBHOOK_RETRY'
+    | 'PAYMENT_FOLLOW_UP'
     | 'AUDIT_LOG_RETENTION'
     | 'ANNOUNCEMENTS'
     | 'WEEKLY_REPORT'
